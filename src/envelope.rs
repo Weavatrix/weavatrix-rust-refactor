@@ -92,7 +92,7 @@ pub fn read_envelope(plan: &Value) -> Result<EditPlan, EnvelopeError> {
         .get("files")
         .and_then(Value::as_array)
         .ok_or_else(|| EnvelopeError::invalid("plan: files must be an array"))?;
-    let has_paths = plan.get("renames").is_some() || plan.get("deletes").is_some();
+    let has_paths = PATH_EXTENSIONS.iter().any(|key| plan.get(*key).is_some());
     if files.is_empty() && !has_paths {
         return Err(EnvelopeError::invalid("plan: files must not be empty"));
     }
@@ -115,23 +115,30 @@ pub fn read_envelope(plan: &Value) -> Result<EditPlan, EnvelopeError> {
         parsed.push(FileEdit::new(path, sha256, typed));
     }
     let mut built = EditPlan::new(operation, parsed);
-    if let Some(renames) = plan.get("renames") {
-        built
-            .extensions
-            .insert("renames".to_owned(), renames.clone());
-    }
-    if let Some(deletes) = plan.get("deletes") {
-        built
-            .extensions
-            .insert("deletes".to_owned(), deletes.clone());
+    for key in PATH_EXTENSIONS {
+        let Some(entries) = plan.get(key) else {
+            continue;
+        };
+        if !entries.is_array() {
+            return Err(EnvelopeError::invalid(format!(
+                "plan: {key} must be an array"
+            )));
+        }
+        built.extensions.insert(key.to_owned(), entries.clone());
     }
     if built.files.is_empty() && built.extensions.is_empty() {
         return Err(EnvelopeError::invalid(
-            "plan: files must not be empty unless the plan renames or deletes a path",
+            "plan: files must not be empty unless the plan renames, deletes or creates a path",
         ));
     }
     Ok(built)
 }
+
+/// The envelope extensions that move, remove or add whole files, carried into the typed plan.
+///
+/// `renames: [{from, to, sha256}]`, `deletes: [{path, sha256}]`, `creates: [{path, content}]`.
+/// Any other top-level key is not part of what gets written and is not carried.
+const PATH_EXTENSIONS: [&str; 3] = ["renames", "deletes", "creates"];
 
 #[cfg(test)]
 mod tests {
@@ -190,6 +197,25 @@ mod tests {
             object.insert("schemaVersion".to_owned(), "weavatrix.edit-plan.v2".into());
         }
         assert!(read_envelope(&plan).is_err());
+    }
+
+    #[test]
+    fn a_plan_that_only_creates_reads_and_carries_its_creates() {
+        let plan = json!({
+            "schemaVersion": "weavatrix.edit-plan.v1",
+            "operation": "move_symbol",
+            "files": [],
+            "creates": [{"path": "src/b.rs", "content": "pub fn b() {}\n"}],
+        });
+        let read = read_envelope(&plan).map_err(|error| error.reason);
+        let read = read.expect("a create-only plan is a plan");
+        assert!(read.extensions.contains_key("creates"));
+        let mut malformed = plan;
+        if let Some(object) = malformed.as_object_mut() {
+            object.insert("creates".to_owned(), "src/b.rs".into());
+        }
+        let error = read_envelope(&malformed).unwrap_err();
+        assert!(error.reason.contains("creates must be an array"));
     }
 
     #[test]

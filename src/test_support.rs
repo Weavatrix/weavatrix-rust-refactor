@@ -40,3 +40,34 @@ pub(crate) fn fixture_state() -> RepositoryState {
     let engine = Weavatrix::open(fixture_root()).expect("the fixture repository must open");
     engine.state().clone()
 }
+
+/// A fresh repository named after the test and thread, holding exactly `files`.
+///
+/// Unit tests in modules other than this one build their fixtures here, so the
+/// architecture check that no engine writes the filesystem keeps holding for them.
+pub(crate) fn fixture_repository(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "wvxr-{name}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("fixture root");
+    for (path, contents) in files {
+        let target = root.join(path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).expect("fixture parent");
+        }
+        fs::write(target, contents).expect("fixture file");
+    }
+    root
+}
+
+/// Removes a fixture file or directory, ignoring one that is already gone.
+pub(crate) fn remove_fixture_path(path: &std::path::Path) {
+    if path.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}

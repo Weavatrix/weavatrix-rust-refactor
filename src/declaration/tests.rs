@@ -1,0 +1,391 @@
+use super::{DeclarationRange, body_range, locate};
+
+fn located(source: &str, path: &str, name: &str, line: u32) -> DeclarationRange {
+    locate(source, path, name, line).expect("declaration")
+}
+
+fn text<'source>(source: &'source str, range: &DeclarationRange) -> &'source str {
+    &source[range.start..range.end]
+}
+
+fn leading_text<'source>(source: &'source str, range: &DeclarationRange) -> &'source str {
+    &source[range.leading..range.end]
+}
+
+// ---------------------------------------------------------------------------------------------
+// The end of a braced declaration
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_function_range_covers_modifiers_through_the_closing_brace() {
+    let source = "pub fn one() -> u32 {\n    1\n}\n\npub fn two() {}\n";
+    let range = located(source, "src/lib.rs", "one", 1);
+    assert!(range.end_proven);
+    assert_eq!(text(source, &range), "pub fn one() -> u32 {\n    1\n}");
+    assert_eq!(range.leading, range.start, "nothing is attached");
+}
+
+#[test]
+fn a_brace_inside_a_string_does_not_close_the_body() {
+    let source = "pub fn one() -> &'static str {\n    \"}\"\n}\n";
+    let range = located(source, "src/lib.rs", "one", 1);
+    assert!(
+        text(source, &range).ends_with("}\"\n}"),
+        "the string's brace must not end the declaration, got {:?}",
+        text(source, &range)
+    );
+}
+
+#[test]
+fn a_brace_inside_a_comment_does_not_close_the_body() {
+    let source = "pub fn one() -> u32 {\n    // }\n    1\n}\n";
+    let range = located(source, "src/lib.rs", "one", 1);
+    assert_eq!(
+        text(source, &range),
+        "pub fn one() -> u32 {\n    // }\n    1\n}"
+    );
+}
+
+#[test]
+fn nested_braces_are_matched_to_the_outermost() {
+    let source = "pub fn one() -> u32 {\n    if true { 1 } else { 2 }\n}\n";
+    let range = located(source, "src/lib.rs", "one", 1);
+    assert!(text(source, &range).contains("else { 2 }"));
+    assert!(text(source, &range).ends_with("\n}"));
+}
+
+#[test]
+fn the_line_picks_between_same_named_declarations() {
+    let source =
+        "mod a {\n    pub fn one() -> u32 { 1 }\n}\nmod b {\n    pub fn one() -> u32 { 2 }\n}\n";
+    let first = locate(source, "src/lib.rs", "one", 2);
+    let second = locate(source, "src/lib.rs", "one", 5);
+    if let (Some(first), Some(second)) = (first, second) {
+        assert_ne!(
+            first.start, second.start,
+            "the line must select the declaration, not the first match"
+        );
+    }
+}
+
+#[test]
+fn a_declaration_without_a_body_ends_at_its_terminator() {
+    let source = "pub const ONE: u32 = 1;\n";
+    if let Some(range) = locate(source, "src/lib.rs", "ONE", 1) {
+        assert!(range.end_proven);
+        assert_eq!(text(source, &range), "pub const ONE: u32 = 1;");
+    }
+}
+
+#[test]
+fn an_unknown_name_locates_nothing() {
+    let source = "pub fn one() {}\n";
+    assert!(locate(source, "src/lib.rs", "absent", 1).is_none());
+}
+
+#[test]
+fn an_unclosed_body_stops_at_the_signature_instead_of_the_next_function() {
+    let source = "pub fn one() -> u32 {\n    1\n\npub fn two() {}\n";
+    let range = located(source, "src/lib.rs", "one", 1);
+    let text = text(source, &range);
+    assert!(!range.end_proven, "{text:?}");
+    assert!(!text.contains("fn two"), "{text:?}");
+}
+
+#[test]
+fn a_signature_without_a_body_is_not_a_proven_end() {
+    let source = "pub fn one()\n";
+    let range = located(source, "src/lib.rs", "one", 1);
+    let text = text(source, &range);
+    assert!(!range.end_proven, "{text:?}");
+    assert_eq!(text, "pub fn one()");
+}
+
+#[test]
+fn a_semicolon_inside_brackets_does_not_end_the_declaration() {
+    let source = "fn one(x: [u8; 4]) -> u32 {\n    u32::from(x[0])\n}\n";
+    let range = located(source, "src/lib.rs", "one", 1);
+    assert!(range.end_proven);
+    assert_eq!(text(source, &range), source.trim_end());
+    let constant = "const ONE: [u8; 4] = [0; 4];\nfn two() {}\n";
+    let range = super::range_at(constant, "src/lib.rs", 0);
+    assert_eq!(text(constant, &range), "const ONE: [u8; 4] = [0; 4];");
+}
+
+#[test]
+fn a_typescript_return_type_literal_is_not_the_body() {
+    let source =
+        "function one(n: number): { x: number } {\n  return { x: n };\n}\nfunction two() {}\n";
+    let range = located(source, "src/a.ts", "one", 1);
+    assert!(range.end_proven);
+    assert_eq!(
+        text(source, &range),
+        "function one(n: number): { x: number } {\n  return { x: n };\n}"
+    );
+}
+
+#[test]
+fn destructured_and_defaulted_parameters_do_not_open_the_body() {
+    let source =
+        "function one({ a, b }: { a: number; b: number } = { a: 1, b: 2 }) {\n  return a + b;\n}\n";
+    let range = located(source, "src/a.ts", "one", 1);
+    assert_eq!(text(source, &range), source.trim_end());
+    let generic = "function one(): Promise<{ a: number }> {\n  return load();\n}\n";
+    let range = super::range_at(generic, "src/a.ts", 0);
+    assert_eq!(text(generic, &range), generic.trim_end());
+}
+
+#[test]
+fn typescript_values_end_at_their_terminator() {
+    let arrow =
+        "const one = ({ a }: { a: number }): { b: number } => ({ b: a });\nconst two = 2;\n";
+    let range = super::range_at(arrow, "src/a.ts", 0);
+    assert_eq!(
+        text(arrow, &range),
+        "const one = ({ a }: { a: number }): { b: number } => ({ b: a });"
+    );
+    let routes = "export const routes = [{ path: 'a' }, { path: 'b' }];\nconst two = 2;\n";
+    let range = super::range_at(routes, "src/a.ts", 0);
+    assert_eq!(
+        text(routes, &range),
+        "export const routes = [{ path: 'a' }, { path: 'b' }];"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Python blocks
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_python_function_ends_at_its_indent_block() {
+    let source = "def one():\n    return 1\n\ndef two():\n    return 2\n";
+    let range = located(source, "src/app.py", "one", 1);
+    let text = text(source, &range);
+    assert!(text.contains("return 1"), "{text:?}");
+    assert!(!text.contains("def two"), "{text:?}");
+}
+
+#[test]
+fn a_python_signature_may_span_lines() {
+    let source = "def one(\n    a,\n    b,\n) -> int:\n    return a + b\n\ndef two():\n    pass\n";
+    let range = located(source, "src/app.py", "one", 1);
+    assert!(range.end_proven);
+    assert_eq!(
+        text(source, &range),
+        "def one(\n    a,\n    b,\n) -> int:\n    return a + b\n"
+    );
+}
+
+#[test]
+fn a_dedented_docstring_line_does_not_end_the_block() {
+    let source = "def one():\n    \"\"\"Doc.\n\nnot indented\n    \"\"\"\n    return 1\nx = 2\n";
+    let range = located(source, "src/app.py", "one", 1);
+    let text = text(source, &range);
+    assert!(text.ends_with("return 1\n"), "{text:?}");
+    assert!(!text.contains("x = 2"), "{text:?}");
+}
+
+#[test]
+fn bracket_and_backslash_continuations_do_not_end_the_block() {
+    let source = "def one():\n    x = call(\n1,\n)\n    y = 1 + \\\n2\n    return x + y\nz = 1\n";
+    let range = located(source, "src/app.py", "one", 1);
+    let text = text(source, &range);
+    assert!(text.ends_with("return x + y\n"), "{text:?}");
+    assert!(!text.contains("z = 1"), "{text:?}");
+}
+
+#[test]
+fn comment_rows_neither_end_nor_extend_the_block() {
+    let inside = "def one():\n    x = 1\n# note\n    return x\ny = 1\n";
+    let range = located(inside, "src/app.py", "one", 1);
+    assert!(text(inside, &range).ends_with("return x\n"));
+    let trailing = "def one():\n    return 1\n    # trailing\n\ndef two():\n    pass\n";
+    let range = super::range_at(trailing, "src/app.py", 0);
+    assert_eq!(text(trailing, &range), "def one():\n    return 1\n");
+}
+
+#[test]
+fn a_one_line_python_body_ends_with_its_line() {
+    let source = "def one(): return 1\ndef two(): pass\n";
+    let range = located(source, "src/app.py", "one", 1);
+    assert!(range.end_proven);
+    assert_eq!(text(source, &range), "def one(): return 1\n");
+}
+
+#[test]
+fn a_python_class_keeps_every_member() {
+    let source = "class A:\n    def m(self):\n        pass\n\n    x = 1\nb = 2\n";
+    let range = located(source, "src/app.py", "A", 1);
+    assert_eq!(
+        text(source, &range),
+        "class A:\n    def m(self):\n        pass\n\n    x = 1\n"
+    );
+}
+
+#[test]
+fn an_unterminated_python_string_is_not_a_proven_block() {
+    let source = "def one():\n    return \"\"\"never closed\n";
+    let range = located(source, "src/app.py", "one", 1);
+    assert!(!range.end_proven);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Modifiers the parser span leaves out
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn java_csharp_typescript_and_cpp_modifiers_belong_to_the_declaration() {
+    let java = "class A {\n  public static <T> java.util.List<T> one() { return null; }\n}\n";
+    let range = located(java, "src/A.java", "one", 2);
+    assert!(
+        text(java, &range).starts_with("public static <T>"),
+        "{range:?}"
+    );
+    let csharp = "class A {\n  public static async Task<int> One() { return 1; }\n}\n";
+    let range = super::locate(csharp, "src/A.cs", "One", 2).expect("one");
+    assert!(text(csharp, &range).starts_with("public static async Task<int> One()"));
+    let typescript =
+        "class B { private static readonly two = 1; public async three(): Promise<void> {} }\n";
+    let range = located(typescript, "src/b.ts", "three", 1);
+    assert_eq!(
+        text(typescript, &range),
+        "public async three(): Promise<void> {}"
+    );
+    let cpp = "static inline int one(int x) { return x; }\n";
+    let range = located(cpp, "src/a.cpp", "one", 1);
+    assert_eq!(text(cpp, &range), cpp.trim_end());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attached leading trivia
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn rust_attributes_and_doc_comments_are_attached() {
+    let source = "#![allow(dead_code)]\n//! Crate docs.\n\n/// One.\n#[inline]\n#[cfg(\n    test\n)]\npub fn one() {}\n";
+    let range = located(source, "src/lib.rs", "one", 9);
+    assert_eq!(
+        leading_text(source, &range),
+        "/// One.\n#[inline]\n#[cfg(\n    test\n)]\npub fn one() {}"
+    );
+}
+
+#[test]
+fn a_rust_doc_comment_stays_attached_across_a_blank_line_and_a_plain_comment_does_not() {
+    let doc = "fn zero() {}\n/// One.\n\nfn one() {}\n";
+    let range = located(doc, "src/lib.rs", "one", 4);
+    assert_eq!(leading_text(doc, &range), "/// One.\n\nfn one() {}");
+    let plain = "fn zero() {}\n// one\n\nfn one() {}\n";
+    let range = located(plain, "src/lib.rs", "one", 4);
+    assert_eq!(range.leading, range.start);
+}
+
+#[test]
+fn a_trailing_comment_of_the_line_above_is_not_attached() {
+    let source = "const ZERO: u32 = 0; // zero\nfn one() {}\n";
+    let range = located(source, "src/lib.rs", "one", 2);
+    assert_eq!(range.leading, range.start);
+}
+
+#[test]
+fn python_decorators_and_comments_are_attached() {
+    let source = "x = 1\n# about one\n@dec\n@other(\n  1)\ndef one():\n    pass\n";
+    let range = located(source, "src/app.py", "one", 6);
+    assert_eq!(
+        leading_text(source, &range),
+        "# about one\n@dec\n@other(\n  1)\ndef one():\n    pass\n"
+    );
+    let blank = "@dec\n\ndef one():\n    pass\n";
+    let range = super::locate(blank, "src/app.py", "one", 3).expect("one");
+    assert_eq!(range.leading, 0, "a decorator applies across a blank line");
+}
+
+#[test]
+fn a_python_method_decorator_is_attached_at_its_own_indentation() {
+    let source = "class A:\n    @property\n    def one(self):\n        return 1\n";
+    let range = located(source, "src/app.py", "one", 3);
+    assert_eq!(
+        leading_text(source, &range),
+        "@property\n    def one(self):\n        return 1\n"
+    );
+    let other = "def a():\n    x = 1\n    # tail of a\ndef one():\n    pass\n";
+    let range = located(other, "src/app.py", "one", 4);
+    assert_eq!(range.leading, range.start, "a deeper comment belongs to a");
+}
+
+#[test]
+fn a_shebang_is_never_attached() {
+    let source = "#!/usr/bin/env python\ndef one():\n    pass\n";
+    let range = located(source, "src/app.py", "one", 2);
+    assert_eq!(range.leading, range.start);
+}
+
+#[test]
+fn typescript_java_and_csharp_annotations_are_attached() {
+    let typescript = "/** d */\n@Component({\n  a: 1,\n})\nexport class One {}\n";
+    let range = located(typescript, "src/a.ts", "One", 5);
+    assert_eq!(range.leading, 0, "{range:?}");
+    let member = "class A {\n  @Input() one: string;\n  @dec()\n  two() {}\n}\n";
+    let range = located(member, "src/a.ts", "two", 4);
+    assert!(
+        member[range.leading..].starts_with("@dec()\n  two() {}"),
+        "{range:?}"
+    );
+    let java = "class A {\n  // note\n  @Override\n  public void one() {}\n}\n";
+    let range = located(java, "src/A.java", "one", 4);
+    assert!(java[range.leading..].starts_with("// note\n  @Override\n  public void one()"));
+    let csharp = "class A {\n  /// <summary>x</summary>\n  [Obsolete]\n  public void One() {}\n}\n";
+    let range = located(csharp, "src/A.cs", "One", 4);
+    assert!(
+        csharp[range.leading..].starts_with("/// <summary>x</summary>\n  [Obsolete]\n  public")
+    );
+    let go = "package a\n\n// One doc.\nfunc One() {}\n";
+    let range = located(go, "a.go", "One", 4);
+    assert!(go[range.leading..].starts_with("// One doc.\nfunc One()"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Body contents
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_braced_body_is_everything_between_its_braces() {
+    let source = "pub fn one() -> u32 {\n    1\n}\n";
+    let range = located(source, "src/lib.rs", "one", 1);
+    let (start, end) = body_range(source, "src/lib.rs", &range).expect("body");
+    assert_eq!(&source[start..end], "\n    1\n");
+    let typed = "function one(n: number): { x: number } {\n  return { x: n };\n}\n";
+    let range = super::range_at(typed, "src/a.ts", 0);
+    let (start, end) = body_range(typed, "src/a.ts", &range).expect("body");
+    assert_eq!(&typed[start..end], "\n  return { x: n };\n");
+}
+
+#[test]
+fn a_python_body_is_the_suite_after_the_signature_colon() {
+    let source = "def one(\n    a,\n) -> dict[str, int]:\n    return a\n\nx = 1\n";
+    let range = located(source, "src/app.py", "one", 1);
+    let (start, end) = body_range(source, "src/app.py", &range).expect("body");
+    assert_eq!(&source[start..end], "\n    return a\n");
+    let short = "def one(): return 1\n";
+    let range = super::range_at(short, "src/app.py", 0);
+    let (start, end) = body_range(short, "src/app.py", &range).expect("body");
+    assert_eq!(&short[start..end], " return 1\n");
+}
+
+#[test]
+fn a_declaration_without_a_proven_body_has_no_body_range() {
+    let bodiless = "trait T {\n    fn one(&self);\n}\n";
+    let range = super::range_at(bodiless, "src/lib.rs", bodiless.find("fn").expect("fn"));
+    assert!(range.end_proven);
+    assert_eq!(body_range(bodiless, "src/lib.rs", &range), None);
+    let unclosed = "pub fn one() -> u32 {\n    1\n";
+    let range = super::range_at(unclosed, "src/lib.rs", 0);
+    assert_eq!(body_range(unclosed, "src/lib.rs", &range), None);
+    let stale = DeclarationRange {
+        leading: 0,
+        start: 0,
+        end: 3,
+        end_proven: true,
+    };
+    assert_eq!(body_range("fn one() {}\n", "src/lib.rs", &stale), None);
+}

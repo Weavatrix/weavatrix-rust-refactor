@@ -687,10 +687,37 @@ app.get(\"/only\",\n\
         )
         .expect("declared tool");
     assert_eq!(status_of(&planned), "PLANNED", "{planned:?}");
+    // The plan must either remove the whole wrapped registration or be refused. Removing only
+    // `app.get("/only",` leaves `  only);` behind — brace-balanced, yet an unmatched `)` — and
+    // the apply gate's syntax regression check refuses that plan instead of writing it.
+    let original = fs::read_to_string(root.join("src/service.js")).expect("file");
+    let plan = planned.get("plan").expect("plan").clone();
+    let preview = session
+        .call(&state, "apply_edit_plan", &json!({"plan": plan}))
+        .expect("declared tool");
+    if status_of(&preview) == "PREVIEW_BLOCKED" {
+        let blamed = preview
+            .get("syntaxRegressions")
+            .and_then(Value::as_array)
+            .and_then(|found| found.first())
+            .and_then(|entry| entry.get("path"))
+            .and_then(Value::as_str);
+        assert_eq!(blamed, Some("src/service.js"), "{preview:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("src/service.js")).expect("file"),
+            original
+        );
+        return;
+    }
     let source = apply(&session, &state, &root, &planned);
     assert!(!source.contains("function only("), "{source}");
     assert!(!source.contains("/only"), "{source}");
     assert!(balanced(&source), "{source}");
+    assert_eq!(
+        source.matches('(').count(),
+        source.matches(')').count(),
+        "{source}"
+    );
 }
 
 #[test]

@@ -30,7 +30,7 @@ mod rust_type;
 mod share_method_body;
 mod signature;
 mod syntax_gate;
-mod text_scan;
+pub(crate) mod text_scan;
 
 use crate::contract;
 use crate::token::TokenStore;
@@ -286,17 +286,23 @@ pub fn call(state: &RepositoryState, name: &str, arguments: &Value) -> Result<Va
 ///
 /// The candidates ride in the refusal because without them the refusal costs a round trip: the
 /// agent has to run a graph query — measured at ~26 KB — to learn ids the resolver already saw.
+/// `candidates` is capped; `candidateCount` is how many nodes matched in all, and `truncated`
+/// says the list is not all of them.
 pub(crate) fn not_found(graph: &weavatrix_graph::Graph, symbol: &str) -> Value {
     let candidates = crate::resolve::candidate_ids(graph, symbol);
+    let count = crate::resolve::candidate_count(graph, symbol);
     json!({
         "status": "NOT_FOUND",
-        "reason": if candidates.len() > 1 {
+        "reason": if count > 1 {
             "the name matches more than one symbol; pass one of the candidate ids"
         } else {
-            "the selected symbol is not present in the active graph; pass an exact id"
+            "the selected symbol is not present in the active graph; pass an exact id \
+             (symbol:<path>#<kind>:<name>@<line>:<col>) or <path>#<name>@<line>"
         },
         "symbol": symbol,
         "candidates": candidates,
+        "candidateCount": count,
+        "truncated": count > candidates.len(),
     })
 }
 

@@ -231,7 +231,13 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
             });
         }
     };
-    match tree.dry_run(&envelope) {
+    let dry_run = tree.dry_run(&envelope);
+    if dry_run.is_ok()
+        && let Some(refusal) = super::apply::syntax_preview_refusal(root, &envelope)
+    {
+        return refusal;
+    }
+    match dry_run {
         Ok(report) => {
             let token = tokens.issue(&envelope, root);
             json!({

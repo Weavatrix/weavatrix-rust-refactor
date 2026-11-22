@@ -767,6 +767,16 @@ fn preview_plan(
     let tree = weavatrix_worktree::Worktree::open(state.root()).ok()?;
     match tree.dry_run(&envelope) {
         Ok(_) => {
+            if let Some(refusal) = super::apply::syntax_preview_refusal(state.root(), &envelope) {
+                return Some(json!({
+                    "previewed": false,
+                    "previewBlocked": refusal.get("reason").cloned().unwrap_or_default(),
+                    "syntaxRegressions": refusal
+                        .get("syntaxRegressions")
+                        .cloned()
+                        .unwrap_or_default(),
+                }));
+            }
             let token = tokens.issue(&envelope, state.root());
             Some(json!({
                 "previewed": true,

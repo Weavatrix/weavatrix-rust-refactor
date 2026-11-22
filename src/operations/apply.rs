@@ -5,21 +5,27 @@
 //! copy of a thing that already works. What this module owns is the contract: which statuses an
 //! agent sees, and the rule that a preview is the only way to get permission to write.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::envelope::read_envelope;
 use crate::token::TokenStore;
 use blazingly_json::{Value, json};
-use weavatrix_refactor_plan::EditPlan;
+use weavatrix_refactor_plan::{ApplyLimits, EditPlan, apply_edits_with_limits};
 use weavatrix_worktree::{
-    DeleteFile, RenameFile, TransactionPhase, UndoRetention, Worktree, WorktreeDryRunReport,
-    WorktreeError, WorktreeErrorCode, WorktreeOperation, WorktreePlan,
+    CreateFile, DeleteFile, RenameFile, TransactionPhase, UndoRetention, Worktree,
+    WorktreeDryRunReport, WorktreeError, WorktreeErrorCode, WorktreeLimits, WorktreeOperation,
+    WorktreePlan,
 };
 
 /// The transaction takes a plan of operations; a text edit plan is the all-`Modify` case of one.
 ///
 /// Going through the retained-apply path rather than the plain one is what makes
 /// `rollback_last_apply` possible at all: only that path keeps the previous contents.
+///
+/// The envelope's extensions map onto the other operations: `renames` (`from`, `to`, `sha256`;
+/// text edits on `from` travel with the move), `deletes` (`path`, `sha256`), and `creates`
+/// (`path`, `content`) — a new file with exactly that content, at a path that must not exist.
 fn as_worktree_plan(plan: &EditPlan) -> Result<WorktreePlan, Value> {
     let renames = extension_array(plan, "renames");
     let deletes = extension_array(plan, "deletes");
@@ -61,6 +67,9 @@ fn as_worktree_plan(plan: &EditPlan) -> Result<WorktreePlan, Value> {
         };
         operations.push(WorktreeOperation::Delete(DeleteFile::new(path, hash)));
     }
+    for (path, content) in creates(plan)? {
+        operations.push(WorktreeOperation::Create(CreateFile::new(path, content)));
+    }
     operations.extend(plan.files.iter().filter_map(|file| {
         if sources.contains(&file.path) || removed.contains(&file.path) {
             None
@@ -85,6 +94,151 @@ fn invalid_delete() -> Value {
     })
 }
 
+fn invalid_create() -> Value {
+    json!({
+        "status": "INVALID_PLAN",
+        "reason": "a create entry is missing path or content, or its path is empty",
+    })
+}
+
+/// The plan's `creates` entries as `(path, content)`, refusing a malformed one.
+fn creates(plan: &EditPlan) -> Result<Vec<(&str, &str)>, Value> {
+    extension_array(plan, "creates")
+        .iter()
+        .map(|create| {
+            match (
+                create.get("path").and_then(Value::as_str),
+                create.get("content").and_then(Value::as_str),
+            ) {
+                (Some(path), Some(content)) if !path.is_empty() => Ok((path, content)),
+                _ => Err(invalid_create()),
+            }
+        })
+        .collect()
+}
+
+/// Refuses a create whose path leaves the repository, passes through a symbolic link, or
+/// already exists — creating over an existing file would be an overwrite nobody previewed.
+fn check_creates(root: &Path, plan: &EditPlan) -> Result<(), Value> {
+    for (path, _) in creates(plan)? {
+        let parent = confined_parent(root, path, "create path")?;
+        if let Some(parent) = parent.as_deref() {
+            reject_linked_ancestor(root, parent)?;
+        }
+        let target = root.join(path);
+        if target.exists() || target.is_symlink() {
+            return Err(json!({
+                "status": "INVALID_PLAN",
+                "reason": format!(
+                    "{path} already exists; a create never overwrites. Modify it with an edit \
+                     instead, or choose a new path."
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Files the plan would leave syntactically broken although they parse today, as
+/// `(path, message)`.
+///
+/// Each modified file's resulting text is computed exactly as the worktree will write it — the
+/// same applier, v1 coordinates (1-based lines, 0-based UTF-16 characters, a byte-order mark
+/// counting as one), line endings untouched — and checked with
+/// [`super::syntax_gate::regression`]. A renamed file is checked under its destination path, a
+/// created file against an empty "before", and a deleted file not at all. A file that cannot be
+/// read or whose edits do not apply is left to the worktree, which refuses it on its own.
+fn syntax_regressions(root: &Path, plan: &EditPlan) -> Vec<(String, String)> {
+    let destinations = extension_array(plan, "renames")
+        .iter()
+        .filter_map(|rename| {
+            Some((
+                rename.get("from").and_then(Value::as_str)?,
+                rename.get("to").and_then(Value::as_str)?,
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let deleted = extension_array(plan, "deletes")
+        .iter()
+        .filter_map(|delete| delete.get("path").and_then(Value::as_str))
+        .collect::<BTreeSet<_>>();
+    let limits = WorktreeLimits::default();
+    let limits = ApplyLimits {
+        max_source_bytes: limits.max_source_bytes_per_file,
+        max_edits: limits.max_edits_per_file,
+        max_output_bytes: limits.max_output_bytes_per_file,
+    };
+    let mut found = Vec::new();
+    for file in &plan.files {
+        // A path that leaves the repository is the worktree's to refuse; it is never read here.
+        if deleted.contains(file.path.as_str()) || confined_parent(root, &file.path, "").is_err() {
+            continue;
+        }
+        let Ok(before) = std::fs::read_to_string(root.join(&file.path)) else {
+            continue;
+        };
+        let Ok(applied) = apply_edits_with_limits(&before, &file.edits, limits) else {
+            continue;
+        };
+        let checked = destinations
+            .get(file.path.as_str())
+            .copied()
+            .unwrap_or(&file.path);
+        if let Some(message) = regression_message(checked, &before, &applied.text) {
+            found.push((checked.to_owned(), message));
+        }
+    }
+    for (path, content) in creates(plan).unwrap_or_default() {
+        if let Some(message) = regression_message(path, "", content) {
+            found.push((path.to_owned(), message));
+        }
+    }
+    found
+}
+
+/// The `PREVIEW_BLOCKED` refusal for a plan that would break a file that parses today, or
+/// `None` when it breaks none.
+///
+/// For a producing tool that previews and issues its own confirmation (rather than going
+/// through `apply_edit_plan`): call it after the worktree dry run passes and before issuing a
+/// token. The refusal carries `syntaxRegressions: [{path, message}]`. `None` is not a proof the
+/// result parses — only that no check that ran saw it break; see `syntax_gate::check_kind`.
+pub(super) fn syntax_preview_refusal(root: &Path, plan: &EditPlan) -> Option<Value> {
+    let regressions = syntax_regressions(root, plan);
+    (!regressions.is_empty()).then(|| syntax_refusal("PREVIEW_BLOCKED", &regressions))
+}
+
+fn regression_message(path: &str, before: &str, after: &str) -> Option<String> {
+    super::syntax_gate::regression(path, before, after).map(|refusal| {
+        refusal
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the file no longer parses")
+            .to_owned()
+    })
+}
+
+/// The refusal for a plan that breaks files, under the status the caller's phase uses.
+fn syntax_refusal(status: &str, regressions: &[(String, String)]) -> Value {
+    let listed = regressions
+        .iter()
+        .map(|(path, message)| format!("{path}: {message}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    json!({
+        "status": status,
+        "reason": format!(
+            "the plan would leave {} file(s) that parse today unparseable, so nothing can be \
+             applied: {listed}. The producing tool's plan is wrong; do not apply it by hand.",
+            regressions.len()
+        ),
+        "syntaxRegressions": regressions
+            .iter()
+            .map(|(path, message)| json!({"path": path, "message": message}))
+            .collect::<Vec<_>>(),
+    })
+}
+
 enum PreviewError {
     Tree(WorktreeError),
     Plan(Value),
@@ -98,7 +252,9 @@ fn extension_array<'plan>(plan: &'plan EditPlan, key: &str) -> &'plan [Value] {
 }
 
 fn moves_paths(plan: &EditPlan) -> bool {
-    plan.extensions.contains_key("renames") || plan.extensions.contains_key("deletes")
+    ["renames", "deletes", "creates"]
+        .iter()
+        .any(|key| plan.extensions.contains_key(*key))
 }
 
 fn worktree(root: &std::path::Path) -> Result<Worktree, Value> {
@@ -246,9 +402,19 @@ pub(super) fn apply_edit_plan(
 }
 
 /// The preview half of `apply_edit_plan`, including a plan the worktree was never asked to read.
+///
+/// A plan the worktree accepts is still refused when it would break the syntax of a file that
+/// parses today: `PREVIEW_BLOCKED` with `syntaxRegressions`, and no token is issued.
 fn preview_answer(root: &Path, tokens: &TokenStore, tree: &Worktree, plan: &EditPlan) -> Value {
+    if let Err(refusal) = check_creates(root, plan) {
+        return refusal;
+    }
     match preview_plan(tree, plan) {
         Ok((files, total_edits)) => {
+            let regressions = syntax_regressions(root, plan);
+            if !regressions.is_empty() {
+                return syntax_refusal("PREVIEW_BLOCKED", &regressions);
+            }
             let token = tokens.issue(plan, root);
             json!({
                 "status": "PREVIEW_OK",
@@ -277,15 +443,27 @@ fn preview_answer(root: &Path, tokens: &TokenStore, tree: &Worktree, plan: &Edit
 
 /// Writes a plan whose gates have all been passed, retaining the previous contents.
 ///
-/// `weavatrix-worktree` 0.2.1 opens every destination parent during validate, and a rename into
-/// a directory that does not exist yet fails before the transaction starts. Those parents are
-/// created here, after the write gates, and only as real directories under the repository.
-/// Their paths are recorded with the undo id so rollback can remove them once they are empty.
+/// `weavatrix-worktree` 0.2.1 opens every destination parent during validate, and a rename or
+/// create into a directory that does not exist yet fails before the transaction starts. Those
+/// parents are created here, after the write gates, and only as real directories under the
+/// repository. Their paths are recorded with the undo id so rollback can remove them once they
+/// are empty.
+///
+/// The syntax regression gate runs again here, whatever produced the plan — a supplied plan, a
+/// token-stored one, or one a producing tool recomputed — so no write can break a file that
+/// parses, even if the tree moved between preview and apply.
 fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan) -> Value {
     let _lock = match super::journal::acquire(root, true) {
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
+    if let Err(refusal) = check_creates(root, plan) {
+        return refusal;
+    }
+    let regressions = syntax_regressions(root, plan);
+    if !regressions.is_empty() {
+        return syntax_refusal("INVALID_PLAN", &regressions);
+    }
     let created = match ensure_destination_parents(root, plan) {
         Ok(created) => created,
         Err(refusal) => return refusal,
@@ -301,14 +479,31 @@ fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan) -> Value {
         Ok(report) => {
             let undo_id = report.undo_id().to_string();
             super::journal::note_apply(root, &undo_id, &created);
-            json!({
+            let new_files = creates(plan)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(path, _)| path.to_owned())
+                .collect::<Vec<_>>();
+            let mut files = plan
+                .files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect::<Vec<_>>();
+            files.extend(new_files.iter().cloned());
+            let mut answer = json!({
                 "status": "APPLIED",
                 "transactionId": report.apply().transaction_id(),
                 "undoId": undo_id,
-                "files": plan.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
+                "files": files,
                 "totalEdits": plan.files.iter().map(|file| file.edits.len()).sum::<usize>(),
                 "next": "the previous contents are retained; rollback_last_apply restores them.",
-            })
+            });
+            if !new_files.is_empty()
+                && let Some(object) = answer.as_object_mut()
+            {
+                object.insert("created".to_owned(), new_files.into());
+            }
+            answer
         }
         Err(error) => {
             super::journal::prune_empty(root, &created);
@@ -391,6 +586,11 @@ fn preview_edits(tree: &Worktree, plan: &EditPlan) -> Result<(Vec<Value>, usize)
             files.push(json!({"path": to, "status": "READY"}));
         }
     }
+    for create in extension_array(plan, "creates") {
+        if let Some(path) = create.get("path").and_then(Value::as_str) {
+            files.push(json!({"path": path, "status": "READY"}));
+        }
+    }
     Ok((files, total))
 }
 
@@ -405,15 +605,30 @@ fn destination_parent_missing(error: &WorktreeError, plan: &EditPlan) -> bool {
     extension_array(plan, "renames")
         .iter()
         .any(|rename| rename.get("to").and_then(Value::as_str) == Some(path))
+        || extension_array(plan, "creates")
+            .iter()
+            .any(|create| create.get("path").and_then(Value::as_str) == Some(path))
 }
 
-fn ensure_destination_parents(root: &Path, plan: &EditPlan) -> Result<Vec<String>, Value> {
-    let mut created = Vec::new();
+/// Every path a rename or create will write that may need a parent directory made.
+fn destinations(plan: &EditPlan) -> Result<Vec<(&str, &'static str)>, Value> {
+    let mut found = Vec::new();
     for rename in extension_array(plan, "renames") {
         let Some(to) = rename.get("to").and_then(Value::as_str) else {
             return Err(invalid_rename());
         };
-        let Some(parent) = confined_parent(root, to)? else {
+        found.push((to, "rename destination"));
+    }
+    for (path, _) in creates(plan)? {
+        found.push((path, "create path"));
+    }
+    Ok(found)
+}
+
+fn ensure_destination_parents(root: &Path, plan: &EditPlan) -> Result<Vec<String>, Value> {
+    let mut created = Vec::new();
+    for (to, what) in destinations(plan)? {
+        let Some(parent) = confined_parent(root, to, what)? else {
             continue;
         };
         reject_linked_ancestor(root, &parent)?;
@@ -458,7 +673,7 @@ fn missing_dirs(root: &Path, parent: &Path) -> Vec<String> {
     created
 }
 
-fn confined_parent(root: &Path, to: &str) -> Result<Option<PathBuf>, Value> {
+fn confined_parent(root: &Path, to: &str, what: &str) -> Result<Option<PathBuf>, Value> {
     let relative = Path::new(to);
     let escapes = relative.is_absolute()
         || relative.components().any(|component| {
@@ -470,7 +685,7 @@ fn confined_parent(root: &Path, to: &str) -> Result<Option<PathBuf>, Value> {
     if escapes {
         return Err(json!({
             "status": "INVALID_PLAN",
-            "reason": format!("rename destination {to} escapes the repository"),
+            "reason": format!("{what} {to} escapes the repository"),
         }));
     }
     Ok(relative.parent().and_then(|parent| {

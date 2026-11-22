@@ -7,16 +7,40 @@
 //!
 //! So the end is found by matching the declaration's opening brace, over the tokenizer rather
 //! than the raw text: a `}` inside a string literal or a comment is not a closing brace, and
-//! counting characters would treat it as one.
+//! counting characters would treat it as one. Only a brace outside every `(...)` and `[...]`
+//! opens the body — a destructured parameter `({ a }) {` does not — and in TypeScript a brace
+//! right after `:` is a type literal (`function f(): { x: number } {`), not the body.
+//!
+//! Python has no braces: its body is the indented suite after the signature's `:`, found over
+//! the tokenizer so a docstring, a bracketed continuation or a comment at any indentation never
+//! ends it early.
+//!
+//! What sits *above* a declaration matters as much as its end. Deleting `fn one` but leaving its
+//! `#[inline]`, or moving a method without its `@decorator`, writes code that either does not
+//! compile or silently decorates the next item. [`DeclarationRange::leading`] is where that
+//! attached trivia begins.
 
 use weavatrix_parse::{Language, Token, TokenKind, tokenize};
 
 /// A declaration located in one file, in byte offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclarationRange {
-    /// First byte of the declaration, including modifiers like `pub` or `export`.
+    /// First byte of the attached leading trivia: decorators (`@x`, multi-line `@x(\n...\n)`),
+    /// Rust outer attributes `#[...]`, C# `[Attr]` and C++ `[[attr]]`, Java/Kotlin/TS
+    /// annotations, doc comments (`///`, `/** */`) and contiguous `//` or `#` comment lines
+    /// directly above with no blank line between. `leading <= start`; equal to `start` when
+    /// nothing is attached.
+    ///
+    /// An attribute or a Rust doc comment stays attached across a blank line, because the
+    /// language attaches it to the next item regardless; a plain comment does not. A Python
+    /// decorator or comment is attached only at the declaration's own indentation. A Rust inner
+    /// attribute or doc (`#![...]`, `//!`) and a shebang are never attached.
+    pub leading: usize,
+    /// First byte of the declaration, including modifiers like `pub`, `export`, `public static`
+    /// or `async`, but not decorators or comments.
     pub start: usize,
-    /// One past the last byte: the closing brace, or the terminating `;`.
+    /// One past the last byte: the closing brace, or the terminating `;`. For a Python block,
+    /// one past the newline that ends its last body line.
     pub end: usize,
     /// Whether the end was matched to a body, or is only the signature line.
     ///
@@ -68,6 +92,44 @@ pub fn locate(source: &str, path: &str, name: &str, line: u32) -> Option<Declara
     Some(range_at(source, path, start))
 }
 
+/// The byte range of a declaration's body *contents*, or `None` when it is not proven.
+///
+/// For a brace language this is everything strictly between the body's `{` and its matching
+/// `}`. For Python it is the suite after the signature's `:` — from the byte after the colon
+/// through `range.end`, so a one-line body (`def f(): return 1`) is covered too. A declaration
+/// without a body (`fn f();`, `const X = 1;`), an unproven end, or a range that no longer
+/// matches the source gives `None`: replacing "the body" there would replace something else.
+#[must_use]
+pub fn body_range(source: &str, path: &str, range: &DeclarationRange) -> Option<(usize, usize)> {
+    if !range.end_proven || range.end > source.len() || range.start >= range.end {
+        return None;
+    }
+    let language = language_of(path);
+    let tokens = language.map(|language| tokenize(source, language));
+    if language == Some(Language::Python) {
+        let block = python_block(source, tokens.as_deref()?, range.start)?;
+        return (block.end == range.end).then_some((block.colon + 1, block.end));
+    }
+    if language.is_some_and(|language| language.syntax().significant_indentation) {
+        return None;
+    }
+    let bounds = language
+        .zip(tokens.as_deref())
+        .and_then(|(language, tokens)| declaration_bounds(source, tokens, language, range.start))
+        .or_else(|| raw_brace_bounds(source, range.start))?;
+    let open = bounds.open?;
+    let close = bounds.end.checked_sub(1)?;
+    (bounds.end == range.end && source.as_bytes().get(close) == Some(&b'}') && open < close)
+        .then_some((open + 1, close))
+}
+
+fn language_of(path: &str) -> Option<Language> {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(Language::from_extension)
+}
+
 /// The declaration named on `line`, even when the parser did not record it.
 ///
 /// The graph already names the line. A missing parser record starts the range there, and the end
@@ -85,12 +147,19 @@ fn fallback_start(source: &str, line: u32) -> Option<usize> {
 }
 
 /// A range whose end is matched, or the signature line when matching cannot see a body.
-fn range_at(source: &str, path: &str, start: usize) -> DeclarationRange {
-    let language = path
-        .rsplit_once('.')
-        .and_then(|(_, extension)| Language::from_extension(extension));
-    if let Some(end) = matched_end(source, language, start) {
+fn range_at(source: &str, path: &str, parsed_start: usize) -> DeclarationRange {
+    let language = language_of(path);
+    let tokens = language.map(|language| tokenize(source, language));
+    let (start, leading) = match (language, tokens.as_deref()) {
+        (Some(language), Some(tokens)) => {
+            let start = with_modifiers(source, tokens, language, parsed_start);
+            (start, attached_leading(source, tokens, language, start))
+        }
+        _ => (parsed_start, parsed_start),
+    };
+    if let Some(end) = matched_end(source, language, tokens.as_deref(), start) {
         return DeclarationRange {
+            leading,
             start,
             end,
             end_proven: true,
@@ -98,6 +167,7 @@ fn range_at(source: &str, path: &str, start: usize) -> DeclarationRange {
     }
     let end = signature_line_end(source, start).unwrap_or_else(|| declaration_floor(source, start));
     DeclarationRange {
+        leading,
         start,
         end,
         end_proven: false,
@@ -138,79 +208,28 @@ fn contains_word(line: &str, name: &str) -> bool {
 }
 
 /// A body end that was actually matched. The signature line is not a match.
-fn matched_end(source: &str, language: Option<Language>, start: usize) -> Option<usize> {
-    if language.is_some_and(|language| language.syntax().significant_indentation) {
-        return indent_block_end(source, start);
-    }
-    language
-        .and_then(|language| declaration_end(source, language, start))
-        .or_else(|| raw_brace_end(source, start))
-}
-
-fn signature_line_end(source: &str, start: usize) -> Option<usize> {
-    let rest = source.get(start..)?;
-    Some(start + rest.find('\n').unwrap_or(rest.len()))
-}
-
-/// Matches `{` `}` over the raw text, skipping strings and comments.
-fn raw_brace_end(source: &str, start: usize) -> Option<usize> {
-    let text = source.get(start..)?;
-    let mut depth = 0_i32;
-    let mut opened = false;
-    let mut chars = text.char_indices().peekable();
-    while let Some((offset, character)) = chars.next() {
-        match character {
-            '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => {
-                chars.next();
-                while chars.peek().is_some_and(|(_, next)| *next != '\n') {
-                    chars.next();
-                }
-            }
-            '/' if chars.peek().is_some_and(|(_, next)| *next == '*') => {
-                chars.next();
-                while let Some((_, current)) = chars.next() {
-                    if current == '*' && chars.peek().is_some_and(|(_, next)| *next == '/') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            '"' | '\'' | '`' => skip_raw_string(&mut chars, character),
-            '{' => {
-                depth += 1;
-                opened = true;
-            }
-            '}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(start + offset + character.len_utf8());
-                }
-            }
-            ';' if !opened => return Some(start + offset + character.len_utf8()),
-            _ => {}
+fn matched_end(
+    source: &str,
+    language: Option<Language>,
+    tokens: Option<&[Token]>,
+    start: usize,
+) -> Option<usize> {
+    match (language, tokens) {
+        (Some(Language::Python), Some(tokens)) => {
+            python_block(source, tokens, start).map(|block| block.end)
         }
-    }
-    None
-}
-
-fn skip_raw_string(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, quote: char) {
-    let mut escaped = false;
-    for (_, character) in chars.by_ref() {
-        if escaped {
-            escaped = false;
-            continue;
+        (Some(language), _) if language.syntax().significant_indentation => {
+            indent_block_end(source, start)
         }
-        if character == '\\' {
-            escaped = true;
-            continue;
-        }
-        if character == quote {
-            break;
-        }
+        (Some(language), Some(tokens)) => declaration_bounds(source, tokens, language, start)
+            .or_else(|| raw_brace_bounds(source, start))
+            .map(|bounds| bounds.end),
+        _ => raw_brace_bounds(source, start).map(|bounds| bounds.end),
     }
 }
 
-/// The exclusive end of an indented body, when a deeper line follows the signature.
+/// The exclusive end of an indented body by indentation alone, for YAML and prose, which have
+/// no `:`-terminated signatures for [`python_block`] to anchor on.
 fn indent_block_end(source: &str, start: usize) -> Option<usize> {
     let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
     let base = indent_width(source[line_start..].split('\n').next().unwrap_or(""));
@@ -236,44 +255,166 @@ fn indent_block_end(source: &str, start: usize) -> Option<usize> {
     end
 }
 
-fn indent_width(line: &str) -> usize {
-    line.chars()
-        .take_while(|character| *character == ' ' || *character == '\t')
-        .map(|character| if character == '\t' { 4 } else { 1 })
-        .sum()
+fn signature_line_end(source: &str, start: usize) -> Option<usize> {
+    let rest = source.get(start..)?;
+    Some(start + rest.find('\n').unwrap_or(rest.len()))
 }
 
-/// The offset one past whatever ends the declaration starting at `start`.
-///
-/// A braced declaration ends at the brace matching its first one; a declaration without a body
-/// ends at its terminator. Returns `None` when neither is found — an indentation-delimited
-/// language, or a file that ends mid-declaration — so the caller knows the end is unproven
-/// rather than being handed a plausible guess.
-fn declaration_end(source: &str, language: Language, start: usize) -> Option<usize> {
-    let tokens = tokenize(source, language);
-    let mut depth = 0_u32;
-    let mut opened = false;
-    for token in tokens.iter().skip_while(|token| token.end <= start) {
-        if !is_code(token) {
-            continue;
-        }
-        let text = source.get(token.start..token.end)?;
-        for (offset, character) in text.char_indices() {
-            match character {
-                '{' => {
-                    depth += 1;
-                    opened = true;
+/// Where a declaration's body opens, if it has one, and where the declaration ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    /// The body's opening `{`; `None` for a declaration ended by `;`.
+    open: Option<usize>,
+    end: usize,
+}
+
+/// Matches `{` `}` over the raw text, skipping strings and comments.
+fn raw_brace_bounds(source: &str, start: usize) -> Option<Bounds> {
+    let text = source.get(start..)?;
+    let mut depth = 0_i32;
+    let mut grouping = 0_i32;
+    let mut open = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((offset, character)) = chars.next() {
+        match character {
+            '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => {
+                chars.next();
+                while chars.peek().is_some_and(|(_, next)| *next != '\n') {
+                    chars.next();
                 }
-                '}' if depth > 0 => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(token.start + offset + character.len_utf8());
+            }
+            '/' if chars.peek().is_some_and(|(_, next)| *next == '*') => {
+                chars.next();
+                while let Some((_, current)) = chars.next() {
+                    if current == '*' && chars.peek().is_some_and(|(_, next)| *next == '/') {
+                        chars.next();
+                        break;
                     }
                 }
-                // A terminator before any brace ends a declaration that has no body.
-                ';' if !opened => return Some(token.start + offset + character.len_utf8()),
+            }
+            '"' | '\'' | '`' => skip_raw_string(&mut chars, character),
+            '(' | '[' if open.is_none() => grouping += 1,
+            ')' | ']' if open.is_none() => grouping = (grouping - 1).max(0),
+            '{' if open.is_some() => depth += 1,
+            '{' if grouping == 0 => {
+                depth = 1;
+                open = Some(start + offset);
+            }
+            '}' if open.is_some() => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(Bounds {
+                        open,
+                        end: start + offset + character.len_utf8(),
+                    });
+                }
+            }
+            ';' if open.is_none() && grouping == 0 => {
+                return Some(Bounds {
+                    open: None,
+                    end: start + offset + character.len_utf8(),
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_raw_string(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, quote: char) {
+    let mut escaped = false;
+    for (_, character) in chars.by_ref() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        if character == quote {
+            break;
+        }
+    }
+}
+
+/// The offset one past whatever ends the declaration starting at `start`, and its body brace.
+///
+/// A braced declaration ends at the brace matching its body's; a declaration without a body
+/// ends at a `;` outside every bracket. Returns `None` when neither is found — a file that ends
+/// mid-declaration — so the caller knows the end is unproven rather than being handed a
+/// plausible guess.
+fn declaration_bounds(
+    source: &str,
+    tokens: &[Token],
+    language: Language,
+    start: usize,
+) -> Option<Bounds> {
+    let typed = matches!(language, Language::TypeScript | Language::JavaScript);
+    let mut grouping = 0_u32;
+    let mut angle = 0_u32;
+    let mut type_literal = 0_u32;
+    let mut depth = 0_u32;
+    let mut open = None;
+    let mut previous: Option<&Token> = None;
+    for token in tokens.iter().skip_while(|token| token.end <= start) {
+        if !is_code(token) || is_layout(token) {
+            continue;
+        }
+        let text = token.text(source);
+        let follows = previous.map(|previous| previous.text(source));
+        let adjacent = previous.is_some_and(|previous| previous.end == token.start);
+        previous = Some(token);
+        if token.kind != TokenKind::Punctuation {
+            continue;
+        }
+        if let Some(body) = open {
+            match text {
+                "{" => depth += 1,
+                "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(Bounds {
+                            open: Some(body),
+                            end: token.end,
+                        });
+                    }
+                }
                 _ => {}
             }
+            continue;
+        }
+        if type_literal > 0 {
+            match text {
+                "{" => type_literal += 1,
+                "}" => type_literal -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match text {
+            "(" | "[" => grouping += 1,
+            ")" | "]" => grouping = grouping.saturating_sub(1),
+            "<" if typed && grouping == 0 => angle += 1,
+            // `=>` and `->` are arrows, not the end of a type argument list.
+            ">" if typed && grouping == 0 && !(adjacent && matches!(follows, Some("=" | "-"))) => {
+                angle = angle.saturating_sub(1);
+            }
+            "{" if grouping == 0 && angle == 0 => {
+                if typed && follows == Some(":") {
+                    type_literal = 1;
+                } else {
+                    open = Some(token.start);
+                    depth = 1;
+                }
+            }
+            ";" if grouping == 0 && angle == 0 => {
+                return Some(Bounds {
+                    open: None,
+                    end: token.end,
+                });
+            }
+            _ => {}
         }
     }
     None
@@ -291,102 +432,484 @@ fn is_code(token: &Token) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::locate;
+fn is_layout(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        TokenKind::Whitespace | TokenKind::Newline | TokenKind::Indent
+    )
+}
 
-    #[test]
-    fn a_function_range_covers_modifiers_through_the_closing_brace() {
-        let source = "pub fn one() -> u32 {\n    1\n}\n\npub fn two() {}\n";
-        let range = locate(source, "src/lib.rs", "one", 1).expect("declaration");
-        assert!(range.end_proven);
-        assert_eq!(
-            &source[range.start..range.end],
-            "pub fn one() -> u32 {\n    1\n}"
-        );
-    }
+// ---------------------------------------------------------------------------------------------
+// Python blocks
+// ---------------------------------------------------------------------------------------------
 
-    #[test]
-    fn a_brace_inside_a_string_does_not_close_the_body() {
-        let source = "pub fn one() -> &'static str {\n    \"}\"\n}\n";
-        let range = locate(source, "src/lib.rs", "one", 1).expect("declaration");
-        assert!(
-            source[range.start..range.end].ends_with("}\"\n}"),
-            "the string's brace must not end the declaration, got {:?}",
-            &source[range.start..range.end]
-        );
-    }
+/// A Python block: the signature's `:` and one past the newline that ends the last body line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Block {
+    colon: usize,
+    end: usize,
+}
 
-    #[test]
-    fn a_brace_inside_a_comment_does_not_close_the_body() {
-        let source = "pub fn one() -> u32 {\n    // }\n    1\n}\n";
-        let range = locate(source, "src/lib.rs", "one", 1).expect("declaration");
-        assert_eq!(
-            &source[range.start..range.end],
-            "pub fn one() -> u32 {\n    // }\n    1\n}"
-        );
-    }
-
-    #[test]
-    fn nested_braces_are_matched_to_the_outermost() {
-        let source = "pub fn one() -> u32 {\n    if true { 1 } else { 2 }\n}\n";
-        let range = locate(source, "src/lib.rs", "one", 1).expect("declaration");
-        assert!(source[range.start..range.end].contains("else { 2 }"));
-        assert!(source[range.start..range.end].ends_with("\n}"));
-    }
-
-    #[test]
-    fn the_line_picks_between_same_named_declarations() {
-        let source = "mod a {\n    pub fn one() -> u32 { 1 }\n}\nmod b {\n    pub fn one() -> u32 { 2 }\n}\n";
-        let first = locate(source, "src/lib.rs", "one", 2);
-        let second = locate(source, "src/lib.rs", "one", 5);
-        if let (Some(first), Some(second)) = (first, second) {
-            assert_ne!(
-                first.start, second.start,
-                "the line must select the declaration, not the first match"
-            );
+/// The block a Python declaration starting at `start` owns, over the tokenizer.
+///
+/// The signature may span lines inside brackets or after a backslash; it ends at the first `:`
+/// outside every bracket. Code after that colon on the same logical line is a one-line body.
+/// Otherwise every following logical line indented deeper than the declaration belongs to it;
+/// a row that starts inside a multi-line string or an open bracket, or after a backslash, is a
+/// continuation and never ends the block, and a comment-only row at any indentation neither
+/// ends nor extends it. An unterminated literal makes the block unprovable.
+fn python_block(source: &str, tokens: &[Token], start: usize) -> Option<Block> {
+    let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
+    let base = indent_width(source[line_start..].split('\n').next().unwrap_or(""));
+    let first = tokens.iter().position(|token| token.end > start)?;
+    // The signature: find its `:` before the logical line ends.
+    let mut grouping = 0_u32;
+    let mut index = first;
+    let colon = loop {
+        let token = tokens.get(index)?;
+        match token.kind {
+            TokenKind::Unterminated => return None,
+            TokenKind::Newline if grouping == 0 && !continued(source, tokens, index) => {
+                return None;
+            }
+            TokenKind::Punctuation => match token.text(source) {
+                "(" | "[" | "{" => grouping += 1,
+                ")" | "]" | "}" => grouping = grouping.saturating_sub(1),
+                ":" if grouping == 0 => break index,
+                _ => {}
+            },
+            _ => {}
         }
+        index += 1;
+    };
+    let colon_offset = tokens[colon].start;
+    // A one-line body: code after the colon on the same logical line.
+    let (line_end, has_code) = logical_line(source, tokens, colon + 1)?;
+    if has_code {
+        return Some(Block {
+            colon: colon_offset,
+            end: line_end.1,
+        });
     }
-
-    #[test]
-    fn a_declaration_without_a_body_ends_at_its_terminator() {
-        let source = "pub const ONE: u32 = 1;\n";
-        if let Some(range) = locate(source, "src/lib.rs", "ONE", 1) {
-            assert!(range.end_proven);
-            assert_eq!(&source[range.start..range.end], "pub const ONE: u32 = 1;");
+    let mut cursor = line_end.0;
+    let mut end = None;
+    while cursor < tokens.len() {
+        let row_start = tokens[cursor].start;
+        let mut lead = cursor;
+        while tokens
+            .get(lead)
+            .is_some_and(|token| matches!(token.kind, TokenKind::Indent | TokenKind::Whitespace))
+        {
+            lead += 1;
         }
+        let Some(head) = tokens.get(lead) else {
+            break;
+        };
+        if head.kind == TokenKind::Newline {
+            cursor = lead + 1;
+            continue;
+        }
+        let comment_only = head.kind == TokenKind::LineComment
+            && tokens
+                .get(lead + 1)
+                .is_none_or(|next| next.kind == TokenKind::Newline);
+        if comment_only {
+            cursor = lead + 2;
+            continue;
+        }
+        if indent_width(&source[row_start..head.start]) <= base {
+            break;
+        }
+        let ((next, after), _) = logical_line(source, tokens, lead)?;
+        end = Some(after);
+        cursor = next;
     }
+    end.map(|end| Block {
+        colon: colon_offset,
+        end,
+    })
+}
 
-    #[test]
-    fn an_unknown_name_locates_nothing() {
-        let source = "pub fn one() {}\n";
-        assert!(locate(source, "src/lib.rs", "absent", 1).is_none());
+/// Scans the logical line starting at token `from`: the index of the token after its closing
+/// newline, the byte offset after that newline (or the end of the file), and whether it holds
+/// any code. `None` when an unterminated literal makes the line unprovable.
+fn logical_line(source: &str, tokens: &[Token], from: usize) -> Option<((usize, usize), bool)> {
+    let mut grouping = 0_u32;
+    let mut code = false;
+    let mut index = from;
+    while let Some(token) = tokens.get(index) {
+        match token.kind {
+            TokenKind::Unterminated => return None,
+            TokenKind::Newline if grouping == 0 && !continued(source, tokens, index) => {
+                return Some(((index + 1, token.end), code));
+            }
+            TokenKind::Whitespace
+            | TokenKind::Indent
+            | TokenKind::Newline
+            | TokenKind::LineComment => {}
+            TokenKind::Punctuation => {
+                let text = token.text(source);
+                match text {
+                    "(" | "[" | "{" => grouping += 1,
+                    ")" | "]" | "}" => grouping = grouping.saturating_sub(1),
+                    _ => {}
+                }
+                code |= text != "\\";
+            }
+            _ => code = true,
+        }
+        index += 1;
     }
+    Some(((tokens.len(), source.len()), code))
+}
 
-    #[test]
-    fn an_unclosed_body_stops_at_the_signature_instead_of_the_next_function() {
-        let source = "pub fn one() -> u32 {\n    1\n\npub fn two() {}\n";
-        let range = locate(source, "src/lib.rs", "one", 1).expect("declaration");
-        let text = &source[range.start..range.end];
-        assert!(!range.end_proven, "{text:?}");
-        assert!(!text.contains("fn two"), "{text:?}");
-    }
+/// Whether the newline token at `index` follows a backslash continuation.
+fn continued(source: &str, tokens: &[Token], index: usize) -> bool {
+    tokens[..index]
+        .iter()
+        .rev()
+        .find(|token| !matches!(token.kind, TokenKind::Whitespace))
+        .is_some_and(|token| token.kind == TokenKind::Punctuation && token.text(source) == "\\")
+}
 
-    #[test]
-    fn a_signature_without_a_body_is_not_a_proven_end() {
-        let source = "pub fn one()\n";
-        let range = locate(source, "src/lib.rs", "one", 1).expect("declaration");
-        let text = &source[range.start..range.end];
-        assert!(!range.end_proven, "{text:?}");
-        assert_eq!(text, "pub fn one()");
-    }
+fn indent_width(line: &str) -> usize {
+    line.chars()
+        .take_while(|character| *character == ' ' || *character == '\t')
+        .map(|character| if character == '\t' { 4 } else { 1 })
+        .sum()
+}
 
-    #[test]
-    fn a_python_function_ends_at_its_indent_block() {
-        let source = "def one():\n    return 1\n\ndef two():\n    return 2\n";
-        let range = locate(source, "src/app.py", "one", 1).expect("declaration");
-        let text = &source[range.start..range.end];
-        assert!(text.contains("return 1"), "{text:?}");
-        assert!(!text.contains("def two"), "{text:?}");
+// ---------------------------------------------------------------------------------------------
+// Modifiers and attached leading trivia
+// ---------------------------------------------------------------------------------------------
+
+/// Modifier keywords a parser span may leave out, by language.
+fn modifier_words(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::Java => &[
+            "public",
+            "private",
+            "protected",
+            "static",
+            "final",
+            "abstract",
+            "synchronized",
+            "native",
+            "default",
+            "strictfp",
+            "transient",
+            "volatile",
+            "sealed",
+        ],
+        Language::CSharp => &[
+            "public",
+            "private",
+            "protected",
+            "internal",
+            "static",
+            "readonly",
+            "virtual",
+            "override",
+            "abstract",
+            "sealed",
+            "async",
+            "extern",
+            "unsafe",
+            "new",
+            "partial",
+            "const",
+            "volatile",
+            "required",
+            "file",
+        ],
+        Language::TypeScript | Language::JavaScript => &[
+            "export",
+            "default",
+            "declare",
+            "public",
+            "private",
+            "protected",
+            "static",
+            "readonly",
+            "async",
+            "abstract",
+            "override",
+            "accessor",
+            "get",
+            "set",
+        ],
+        Language::Python => &["async"],
+        _ => &[],
     }
 }
+
+/// Words that end a C or C++ return type walk: they begin a statement, not a declaration.
+const C_STATEMENT_WORDS: [&str; 14] = [
+    "return",
+    "else",
+    "case",
+    "goto",
+    "throw",
+    "do",
+    "if",
+    "while",
+    "for",
+    "switch",
+    "sizeof",
+    "new",
+    "delete",
+    "co_return",
+];
+
+/// `start` widened back over modifiers on the same line that the parser's span left out:
+/// `public static` before a Java or C# return type, `private async` before a TypeScript class
+/// member, `static inline int` before a C++ function name.
+fn with_modifiers(source: &str, tokens: &[Token], language: Language, start: usize) -> usize {
+    let Some(mut cursor) = tokens.iter().position(|token| token.start >= start) else {
+        return start;
+    };
+    let words = modifier_words(language);
+    let c_like = matches!(language, Language::C | Language::Cpp);
+    let mut widened = start;
+    loop {
+        let mut previous = cursor;
+        while previous > 0 && matches!(tokens[previous - 1].kind, TokenKind::Whitespace) {
+            previous -= 1;
+        }
+        let Some(token) = previous.checked_sub(1).map(|index| &tokens[index]) else {
+            break;
+        };
+        let text = token.text(source);
+        let accepted = match token.kind {
+            TokenKind::Identifier => {
+                words.contains(&text) || (c_like && !C_STATEMENT_WORDS.contains(&text))
+            }
+            TokenKind::Punctuation => {
+                (c_like && matches!(text, "*" | "&" | ":" | "~"))
+                    // A generator method: `*items()`, `async *items()`.
+                    || (text == "*"
+                        && matches!(language, Language::TypeScript | Language::JavaScript))
+            }
+            _ => false,
+        };
+        if accepted {
+            widened = token.start;
+            cursor = previous - 1;
+            continue;
+        }
+        // A type argument list before the return type: `public <T> List<T> f()`.
+        if text == ">"
+            && (c_like || matches!(language, Language::Java | Language::CSharp))
+            && let Some(open) = match_backward(source, tokens, previous - 1, "<", ">")
+            && tokens[open..previous]
+                .iter()
+                .all(|token| token.kind != TokenKind::Newline)
+        {
+            widened = tokens[open].start;
+            cursor = open;
+            continue;
+        }
+        break;
+    }
+    widened
+}
+
+/// One item that can sit above a declaration.
+#[derive(Debug, Clone, Copy)]
+struct Attached {
+    start: usize,
+    /// An attribute or decorator: the language attaches it even across a blank line.
+    attribute: bool,
+    /// A blank line separates it from what is below it.
+    blank_below: bool,
+    line: u32,
+}
+
+/// Where the trivia attached above the declaration at `start` begins.
+fn attached_leading(source: &str, tokens: &[Token], language: Language, start: usize) -> usize {
+    let Some(first) = tokens.iter().position(|token| token.start >= start) else {
+        return start;
+    };
+    let declaration_indent = indent_before(source, start);
+    let mut cursor = first;
+    let mut items: Vec<Attached> = Vec::new();
+    let stop_line = loop {
+        let mut newlines = 0;
+        while cursor > 0 && is_layout(&tokens[cursor - 1]) {
+            if tokens[cursor - 1].kind == TokenKind::Newline {
+                newlines += 1;
+            }
+            cursor -= 1;
+        }
+        let Some(index) = cursor.checked_sub(1) else {
+            break None;
+        };
+        let Some((item_start, attribute)) = recognise_item(source, tokens, index, language) else {
+            let token = &tokens[index];
+            let ends_on =
+                token.line + u32::try_from(token.text(source).matches('\n').count()).unwrap_or(0);
+            break Some(ends_on);
+        };
+        let item = &tokens[item_start];
+        if language == Language::Python && indent_before(source, item.start) != declaration_indent {
+            // A comment at another indentation belongs to the code around it, and a
+            // decorator at another indentation is not this declaration's.
+            break None;
+        }
+        items.push(Attached {
+            start: item.start,
+            attribute,
+            blank_below: newlines >= 2,
+            line: item.line,
+        });
+        cursor = item_start;
+    };
+    // An item that shares its line with code before it is that code's trailing comment.
+    if let Some(line) = stop_line {
+        while items.last().is_some_and(|item| item.line == line) {
+            items.pop();
+        }
+    }
+    // Everything up to the topmost attribute is attached; above it, only comments with no
+    // blank line between them and what they sit on.
+    let (mut leading, next) = match items.iter().rposition(|item| item.attribute) {
+        Some(top) => (items[top].start, top + 1),
+        None => (start, 0),
+    };
+    for item in &items[next..] {
+        if item.blank_below {
+            break;
+        }
+        leading = item.start;
+    }
+    leading
+}
+
+/// The indentation width of the line `offset` is on, up to `offset`.
+fn indent_before(source: &str, offset: usize) -> usize {
+    let line_start = source[..offset].rfind('\n').map_or(0, |index| index + 1);
+    indent_width(&source[line_start..offset])
+}
+
+/// The token index an attachable item at token `index` starts at, and whether it is an
+/// attribute, or `None` when that token ends something else.
+fn recognise_item(
+    source: &str,
+    tokens: &[Token],
+    index: usize,
+    language: Language,
+) -> Option<(usize, bool)> {
+    let token = &tokens[index];
+    let text = token.text(source);
+    let decorated = matches!(
+        language,
+        Language::Python
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Java
+            | Language::Swift
+    );
+    match token.kind {
+        TokenKind::LineComment | TokenKind::BlockComment => {
+            if language == Language::Rust && (text.starts_with("//!") || text.starts_with("/*!")) {
+                return None;
+            }
+            if text.starts_with("#!") {
+                return None;
+            }
+            let doc = language == Language::Rust
+                && ((text.starts_with("///") && !text.starts_with("////"))
+                    || (text.starts_with("/**") && !text.starts_with("/***") && text != "/**/"));
+            Some((index, doc))
+        }
+        TokenKind::Punctuation
+            if text == "]"
+                && matches!(
+                    language,
+                    Language::Rust | Language::CSharp | Language::C | Language::Cpp
+                ) =>
+        {
+            let open = match_backward(source, tokens, index, "[", "]")?;
+            if language != Language::Rust {
+                return Some((open, true));
+            }
+            let hash = previous_significant(tokens, open)?;
+            (tokens[hash].text(source) == "#").then_some((hash, true))
+        }
+        TokenKind::Punctuation if text == ")" && decorated => {
+            let open = match_backward(source, tokens, index, "(", ")")?;
+            let name = dotted_name_start(source, tokens, open)?;
+            let at = previous_significant(tokens, name)?;
+            (tokens[at].text(source) == "@").then_some((at, true))
+        }
+        TokenKind::Identifier if decorated => {
+            let name = dotted_name_start(source, tokens, index + 1)?;
+            let at = previous_significant(tokens, name)?;
+            (tokens[at].text(source) == "@").then_some((at, true))
+        }
+        _ => None,
+    }
+}
+
+/// The previous token before `index` on the same line, skipping spaces.
+fn previous_significant(tokens: &[Token], index: usize) -> Option<usize> {
+    let mut cursor = index;
+    while cursor > 0 {
+        cursor -= 1;
+        match tokens[cursor].kind {
+            TokenKind::Whitespace => {}
+            TokenKind::Newline | TokenKind::Indent => return None,
+            _ => return Some(cursor),
+        }
+    }
+    None
+}
+
+/// The first token of a dotted name `a.b.c` that ends right before token `end`.
+fn dotted_name_start(source: &str, tokens: &[Token], end: usize) -> Option<usize> {
+    let mut name = previous_significant(tokens, end)?;
+    if tokens[name].kind != TokenKind::Identifier {
+        return None;
+    }
+    while let Some(dot) = previous_significant(tokens, name) {
+        if tokens[dot].text(source) != "." {
+            break;
+        }
+        let before = previous_significant(tokens, dot)?;
+        if tokens[before].kind != TokenKind::Identifier {
+            return None;
+        }
+        name = before;
+    }
+    Some(name)
+}
+
+/// The index of the `open` token matching the `close` token at `index`, over code tokens.
+fn match_backward(
+    source: &str,
+    tokens: &[Token],
+    index: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    let mut depth = 0_u32;
+    for cursor in (0..=index).rev() {
+        let token = &tokens[cursor];
+        if token.kind != TokenKind::Punctuation {
+            continue;
+        }
+        let text = token.text(source);
+        if text == close {
+            depth += 1;
+        } else if text == open {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(cursor);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

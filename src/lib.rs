@@ -27,6 +27,7 @@ pub mod coordinates;
 pub mod declaration;
 pub mod envelope;
 pub mod evidence;
+pub mod lexical;
 pub mod operations;
 pub mod plan;
 pub mod resolve;

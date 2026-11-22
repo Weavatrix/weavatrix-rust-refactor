@@ -22,6 +22,7 @@ pub struct PlanBuilder {
     current: Option<usize>,
     renames: Vec<Value>,
     deletes: Vec<Value>,
+    creates: Vec<Value>,
 }
 
 impl PlanBuilder {
@@ -35,6 +36,7 @@ impl PlanBuilder {
             current: None,
             renames: Vec::new(),
             deletes: Vec::new(),
+            creates: Vec::new(),
         }
     }
 
@@ -73,6 +75,18 @@ impl PlanBuilder {
         self
     }
 
+    /// Records a new file with exactly `content` at a repository-relative `path`.
+    ///
+    /// The applier refuses the whole plan if `path` already exists or leaves the repository,
+    /// creates missing parent directories, and `rollback_last_apply` deletes the file again.
+    /// A file being created takes no text edits: its content is final here.
+    #[must_use]
+    pub fn create(mut self, path: &str, content: impl Into<String>) -> Self {
+        self.creates
+            .push(json!({"path": path, "content": content.into()}));
+        self
+    }
+
     /// Adds one byte-exact edit to the file opened last.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -105,6 +119,7 @@ impl PlanBuilder {
     pub fn is_empty(&self) -> bool {
         self.renames.is_empty()
             && self.deletes.is_empty()
+            && self.creates.is_empty()
             && self.files.iter().all(|(_, _, edits)| edits.is_empty())
     }
 
@@ -128,6 +143,9 @@ impl PlanBuilder {
         }
         if !self.deletes.is_empty() {
             plan["deletes"] = Value::Array(self.deletes);
+        }
+        if !self.creates.is_empty() {
+            plan["creates"] = Value::Array(self.creates);
         }
         plan
     }
@@ -198,6 +216,21 @@ mod tests {
             "LEXICAL_EXACT",
         );
         assert!(!filled.is_empty());
+    }
+
+    #[test]
+    fn a_create_is_carried_and_is_not_empty() {
+        let builder = PlanBuilder::new("move_symbol").create("src/b.rs", "pub fn b() {}\n");
+        assert!(!builder.is_empty());
+        let plan = builder.build();
+        assert_eq!(
+            plan.get("creates")
+                .and_then(Value::as_array)
+                .and_then(|creates| creates.first())
+                .and_then(|create| create.get("path"))
+                .and_then(Value::as_str),
+            Some("src/b.rs")
+        );
     }
 
     #[test]
