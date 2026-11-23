@@ -1,11 +1,11 @@
-//! Import statements for languages the original counters did not read.
+//! Import statements of the token-read languages: JavaScript and TypeScript, Go, Java, C#, C
+//! and C++, and Kotlin (read from the line, because parse 0.3.5 does not tokenize it).
 //!
-//! Java, C# and C++ are tokenised by `weavatrix-parse`. Kotlin is not a language in parse 0.3.5,
-//! so its imports are read from the line. A star, a header and a namespace stay in place: an
-//! occurrence count cannot prove them unused. A name that appears only inside a string or a
-//! comment is not a use.
+//! Every reader is strict. A statement in a shape the reader does not know is skipped with a
+//! reason (JS, Go) or is not an import at all (a C# `using (...)` statement, a C++ `using` inside
+//! braces). Every loop runs on the caller's [`Fuel`].
 
-use super::organize_imports::{Binding, Import, Unnamed, is_code};
+use super::organize_imports::{Binding, Fuel, Import, Unnamed, is_code};
 use super::text_scan::trivia_spans;
 use weavatrix_parse::{Token, TokenKind};
 
@@ -15,70 +15,625 @@ const HEADER: &str = "a header can be required for macros or types that do not n
 const STATIC_USING: &str = "a static using brings members into scope without the type name \
      appearing, so it was not removed";
 const NAMESPACE: &str = "a using-directive names a namespace, so it was not removed";
+const GLOBAL_USING: &str = "a global using applies to every file of the project, whose uses are \
+     not counted here";
+const HEADER_USING: &str = "a using-declaration in a header is visible to every file that \
+     includes it, whose uses are not counted here";
+const JS_UNNAMED: &str = "a default or namespace import can be used by a transform rather than \
+     by name (React under JSX), so its occurrences prove nothing";
+const JS_UNREAD: &str = "the import statement is not in a shape this reader understands, so it \
+     was left in place";
+pub(super) const GO_SIDE: &str = "a blank or dot import is used for its side effects, so it was \
+     not removed";
+const GO_PACKAGE: &str = "the package name can differ from the last segment of this path, so \
+     its occurrences prove nothing";
+const GO_UNREAD: &str = "the import declaration is not in a shape this reader understands, so it \
+     was left in place";
 
-pub(super) fn java_imports(source: &str, tokens: &[Token]) -> Vec<Import> {
+/// Holds that are reported whether or not the name occurs: they never bind a usable name.
+pub(super) fn always_reported(reason: &str) -> bool {
+    reason == GO_SIDE
+}
+
+fn code_tokens(tokens: &[Token]) -> Vec<&Token> {
+    tokens.iter().filter(|token| is_code(token)).collect()
+}
+
+fn text_at<'a>(source: &'a str, code: &[&Token], index: usize) -> Option<&'a str> {
+    code.get(index).map(|token| token.text(source))
+}
+
+// ---------------------------------------------------------------------------------------------
+// JavaScript and TypeScript
+// ---------------------------------------------------------------------------------------------
+
+/// Every static `import` declaration. `import(...)`, `import.meta` and `x.import` are not.
+pub(super) fn script_imports(source: &str, tokens: &[Token], fuel: &mut Fuel) -> Vec<Import> {
     let code = code_tokens(tokens);
     let mut found = Vec::new();
     let mut at = 0;
-    while at < code.len() {
+    while at < code.len() && fuel.step() {
+        let token = code[at];
+        let previous = at
+            .checked_sub(1)
+            .and_then(|index| text_at(source, &code, index));
+        if token.kind != TokenKind::Identifier
+            || token.text(source) != "import"
+            || matches!(previous, Some("." | "?."))
+            || matches!(text_at(source, &code, at + 1), Some("(" | "."))
+        {
+            at += 1;
+            continue;
+        }
+        let mut statement = Import::at(token.start, token.end);
+        let mut cursor = at + 1;
+        if script_clause(source, &code, &mut cursor, &mut statement, fuel).is_ok() {
+            at = cursor.max(at + 1);
+        } else {
+            statement.named.clear();
+            statement.unnamed.clear();
+            statement.braces = None;
+            statement.skip = Some(JS_UNREAD.to_owned());
+            at += 1;
+        }
+        found.push(statement);
+    }
+    found
+}
+
+/// `[type] (String | default [, {..} | , * as ns] | {..} | * as ns from String) [with {..}] [;]`.
+fn script_clause(
+    source: &str,
+    code: &[&Token],
+    at: &mut usize,
+    statement: &mut Import,
+    fuel: &mut Fuel,
+) -> Result<(), ()> {
+    if text_at(source, code, *at) == Some("type")
+        && !matches!(text_at(source, code, *at + 1), Some("from" | ",") | None)
+    {
+        *at += 1;
+    }
+    let first = code.get(*at).ok_or(())?;
+    if first.kind == TokenKind::String {
+        statement.end = first.end;
+        *at += 1;
+        return script_tail(source, code, at, statement, fuel);
+    }
+    if first.kind == TokenKind::Identifier {
+        let name = first.text(source).to_owned();
+        statement.unnamed.push(Unnamed {
+            binding: name.clone(),
+            name: Some(name),
+            reason: JS_UNNAMED,
+        });
+        *at += 1;
+        if text_at(source, code, *at) != Some(",") {
+            return script_from(source, code, at, statement, fuel);
+        }
+        *at += 1;
+    }
+    match text_at(source, code, *at) {
+        Some("*") => {
+            let alias = code
+                .get(*at + 2)
+                .filter(|token| token.kind == TokenKind::Identifier)
+                .filter(|_| text_at(source, code, *at + 1) == Some("as"))
+                .ok_or(())?;
+            let name = alias.text(source).to_owned();
+            statement.unnamed.push(Unnamed {
+                binding: name.clone(),
+                name: Some(name),
+                reason: JS_UNNAMED,
+            });
+            *at += 3;
+        }
+        Some("{") => {
+            let open = code[*at].start;
+            *at += 1;
+            script_group(source, code, at, statement, fuel)?;
+            let close = code.get(*at - 1).ok_or(())?.end;
+            statement.braces = Some((open, close));
+        }
+        _ => return Err(()),
+    }
+    script_from(source, code, at, statement, fuel)
+}
+
+fn script_from(
+    source: &str,
+    code: &[&Token],
+    at: &mut usize,
+    statement: &mut Import,
+    fuel: &mut Fuel,
+) -> Result<(), ()> {
+    if text_at(source, code, *at) != Some("from") {
+        return Err(());
+    }
+    let specifier = code
+        .get(*at + 1)
+        .filter(|token| token.kind == TokenKind::String)
+        .ok_or(())?;
+    statement.end = specifier.end;
+    *at += 2;
+    script_tail(source, code, at, statement, fuel)
+}
+
+/// Import attributes on the specifier's line (`with { type: 'json' }`), then an optional `;`.
+fn script_tail(
+    source: &str,
+    code: &[&Token],
+    at: &mut usize,
+    statement: &mut Import,
+    fuel: &mut Fuel,
+) -> Result<(), ()> {
+    let line = code.get(*at - 1).map_or(0, |token| token.line);
+    if matches!(text_at(source, code, *at), Some("with" | "assert"))
+        && text_at(source, code, *at + 1) == Some("{")
+        && code.get(*at).is_some_and(|token| token.line == line)
+    {
+        let mut depth = 0_usize;
+        *at += 1;
+        loop {
+            if !fuel.step() {
+                return Err(());
+            }
+            let token = code.get(*at).ok_or(())?;
+            *at += 1;
+            match token.text(source) {
+                "{" => depth += 1,
+                "}" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        statement.end = token.end;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(semicolon) = code.get(*at).filter(|token| token.text(source) == ";") {
+        statement.end = semicolon.end;
+        *at += 1;
+    }
+    Ok(())
+}
+
+/// The members of `{ a, b as c, type D, "e-f" as g }`, the `{` already consumed.
+fn script_group(
+    source: &str,
+    code: &[&Token],
+    at: &mut usize,
+    statement: &mut Import,
+    fuel: &mut Fuel,
+) -> Result<(), ()> {
+    loop {
+        if !fuel.step() {
+            return Err(());
+        }
+        if text_at(source, code, *at) == Some("}") {
+            *at += 1;
+            return Ok(());
+        }
+        let binding = script_element(source, code, at)?;
+        statement.named.push(binding);
+        match text_at(source, code, *at) {
+            Some(",") => *at += 1,
+            Some("}") => {}
+            _ => return Err(()),
+        }
+    }
+}
+
+fn script_element(source: &str, code: &[&Token], at: &mut usize) -> Result<Binding, ()> {
+    let start = code.get(*at).ok_or(())?.start;
+    let named = |token: &Token| matches!(token.kind, TokenKind::Identifier | TokenKind::String);
+    if text_at(source, code, *at) == Some("type")
+        && code.get(*at + 1).is_some_and(|token| named(token))
+        && !matches!(text_at(source, code, *at + 1), Some("as"))
+    {
+        *at += 1;
+    }
+    let name = code.get(*at).filter(|token| named(token)).ok_or(())?;
+    *at += 1;
+    let local = if text_at(source, code, *at) == Some("as") {
+        let alias = code
+            .get(*at + 1)
+            .filter(|token| token.kind == TokenKind::Identifier)
+            .ok_or(())?;
+        *at += 2;
+        alias
+    } else if name.kind == TokenKind::Identifier {
+        name
+    } else {
+        return Err(());
+    };
+    Ok(Binding {
+        local: local.text(source).to_owned(),
+        start,
+        end: local.end,
+        hold: None,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Go
+// ---------------------------------------------------------------------------------------------
+
+pub(super) fn go_imports(source: &str, tokens: &[Token], fuel: &mut Fuel) -> Vec<Import> {
+    let code = code_tokens(tokens);
+    let mut found = Vec::new();
+    let mut at = 0_usize;
+    while at < code.len() && fuel.step() {
+        if code[at].text(source) != "import" {
+            at += 1;
+            continue;
+        }
+        let mut statement = Import::at(code[at].start, code[at].end);
+        at += 1;
+        if text_at(source, &code, at) == Some("(") {
+            at += 1;
+            go_group(source, &code, &mut at, &mut statement, fuel);
+        } else if let Some((binding, next)) = go_spec(source, &code, at) {
+            statement.end = binding.end;
+            statement.named.push(binding);
+            at = next;
+        } else {
+            statement.skip = Some(GO_UNREAD.to_owned());
+        }
+        found.push(statement);
+    }
+    found
+}
+
+/// The specs of `import ( ... )`, the `(` already consumed.
+fn go_group(
+    source: &str,
+    code: &[&Token],
+    at: &mut usize,
+    statement: &mut Import,
+    fuel: &mut Fuel,
+) {
+    while fuel.step() {
+        match text_at(source, code, *at) {
+            Some(")") => {
+                statement.end = code[*at].end;
+                *at += 1;
+                return;
+            }
+            Some(";") => *at += 1,
+            Some(_) => {
+                let Some((binding, next)) = go_spec(source, code, *at) else {
+                    break;
+                };
+                statement.named.push(binding);
+                *at = next;
+            }
+            None => break,
+        }
+    }
+    statement.named.clear();
+    statement.skip = Some(GO_UNREAD.to_owned());
+}
+
+/// One `[alias | _ | .] "path"` spec: its binding and the index after it.
+fn go_spec(source: &str, code: &[&Token], at: usize) -> Option<(Binding, usize)> {
+    let first = code.get(at)?;
+    let (alias, path_at) = if first.kind == TokenKind::String {
+        (None, at)
+    } else if first.kind == TokenKind::Identifier || first.text(source) == "." {
+        (Some(first), at + 1)
+    } else {
+        return None;
+    };
+    let path = code
+        .get(path_at)
+        .filter(|token| token.kind == TokenKind::String)?;
+    let (local, hold) = match alias.map(|token| token.text(source)) {
+        Some(side @ ("_" | ".")) => (side.to_owned(), Some(GO_SIDE)),
+        Some(name) => (name.to_owned(), None),
+        None => {
+            let segment = go_segment(path.text(source));
+            let plain = is_go_identifier(&segment) && !is_version(&segment);
+            (segment, (!plain).then_some(GO_PACKAGE))
+        }
+    };
+    Some((
+        Binding {
+            local,
+            start: first.start,
+            end: path.end,
+            hold,
+        },
+        path_at + 1,
+    ))
+}
+
+fn go_segment(literal: &str) -> String {
+    let inner = literal.trim_matches(|character| matches!(character, '"' | '`'));
+    inner.rsplit('/').next().unwrap_or(inner).to_owned()
+}
+
+fn is_go_identifier(text: &str) -> bool {
+    let mut characters = text.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+        && characters.all(|character| character.is_alphanumeric() || character == '_')
+}
+
+/// `v2`, `v10`: a major-version suffix, not the package name.
+fn is_version(segment: &str) -> bool {
+    segment
+        .strip_prefix('v')
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|digit| digit.is_ascii_digit()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Java, C#, C and C++
+// ---------------------------------------------------------------------------------------------
+
+pub(super) fn java_imports(source: &str, tokens: &[Token], fuel: &mut Fuel) -> Vec<Import> {
+    let code = code_tokens(tokens);
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < code.len() && fuel.step() {
         if code[at].text(source) != "import" {
             at += 1;
             continue;
         }
         let start = code[at].start;
         at += 1;
-        if code
-            .get(at)
-            .is_some_and(|token| token.text(source) == "static")
-        {
+        if text_at(source, &code, at) == Some("static") {
             at += 1;
         }
-        let (last, star, end) = walk_import(source, &code, &mut at);
+        let (last, star, end) = walk_import(source, &code, &mut at, fuel);
         if star {
-            found.push(unnamed(start, end, "*", STAR));
+            found.push(unnamed(start, end, "*", None, STAR));
         } else if let Some(name) = last {
-            found.push(named(start, end, name.text(source), name.start, name.end));
+            found.push(named(start, end, name.text(source), None));
         }
     }
     found
 }
 
-pub(super) fn csharp_imports(source: &str, tokens: &[Token]) -> Vec<Import> {
-    read_usings(source, tokens, true)
-}
-
-pub(super) fn cpp_imports(source: &str, tokens: &[Token]) -> Vec<Import> {
+/// C# using-directives: `using A.B;`, `using static A.B;`, `using X = A.B;`, `global using ...`.
+///
+/// A `using (...)` statement or a `using var` declaration is not a directive and is not read.
+pub(super) fn csharp_imports(source: &str, tokens: &[Token], fuel: &mut Fuel) -> Vec<Import> {
     let code = code_tokens(tokens);
     let mut found = Vec::new();
     let mut at = 0;
-    while at < code.len() {
-        if code[at].text(source) == "#"
-            && code
-                .get(at + 1)
-                .is_some_and(|token| token.text(source) == "include")
-        {
-            found.push(read_include(source, &code, &mut at));
+    while at < code.len() && fuel.step() {
+        if code[at].text(source) != "using" {
+            at += 1;
             continue;
         }
-        if code[at].text(source) == "using" {
-            found.push(read_using(source, &code, &mut at, false));
-            continue;
+        let global = at
+            .checked_sub(1)
+            .is_some_and(|index| code[index].text(source) == "global");
+        let start = if global {
+            code[at - 1].start
+        } else {
+            code[at].start
+        };
+        match csharp_directive(source, &code, at + 1, start, global, fuel) {
+            Some((import, next)) => {
+                found.push(import);
+                at = next;
+            }
+            None => at += 1,
+        }
+    }
+    found
+}
+
+fn csharp_directive(
+    source: &str,
+    code: &[&Token],
+    mut at: usize,
+    start: usize,
+    global: bool,
+    fuel: &mut Fuel,
+) -> Option<(Import, usize)> {
+    let is_static = text_at(source, code, at) == Some("static");
+    if is_static {
+        at += 1;
+    }
+    let first = code
+        .get(at)
+        .filter(|token| token.kind == TokenKind::Identifier)?;
+    if matches!(first.text(source), "var" | "await") {
+        return None;
+    }
+    let alias = (!is_static && text_at(source, code, at + 1) == Some("=")).then_some(first);
+    if alias.is_some() {
+        at += 2;
+    }
+    let target_start = code.get(at)?.start;
+    let mut target_end = target_start;
+    loop {
+        if !fuel.step() {
+            return None;
+        }
+        let token = code.get(at)?;
+        let text = token.text(source);
+        if text == ";" {
+            break;
+        }
+        let part = token.kind == TokenKind::Identifier
+            || matches!(text, "." | "::" | ":" | "<" | ">" | "," | "?" | "[" | "]");
+        if !part {
+            return None;
+        }
+        target_end = token.end;
+        at += 1;
+    }
+    let end = code.get(at)?.end;
+    let target = source.get(target_start..target_end)?;
+    let import = match (alias, global, is_static) {
+        (Some(alias), false, _) => named(start, end, alias.text(source), None),
+        (Some(alias), true, _) => unnamed(
+            start,
+            end,
+            alias.text(source),
+            Some(alias.text(source)),
+            GLOBAL_USING,
+        ),
+        (None, true, _) => unnamed(start, end, target, None, GLOBAL_USING),
+        (None, false, true) => unnamed(start, end, target, None, STATIC_USING),
+        (None, false, false) => unnamed(start, end, target, None, NAMESPACE),
+    };
+    Some((import, at + 1))
+}
+
+/// `#include` lines and file-scope `using` declarations. A `using` inside braces — a class
+/// member's using-declaration, a function's alias — is not an import and is not read.
+pub(super) fn cpp_imports(
+    source: &str,
+    tokens: &[Token],
+    header: bool,
+    fuel: &mut Fuel,
+) -> Vec<Import> {
+    let code = code_tokens(tokens);
+    let mut found = Vec::new();
+    let mut depth = 0_usize;
+    let mut at = 0;
+    while at < code.len() && fuel.step() {
+        match code[at].text(source) {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            "#" if text_at(source, &code, at + 1) == Some("include") => {
+                found.push(read_include(source, &code, &mut at, fuel));
+                continue;
+            }
+            "using" if depth == 0 => {
+                if let Some((import, next)) = cpp_using(source, &code, at, header, fuel) {
+                    found.push(import);
+                    at = next;
+                    continue;
+                }
+            }
+            _ => {}
         }
         at += 1;
     }
     found
 }
 
-pub(super) fn kotlin_imports(source: &str) -> Vec<Import> {
+fn cpp_using(
+    source: &str,
+    code: &[&Token],
+    at: usize,
+    header: bool,
+    fuel: &mut Fuel,
+) -> Option<(Import, usize)> {
+    let start = code.get(at)?.start;
+    let mut index = at + 1;
+    let mut alias: Option<&Token> = None;
+    let mut last: Option<&Token> = None;
+    let namespace = text_at(source, code, index) == Some("namespace");
+    loop {
+        if !fuel.step() {
+            return None;
+        }
+        let token = code.get(index)?;
+        let text = token.text(source);
+        if text == ";" {
+            break;
+        }
+        if matches!(text, "(" | "{" | "}") {
+            return None;
+        }
+        if text == "=" && alias.is_none() {
+            alias = last;
+        } else if token.kind == TokenKind::Identifier {
+            last = Some(token);
+        }
+        index += 1;
+    }
+    let end = code.get(index)?.end;
+    let hold = header.then_some(HEADER_USING);
+    let import = if namespace {
+        unnamed(start, end, "namespace", None, NAMESPACE)
+    } else {
+        let name = alias.or(last)?;
+        named(start, end, name.text(source), hold)
+    };
+    Some((import, index + 1))
+}
+
+fn read_include(source: &str, code: &[&Token], at: &mut usize, fuel: &mut Fuel) -> Import {
+    let start = code[*at].start;
+    let line = code[*at].line;
+    *at += 2;
+    let mut end = start;
+    let mut depth = 0_i32;
+    while *at < code.len() && fuel.step() {
+        let token = code[*at];
+        if depth == 0 && token.line != line {
+            break;
+        }
+        let text = token.text(source);
+        if text == "<" {
+            depth += 1;
+        } else if text == ">" && depth > 0 {
+            depth -= 1;
+        }
+        end = token.end;
+        *at += 1;
+        if depth == 0 && code.get(*at).is_some_and(|next| next.line != line) {
+            break;
+        }
+    }
+    unnamed(start, end, "include", None, HEADER)
+}
+
+fn walk_import<'code>(
+    source: &str,
+    code: &[&'code Token],
+    at: &mut usize,
+    fuel: &mut Fuel,
+) -> (Option<&'code Token>, bool, usize) {
+    let mut last = None;
+    let mut star = false;
+    let mut end = code.get(*at).map_or(0, |token| token.start);
+    while *at < code.len() && code[*at].text(source) != ";" && fuel.step() {
+        if code[*at].text(source) == "*" {
+            star = true;
+        } else if code[*at].kind == TokenKind::Identifier {
+            last = Some(code[*at]);
+        }
+        end = code[*at].end;
+        *at += 1;
+    }
+    if let Some(token) = code.get(*at) {
+        end = token.end;
+        *at += 1;
+    }
+    (last, star, end)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kotlin
+// ---------------------------------------------------------------------------------------------
+
+pub(super) fn kotlin_imports(source: &str, fuel: &mut Fuel) -> Vec<Import> {
     let trivia = trivia_spans(source, false);
     let mut found = Vec::new();
     let mut offset = 0;
     for line in source.split_inclusive('\n') {
+        if !fuel.step() {
+            break;
+        }
         let line_start = offset;
         offset += line.len();
-        let Some(import_at) = line.find("import") else {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("import") {
             continue;
-        };
+        }
+        let import_at = line.len() - trimmed.len();
         let start = line_start + import_at;
         if in_span(&trivia, start) {
             continue;
@@ -97,9 +652,14 @@ pub(super) fn kotlin_imports(source: &str) -> Vec<Import> {
         if body.is_empty() {
             continue;
         }
-        let end = line_start + line.trim_end_matches(['\n', '\r']).len();
+        let end =
+            line_start + import_at + "import".len() + after.find(body).unwrap_or(0) + body.len();
+        let end = source
+            .get(end..)
+            .and_then(|rest| rest.starts_with(';').then_some(end + 1))
+            .unwrap_or(end);
         if body.ends_with(".*") {
-            found.push(unnamed(start, end, "*", STAR));
+            found.push(unnamed(start, end, "*", None, STAR));
             continue;
         }
         let local = body.split_once(" as ").map_or_else(
@@ -109,201 +669,39 @@ pub(super) fn kotlin_imports(source: &str) -> Vec<Import> {
         if local.is_empty() {
             continue;
         }
-        found.push(named(start, end, local, start, end));
+        found.push(named(start, end, local, None));
     }
     found
 }
 
-/// Identifiers outside import statements, comments and strings.
-pub(super) fn textual_names(source: &str, statements: &[Import]) -> Vec<String> {
-    let trivia = trivia_spans(source, false);
-    let mut names = Vec::new();
-    let mut chars = source.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
-        if in_span(&trivia, index) || in_statement(statements, index) {
-            continue;
-        }
-        if !is_ident_start(ch) {
-            continue;
-        }
-        let mut end = index + ch.len_utf8();
-        while let Some((next, next_ch)) = chars.peek().copied() {
-            if !is_ident_continue(next_ch) {
-                break;
-            }
-            end = next + next_ch.len_utf8();
-            chars.next();
-        }
-        if let Some(name) = source.get(index..end) {
-            names.push(name.to_owned());
-        }
-    }
-    names
-}
-
-fn read_usings(source: &str, tokens: &[Token], static_is_unnamed: bool) -> Vec<Import> {
-    let code = code_tokens(tokens);
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at < code.len() {
-        if code[at].text(source) != "using" {
-            at += 1;
-            continue;
-        }
-        found.push(read_using(source, &code, &mut at, static_is_unnamed));
-    }
-    found
-}
-
-fn read_using(source: &str, code: &[&Token], at: &mut usize, static_is_unnamed: bool) -> Import {
-    let start = code[*at].start;
-    *at += 1;
-    if static_is_unnamed
-        && code
-            .get(*at)
-            .is_some_and(|token| token.text(source) == "static")
-    {
-        let end = consume_statement(source, code, at);
-        return unnamed(start, end, "static", STATIC_USING);
-    }
-    if code
-        .get(*at)
-        .is_some_and(|token| token.text(source) == "namespace")
-    {
-        let end = consume_statement(source, code, at);
-        return unnamed(start, end, "namespace", NAMESPACE);
-    }
-    let mut alias: Option<&Token> = None;
-    let mut last: Option<&Token> = None;
-    let mut saw_eq = false;
-    while *at < code.len() && code[*at].text(source) != ";" {
-        if code[*at].text(source) == "=" {
-            saw_eq = true;
-            alias = last;
-        } else if code[*at].kind == TokenKind::Identifier {
-            last = Some(code[*at]);
-        }
-        *at += 1;
-    }
-    let end = code.get(*at).map_or(start, |token| token.end);
-    if *at < code.len() {
-        *at += 1;
-    }
-    let chosen = if saw_eq { alias } else { last };
-    chosen.map_or_else(
-        || unnamed(start, end, "using", NAMESPACE),
-        |name| named(start, end, name.text(source), name.start, name.end),
-    )
-}
-
-fn read_include(source: &str, code: &[&Token], at: &mut usize) -> Import {
-    let start = code[*at].start;
-    let line = code[*at].line;
-    *at += 2;
-    let mut end = start;
-    let mut depth = 0_i32;
-    while *at < code.len() {
-        let token = code[*at];
-        if depth == 0 && token.line != line {
-            break;
-        }
-        let text = token.text(source);
-        if text == "<" {
-            depth += 1;
-        } else if text == ">" && depth > 0 {
-            depth -= 1;
-        }
-        end = token.end;
-        *at += 1;
-        if depth == 0 && code.get(*at).is_some_and(|next| next.line != line) {
-            break;
-        }
-    }
-    unnamed(start, end, "include", HEADER)
-}
-
-fn walk_import<'code>(
-    source: &str,
-    code: &[&'code Token],
-    at: &mut usize,
-) -> (Option<&'code Token>, bool, usize) {
-    let mut last = None;
-    let mut star = false;
-    let mut end = code.get(*at).map_or(0, |token| token.start);
-    while *at < code.len() && code[*at].text(source) != ";" {
-        if code[*at].text(source) == "*" {
-            star = true;
-        } else if code[*at].kind == TokenKind::Identifier {
-            last = Some(code[*at]);
-        }
-        end = code[*at].end;
-        *at += 1;
-    }
-    if let Some(token) = code.get(*at) {
-        end = token.end;
-        *at += 1;
-    }
-    (last, star, end)
-}
-
-fn consume_statement(source: &str, code: &[&Token], at: &mut usize) -> usize {
-    let mut end = code.get(*at).map_or(0, |token| token.start);
-    while *at < code.len() && code[*at].text(source) != ";" {
-        end = code[*at].end;
-        *at += 1;
-    }
-    if let Some(token) = code.get(*at) {
-        end = token.end;
-        *at += 1;
-    }
-    end
-}
-
-fn code_tokens(tokens: &[Token]) -> Vec<&Token> {
-    tokens.iter().filter(|token| is_code(token)).collect()
-}
-
-fn named(start: usize, end: usize, local: &str, local_start: usize, local_end: usize) -> Import {
-    Import {
+/// A one-binding statement whose binding is the whole statement.
+fn named(start: usize, end: usize, local: &str, hold: Option<&'static str>) -> Import {
+    let mut import = Import::at(start, end);
+    import.named.push(Binding {
+        local: local.to_owned(),
         start,
         end,
-        named: vec![Binding {
-            local: local.to_owned(),
-            start: local_start,
-            end: local_end,
-        }],
-        braces: None,
-        unnamed: Vec::new(),
-    }
+        hold,
+    });
+    import
 }
 
-fn unnamed(start: usize, end: usize, binding: &str, reason: &'static str) -> Import {
-    Import {
-        start,
-        end,
-        named: Vec::new(),
-        braces: None,
-        unnamed: vec![Unnamed {
-            binding: binding.to_owned(),
-            reason,
-        }],
-    }
+fn unnamed(
+    start: usize,
+    end: usize,
+    binding: &str,
+    name: Option<&str>,
+    reason: &'static str,
+) -> Import {
+    let mut import = Import::at(start, end);
+    import.unnamed.push(Unnamed {
+        binding: binding.to_owned(),
+        name: name.map(str::to_owned),
+        reason,
+    });
+    import
 }
 
 fn in_span(spans: &[(usize, usize)], index: usize) -> bool {
     spans.iter().any(|span| index >= span.0 && index < span.1)
-}
-
-fn in_statement(statements: &[Import], index: usize) -> bool {
-    statements
-        .iter()
-        .any(|statement| index >= statement.start && index < statement.end)
-}
-
-fn is_ident_start(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '_'
-}
-
-fn is_ident_continue(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
 }

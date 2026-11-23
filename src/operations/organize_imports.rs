@@ -1,21 +1,26 @@
-//! Removing named imports that provably nothing uses.
+//! Removing imports that nothing in their scope uses.
 //!
-//! The rule is deliberately narrow: a named binding goes only when its identifier occurs exactly
-//! once in the whole file — the import itself. Anything that reads like a use keeps it, including
-//! a property access or an object shorthand that merely shares the name. Being wrong in that
-//! direction leaves a tidy-up undone; being wrong in the other direction deletes a binding the
-//! program needs, and the file no longer compiles.
+//! A binding goes only when its name has no code occurrence outside the import itself.
+//! [`crate::lexical::occurrences`] classifies every whole-word occurrence, so a use inside a
+//! template literal `${x}`, a Python f-string `{x}`, a Rust format capture `{x}`, a macro
+//! argument or an intra-doc link is code. A name that appears only in a comment or in plain
+//! string text is not a use — except in Python, where a string can be an `__all__` entry or a
+//! `getattr` lookup, so such a binding is reported instead of removed.
 //!
-//! Default and namespace imports are never removed. A default import can be used by a transform
-//! rather than by name — the classic case is `React` under JSX — so counting its occurrences
-//! proves nothing. They are reported instead.
+//! Reading the statement is the other half of the proof. Each language's reader is strict: a
+//! statement it does not fully understand is skipped with a reason, never rewritten. Every
+//! rewritten statement is read again and must hold exactly the bindings meant to survive, and
+//! the rewritten file must read back with the same imports minus the removed ones and pass the
+//! syntax gate (Rust is parsed again by `syn`). Each scanning loop runs on a [`Fuel`] budget, so
+//! no input can keep a scan spinning.
 //!
-//! Rust, Python and Go use the same count, with the cases an occurrence cannot prove left in
-//! place: a CamelCase Rust import (it may be a trait used through its methods), a `pub use`,
-//! a bare Python `import`, and a Go blank or dot import. Java, C# and C++ named imports use the
-//! same count. A header, a star and a namespace stay. Kotlin is read from the line, because it
-//! is not a language this parser crate knows. A language with no recognised import syntax
-//! answers `NO_UNUSED_IMPORTS`.
+//! Reported rather than removed: a binding that can be used without its name appearing (a
+//! CamelCase Rust import can be a trait, `use Trait as _`, a JS default or namespace import, a
+//! bare Python import, a Go blank or dot import, a glob), one visible outside the file (`pub
+//! use`, a private Rust import a child module can reach, a Python name another module may import
+//! from here, a C# `global using`, a using-declaration in a C++ header), headers and namespace
+//! directives. Rust use items are read in [`super::rust_imports`]; Kotlin, which this parser
+//! crate does not tokenize, is read from the line.
 
 use crate::coordinates::utf16_offset;
 use crate::evidence::read_source;
@@ -24,45 +29,117 @@ use blazingly_json::{Value, json};
 use weavatrix_parse::{Language, Token, TokenKind, tokenize};
 use weavatrix_rust::RepositoryState;
 
+use super::import_syntax;
+use super::import_usage::Usage;
+
 /// Files past this are not analysed; the answer would be slow and nobody hand-edits them.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// One named binding inside `{ ... }`, and the exact bytes it occupies.
+const SCAN_BOUND: &str = "the import scan reached its step bound without finishing, so no \
+     import was judged";
+const SHARED_LINE: &str = "every binding is unused, but the statement shares its line with \
+     other code, so it was left in place rather than cut out of the line";
+const NO_SHAPE: &str = "every listed binding is unused, but the statement has no shape this \
+     reader can remove them from, so it was left in place";
+const NOT_REREAD: &str = "the rewritten statement did not read back as the same import minus \
+     the removed bindings, so it was left in place";
+const FILE_NOT_REREAD: &str = "the file did not read back with the expected imports after this \
+     rewrite, so it was left in place";
+const UNPLACEABLE: &str = "the rewrite could not be placed exactly in the file, so it was left \
+     in place";
+const COMBINED: &str = "each rewrite reads back on its own, but together they do not, so \
+     nothing was planned";
+
+/// One binding inside an import's list, and the bytes it occupies.
 pub(super) struct Binding {
-    /// The name this file would refer to it by: `z` in `y as z`.
+    /// The name this file refers to it by: `z` in `y as z`.
     pub(super) local: String,
+    /// The whole element: `y as z`, a Go spec from its alias to its path.
     pub(super) start: usize,
     pub(super) end: usize,
+    /// Why the binding is never removed: its name not appearing would prove nothing.
+    pub(super) hold: Option<&'static str>,
 }
 
-/// A binding this operation will report and will not delete.
+/// A part of an import outside its list: a JS default or namespace binding, a glob, a header.
 pub(super) struct Unnamed {
+    /// What the report calls it.
     pub(super) binding: String,
+    /// The name it binds, when it binds one; it is reported only while that name is unused.
+    pub(super) name: Option<String>,
     pub(super) reason: &'static str,
 }
 
-/// Why a JavaScript default or namespace import is reported rather than removed.
-const JS_UNNAMED: &str = "a default or namespace import can be used by a transform rather than \
-     by name, so its occurrences prove nothing";
-
-/// One `import` statement, located but not yet judged.
+/// One import statement, located but not yet judged.
 pub(super) struct Import {
-    /// The whole statement, `import` through the terminating `;`.
+    /// The whole statement, keyword through its last token (its `;` when it has one).
     pub(super) start: usize,
     pub(super) end: usize,
+    /// The comma- or line-separated list, in source order.
     pub(super) named: Vec<Binding>,
-    /// Byte range of the `{ ... }` group, when the statement has one.
+    /// Byte range of a JS `{ ... }` group, when a default binding stands beside it.
     pub(super) braces: Option<(usize, usize)>,
-    /// Bindings that are reported and never removed.
     pub(super) unnamed: Vec<Unnamed>,
+    /// Why the statement is left alone: the reader did not understand all of it.
+    pub(super) skip: Option<String>,
+}
+
+impl Import {
+    pub(super) fn at(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            named: Vec::new(),
+            braces: None,
+            unnamed: Vec::new(),
+            skip: None,
+        }
+    }
+
+    /// Every name the statement brings in, list first: what a re-read must find again.
+    fn labels(&self) -> impl Iterator<Item = String> + '_ {
+        self.named
+            .iter()
+            .map(|binding| binding.local.clone())
+            .chain(self.unnamed.iter().map(|entry| entry.binding.clone()))
+    }
+}
+
+/// A bound on how many steps the scanning loops of one read may take.
+///
+/// Every loop consumes a token or leaves, so a few steps per input byte always suffice. A loop
+/// that runs past the bound has stopped making progress; the read is abandoned rather than left
+/// spinning, and the operation answers `BLOCKED`.
+#[derive(Debug)]
+pub(super) struct Fuel {
+    left: usize,
+    out: bool,
+}
+
+impl Fuel {
+    pub(super) fn for_input(units: usize) -> Self {
+        Self {
+            left: units.saturating_mul(8).saturating_add(64),
+            out: false,
+        }
+    }
+
+    /// Takes one step: `false` once the bound is reached, and from then on.
+    pub(super) fn step(&mut self) -> bool {
+        if self.left == 0 {
+            self.out = true;
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.out
+    }
 }
 
 /// Tokens that carry program meaning, so an identifier in a comment is not a use.
-///
-/// String literals are kept: the module specifier is one, and a statement whose range stopped
-/// before it would leave `'./lib.js'` behind after the import was deleted. They cannot be
-/// mistaken for uses either — the tokenizer emits a literal as a single token, so no identifier
-/// is ever produced from inside one.
 pub(super) fn is_code(token: &Token) -> bool {
     !matches!(
         token.kind,
@@ -75,271 +152,22 @@ pub(super) fn is_code(token: &Token) -> bool {
     )
 }
 
-/// Reads the bindings of one `{ ... }` group, starting just past the `{`.
-///
-/// Returns the bindings and the index of the token after the closing `}`.
-fn read_group(source: &str, code: &[&Token], mut at: usize) -> (Vec<Binding>, usize) {
-    let mut bindings = Vec::new();
-    while at < code.len() {
-        let text = code[at].text(source);
-        if text == "}" {
-            return (bindings, at + 1);
-        }
-        if text == "," {
-            at += 1;
-            continue;
-        }
-        if code[at].kind != TokenKind::Identifier {
-            at += 1;
-            continue;
-        }
-        let start = code[at].start;
-        // `import { type Foo }` names Foo; the `type` marker is part of the binding's bytes.
-        if text == "type"
-            && code
-                .get(at + 1)
-                .is_some_and(|next| next.kind == TokenKind::Identifier)
-        {
-            at += 1;
-        }
-        let name = code[at];
-        at += 1;
-        // `y as z` binds z; the file refers to the alias, so that is the name to count.
-        let alias = code
-            .get(at)
-            .filter(|token| token.text(source) == "as")
-            .and_then(|_| code.get(at + 1))
-            .filter(|token| token.kind == TokenKind::Identifier);
-        let (local, end) = match alias {
-            Some(alias) => {
-                at += 2;
-                (alias.text(source).to_owned(), alias.end)
-            }
-            None => (name.text(source).to_owned(), name.end),
-        };
-        bindings.push(Binding { local, start, end });
-    }
-    (bindings, at)
+/// One statement's replacement text, and the bindings it removes.
+pub(super) struct Rewrite {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) after: String,
+    pub(super) removed: Vec<String>,
 }
 
-/// Locates every static `import` statement in the file.
-///
-/// `import(...)` and `import.meta` are skipped: they are expressions, not statements, and have no
-/// bindings to remove.
-fn imports(source: &str, tokens: &[Token]) -> Vec<Import> {
-    let code: Vec<&Token> = tokens.iter().filter(|token| is_code(token)).collect();
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at < code.len() {
-        if code[at].kind != TokenKind::Identifier || code[at].text(source) != "import" {
-            at += 1;
-            continue;
-        }
-        let next = code.get(at + 1).map(|token| token.text(source));
-        if next == Some("(") || next == Some(".") {
-            at += 1;
-            continue;
-        }
-        let start = code[at].start;
-        let mut statement = Import {
-            start,
-            end: code[at].end,
-            named: Vec::new(),
-            braces: None,
-            unnamed: Vec::new(),
-        };
-        at += 1;
-        // Everything up to the module specifier belongs to this statement's bindings.
-        while at < code.len() {
-            let token = code[at];
-            let text = token.text(source);
-            if text == "{" {
-                let open = token.start;
-                let (bindings, after) = read_group(source, &code, at + 1);
-                let close = code
-                    .get(after.saturating_sub(1))
-                    .map_or(token.end, |token| token.end);
-                statement.named = bindings;
-                statement.braces = Some((open, close));
-                at = after;
-                continue;
-            }
-            if text == "from" || text == ";" {
-                break;
-            }
-            if token.kind == TokenKind::Identifier && text != "type" && text != "as" {
-                statement.unnamed.push(Unnamed {
-                    binding: text.to_owned(),
-                    reason: JS_UNNAMED,
-                });
-            }
-            if text == "*" {
-                statement.unnamed.push(Unnamed {
-                    binding: "*".to_owned(),
-                    reason: JS_UNNAMED,
-                });
-            }
-            at += 1;
-        }
-        // The statement ends at its `;`, or at the module specifier when there is none.
-        while at < code.len() {
-            let text = code[at].text(source);
-            statement.end = code[at].end;
-            at += 1;
-            if text == ";" {
-                break;
-            }
-            if code.get(at).is_some_and(|token| {
-                token.text(source) == "import" || token.line > code[at - 1].line
-            }) {
-                break;
-            }
-        }
-        found.push(statement);
-    }
-    found
-}
-
-/// How many times each identifier appears in code outside every import statement.
-fn uses_outside_imports(source: &str, tokens: &[Token], statements: &[Import]) -> Vec<String> {
-    tokens
-        .iter()
-        .filter(|token| is_code(token) && token.kind == TokenKind::Identifier)
-        .filter(|token| {
-            !statements
-                .iter()
-                .any(|statement| token.start >= statement.start && token.end <= statement.end)
-        })
-        .map(|token| token.text(source).to_owned())
-        .collect()
-}
-
-/// The (line, byte column) of a byte offset, both 1-based.
-fn position_of(source: &str, offset: usize) -> (u32, u32) {
-    let before = &source[..offset.min(source.len())];
-    let line = u32::try_from(before.matches('\n').count() + 1).unwrap_or(u32::MAX);
-    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
-    let column = u32::try_from(offset - line_start + 1).unwrap_or(u32::MAX);
-    (line, column)
-}
-
-/// Adds one deletion to the plan, or nothing when its position cannot be expressed exactly.
-fn delete(builder: PlanBuilder, source: &str, range: (usize, usize)) -> PlanBuilder {
-    let (start_line, start_column) = position_of(source, range.0);
-    let (end_line, end_column) = position_of(source, range.1);
-    let (Ok(start_char), Ok(end_char)) = (
-        utf16_offset(source, start_line, start_column),
-        utf16_offset(source, end_line, end_column),
-    ) else {
-        return builder;
-    };
-    let Some(before) = source.get(range.0..range.1) else {
-        return builder;
-    };
-    builder.edit(
-        start_line,
-        start_char,
-        end_line,
-        end_char,
-        before,
-        "",
-        "LEXICAL_EXACT",
-    )
-}
-
-/// The bytes to delete for a run of consecutive unused bindings.
-///
-/// A run is taken whole rather than one binding at a time, because the separating comma belongs
-/// to whichever neighbour survives — and two per-binding ranges that each claimed a comma would
-/// overlap, which the applier rejects.
-fn runs(named: &[Binding], unused: &[bool]) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut at = 0;
-    while at < named.len() {
-        if !unused[at] {
-            at += 1;
-            continue;
-        }
-        let mut last = at;
-        while last + 1 < named.len() && unused[last + 1] {
-            last += 1;
-        }
-        if last + 1 < named.len() {
-            // A binding survives after the run: take the run and the comma that follows it.
-            ranges.push((named[at].start, named[last + 1].start));
-        } else if at > 0 {
-            // The run ends the group: take the comma that precedes it.
-            ranges.push((named[at - 1].end, named[last].end));
-        }
-        at = last + 1;
-    }
-    ranges
-}
-
-/// Extends a statement's range to swallow its own line when nothing else shares it.
-fn whole_lines(source: &str, statement: &Import) -> (usize, usize) {
-    let line_start = source[..statement.start]
-        .rfind('\n')
-        .map_or(0, |index| index + 1);
-    let start = if source[line_start..statement.start]
-        .chars()
-        .all(char::is_whitespace)
-    {
-        line_start
-    } else {
-        statement.start
-    };
-    let rest = &source[statement.end..];
-    let trailing = rest
-        .find('\n')
-        .filter(|index| rest[..*index].chars().all(char::is_whitespace))
-        .map_or(0, |index| index + 1);
-    (start, statement.end + trailing)
-}
-
-/// Plans one statement's removals and records which bindings they took.
-fn plan_statement(
-    mut builder: PlanBuilder,
-    source: &str,
-    statement: &Import,
-    used: &[String],
-    removed: &mut Vec<String>,
-) -> PlanBuilder {
-    let unused: Vec<bool> = statement
-        .named
-        .iter()
-        .map(|binding| !used.contains(&binding.local))
-        .collect();
-    if !statement.named.is_empty() && unused.iter().all(|flag| *flag) {
-        // Nothing named survives. With no default beside it the statement goes; with one, only
-        // the braces group does, and the comma before it belongs to the group.
-        let range = if statement.unnamed.is_empty() {
-            whole_lines(source, statement)
-        } else if let Some((open, close)) = statement.braces {
-            // Bounded to this statement: a file-wide search would find the comma of an earlier
-            // import and delete everything between the two.
-            let comma = source[statement.start..open]
-                .rfind(',')
-                .map_or(open, |index| statement.start + index);
-            (comma, close)
-        } else {
-            return builder;
-        };
-        removed.extend(statement.named.iter().map(|binding| binding.local.clone()));
-        return delete(builder, source, range);
-    }
-    for range in runs(&statement.named, &unused) {
-        builder = delete(builder, source, range);
-    }
-    removed.extend(
-        statement
-            .named
-            .iter()
-            .zip(&unused)
-            .filter(|(_, flag)| **flag)
-            .map(|(binding, _)| binding.local.clone()),
-    );
-    builder
+/// What judging one file's imports produced.
+#[derive(Default)]
+pub(super) struct Outcome {
+    pub(super) rewrites: Vec<Rewrite>,
+    pub(super) uncertain: Vec<Value>,
+    pub(super) skipped: Vec<Value>,
+    pub(super) checked: usize,
+    pub(super) statements: usize,
 }
 
 pub(super) fn organize_imports(state: &RepositoryState, arguments: &Value) -> Value {
@@ -358,33 +186,47 @@ pub(super) fn organize_imports(state: &RepositoryState, arguments: &Value) -> Va
             "reason": format!("{path} is {} bytes; the limit is {MAX_BYTES}", source.len()),
         });
     }
-    if is_kotlin(path) {
-        let statements = super::import_syntax::kotlin_imports(&source);
-        let used = super::import_syntax::textual_names(&source, &statements);
-        return finish(path, &source, &statements, &used, false);
+    let reader = if is_kotlin(path) {
+        Reader::Kotlin
+    } else {
+        let Some(language) = path
+            .rsplit_once('.')
+            .and_then(|(_, ext)| Language::from_extension(ext))
+        else {
+            return json!({
+                "status": "NO_UNUSED_IMPORTS",
+                "file": path,
+                "reason": "the file has no recognised language, so no import syntax was read",
+            });
+        };
+        match language {
+            Language::Rust => {
+                return match super::rust_imports::organize(state, path, &source) {
+                    Ok(outcome) => finish(path, &source, &outcome),
+                    Err(refusal) => refusal,
+                };
+            }
+            Language::JavaScript
+            | Language::TypeScript
+            | Language::Python
+            | Language::Go
+            | Language::Java
+            | Language::CSharp
+            | Language::C
+            | Language::Cpp => Reader::Tokens(language),
+            _ => {
+                return json!({
+                    "status": "NO_UNUSED_IMPORTS",
+                    "file": path,
+                    "reason": format!("{language:?} has no import syntax this operation removes"),
+                });
+            }
+        }
+    };
+    match token_outcome(state, path, &source, reader) {
+        Ok(outcome) => finish(path, &source, &outcome),
+        Err(refusal) => refusal,
     }
-    let Some(language) = path
-        .rsplit_once('.')
-        .and_then(|(_, ext)| Language::from_extension(ext))
-    else {
-        return json!({
-            "status": "NO_UNUSED_IMPORTS",
-            "file": path,
-            "reason": "the file has no recognised language, so no import syntax was read",
-        });
-    };
-
-    let tokens = tokenize(&source, language);
-    let Some(statements) = statements_of(language, &source, &tokens) else {
-        return json!({
-            "status": "NO_UNUSED_IMPORTS",
-            "file": path,
-            "reason": format!("{language:?} has no import syntax this operation removes"),
-        });
-    };
-    let used = uses_outside_imports(&source, &tokens, &statements);
-    let counted = matches!(language, Language::Rust | Language::Python | Language::Go);
-    finish(path, &source, &statements, &used, counted)
 }
 
 fn is_kotlin(path: &str) -> bool {
@@ -394,473 +236,608 @@ fn is_kotlin(path: &str) -> bool {
     extension.eq_ignore_ascii_case("kt") || extension.eq_ignore_ascii_case("kts")
 }
 
-fn finish(
+fn is_header(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["h", "hh", "hpp", "hxx", "inl", "ipp"]
+            .iter()
+            .any(|header| extension.eq_ignore_ascii_case(header))
+    })
+}
+
+/// The statement reader of one file's language.
+#[derive(Clone, Copy)]
+enum Reader {
+    Kotlin,
+    Tokens(Language),
+}
+
+impl Reader {
+    fn read(self, path: &str, source: &str, fuel: &mut Fuel) -> Vec<Import> {
+        let Self::Tokens(language) = self else {
+            return import_syntax::kotlin_imports(source, fuel);
+        };
+        let tokens = tokenize(source, language);
+        match language {
+            Language::JavaScript | Language::TypeScript => {
+                import_syntax::script_imports(source, &tokens, fuel)
+            }
+            Language::Python => super::python_imports::python_imports(source, &tokens, fuel),
+            Language::Go => import_syntax::go_imports(source, &tokens, fuel),
+            Language::Java => import_syntax::java_imports(source, &tokens, fuel),
+            Language::CSharp => import_syntax::csharp_imports(source, &tokens, fuel),
+            Language::C | Language::Cpp => {
+                import_syntax::cpp_imports(source, &tokens, is_header(path), fuel)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The line-comment marker a removed statement's trailing comment starts with.
+    fn comment(self) -> &'static str {
+        match self {
+            Self::Tokens(Language::Python) => "#",
+            _ => "//",
+        }
+    }
+
+    fn language(self) -> Option<Language> {
+        match self {
+            Self::Kotlin => None,
+            Self::Tokens(language) => Some(language),
+        }
+    }
+}
+
+fn token_outcome(
+    state: &RepositoryState,
     path: &str,
     source: &str,
-    statements: &[Import],
-    used: &[String],
-    counted: bool,
-) -> Value {
-    if statements.is_empty() {
+    reader: Reader,
+) -> Result<Outcome, Value> {
+    let mut fuel = Fuel::for_input(source.len());
+    let statements = reader.read(path, source, &mut fuel);
+    if fuel.exhausted() {
+        return Err(blocked(path, SCAN_BOUND));
+    }
+    let excluded = statements
+        .iter()
+        .filter(|statement| statement.skip.is_none())
+        .map(|statement| (statement.start, statement.end))
+        .collect();
+    let mut usage = Usage::new(state, path, source, reader.language(), excluded);
+    let mut outcome = Outcome {
+        statements: statements.len(),
+        ..Outcome::default()
+    };
+    for statement in &statements {
+        judge_statement(source, path, reader, statement, &mut usage, &mut outcome);
+    }
+    let original = statements
+        .iter()
+        .filter(|statement| statement.skip.is_none())
+        .flat_map(Import::labels)
+        .collect::<Vec<_>>();
+    settle(path, source, &mut outcome, |after, applied| {
+        if super::syntax_gate::regression(path, source, after).is_some() {
+            return false;
+        }
+        let mut fuel = Fuel::for_input(after.len());
+        let reread = reader.read(path, after, &mut fuel);
+        let got = reread
+            .iter()
+            .filter(|statement| statement.skip.is_none())
+            .flat_map(Import::labels)
+            .collect::<Vec<_>>();
+        !fuel.exhausted() && same_names(got, &original, applied)
+    })?;
+    Ok(outcome)
+}
+
+/// Judges one statement's bindings and plans its rewrite.
+fn judge_statement(
+    source: &str,
+    path: &str,
+    reader: Reader,
+    statement: &Import,
+    usage: &mut Usage<'_>,
+    outcome: &mut Outcome,
+) {
+    if let Some(reason) = &statement.skip {
+        outcome
+            .skipped
+            .push(skipped_entry(source, statement.start, reason));
+        return;
+    }
+    outcome.checked += statement.named.len() + statement.unnamed.len();
+    let line = line_at(source, statement.start);
+    let mut drop = Vec::with_capacity(statement.named.len());
+    for binding in &statement.named {
+        let seen = usage.seen(&binding.local);
+        let hold = binding.hold.or_else(|| {
+            (!seen.code)
+                .then(|| usage.hold(&binding.local, seen))
+                .flatten()
+        });
+        let always = hold.is_some_and(import_syntax::always_reported);
+        if let Some(reason) = hold.filter(|_| always || !seen.code) {
+            outcome
+                .uncertain
+                .push(uncertain_entry(&binding.local, reason, line));
+        }
+        drop.push(!seen.code && hold.is_none());
+    }
+    for entry in &statement.unnamed {
+        let used = entry
+            .name
+            .as_deref()
+            .is_some_and(|name| usage.seen(name).code);
+        if !used {
+            outcome
+                .uncertain
+                .push(uncertain_entry(&entry.binding, entry.reason, line));
+        }
+    }
+    match plan_statement(source, statement, &drop, reader.comment()) {
+        Plan::Nothing => {}
+        Plan::Refused(reason) => {
+            outcome
+                .skipped
+                .push(skipped_entry(source, statement.start, reason));
+        }
+        Plan::Rewrite(rewrite) => {
+            let expected = statement
+                .named
+                .iter()
+                .zip(&drop)
+                .filter(|(_, dropped)| !**dropped)
+                .map(|(binding, _)| binding.local.clone())
+                .chain(statement.unnamed.iter().map(|entry| entry.binding.clone()))
+                .collect::<Vec<_>>();
+            if rewrite.after.is_empty() || rereads_as(reader, path, &rewrite.after, &expected) {
+                outcome.rewrites.push(rewrite);
+            } else {
+                outcome
+                    .skipped
+                    .push(skipped_entry(source, statement.start, NOT_REREAD));
+            }
+        }
+    }
+}
+
+/// Whether `text` reads back as exactly one statement holding `expected`, in order.
+fn rereads_as(reader: Reader, path: &str, text: &str, expected: &[String]) -> bool {
+    let mut fuel = Fuel::for_input(text.len());
+    let reread = reader.read(path, text, &mut fuel);
+    let [only] = reread.as_slice() else {
+        return false;
+    };
+    !fuel.exhausted() && only.skip.is_none() && only.labels().eq(expected.iter().cloned())
+}
+
+enum Plan {
+    Nothing,
+    Refused(&'static str),
+    Rewrite(Rewrite),
+}
+
+/// The rewrite that drops the flagged list members, or the whole statement when none is left.
+fn plan_statement(source: &str, statement: &Import, drop: &[bool], comment: &str) -> Plan {
+    if !drop.contains(&true) {
+        return Plan::Nothing;
+    }
+    let removed = statement
+        .named
+        .iter()
+        .zip(drop)
+        .filter(|(_, dropped)| **dropped)
+        .map(|(binding, _)| binding.local.clone())
+        .collect::<Vec<_>>();
+    if drop.iter().all(|dropped| *dropped) {
+        if statement.unnamed.is_empty() {
+            return match own_lines(source, statement.start, statement.end, comment) {
+                Some((start, end)) => Plan::Rewrite(Rewrite {
+                    start,
+                    end,
+                    after: String::new(),
+                    removed,
+                }),
+                None => Plan::Refused(SHARED_LINE),
+            };
+        }
+        // A default binding stays beside the group: the group goes with the comma before it.
+        let Some((open, close)) = statement.braces else {
+            return Plan::Refused(NO_SHAPE);
+        };
+        let Some(comma) = source
+            .get(statement.start..open)
+            .and_then(|head| head.rfind(','))
+        else {
+            return Plan::Refused(NO_SHAPE);
+        };
+        let cut = [(statement.start + comma, close, String::new())];
+        return match splice(source, statement.start, statement.end, &cut) {
+            Some(after) => Plan::Rewrite(Rewrite {
+                start: statement.start,
+                end: statement.end,
+                after,
+                removed,
+            }),
+            None => Plan::Refused(NO_SHAPE),
+        };
+    }
+    let spans = statement
+        .named
+        .iter()
+        .map(|binding| (binding.start, binding.end))
+        .collect::<Vec<_>>();
+    let cuts = runs(&spans, drop)
+        .into_iter()
+        .map(|(start, end)| (start, end, String::new()))
+        .collect::<Vec<_>>();
+    match splice(source, statement.start, statement.end, &cuts) {
+        Some(after) => Plan::Rewrite(Rewrite {
+            start: statement.start,
+            end: statement.end,
+            after,
+            removed,
+        }),
+        None => Plan::Refused(NO_SHAPE),
+    }
+}
+
+/// The bytes to delete for each run of consecutive dropped list members.
+///
+/// A run is taken whole rather than one member at a time, because the separator belongs to
+/// whichever neighbour survives — and two per-member ranges that each claimed a comma would
+/// overlap. A run followed by a survivor takes everything up to that survivor; a run that ends
+/// the list takes everything after the survivor before it. A list dropped whole has no range.
+pub(super) fn runs(spans: &[(usize, usize)], drop: &[bool]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    while at < spans.len() {
+        if !drop.get(at).copied().unwrap_or(false) {
+            at += 1;
+            continue;
+        }
+        let mut last = at;
+        while last + 1 < spans.len() && drop.get(last + 1).copied().unwrap_or(false) {
+            last += 1;
+        }
+        if last + 1 < spans.len() {
+            ranges.push((spans[at].0, spans[last + 1].0));
+        } else if at > 0 {
+            ranges.push((spans[at - 1].1, spans[last].1));
+        }
+        at = last + 1;
+    }
+    ranges
+}
+
+/// `source[start..end]` with each `(from, to, text)` cut replaced; `None` when a cut does not fit.
+pub(super) fn splice(
+    source: &str,
+    start: usize,
+    end: usize,
+    cuts: &[(usize, usize, String)],
+) -> Option<String> {
+    let mut ordered = cuts.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|cut| cut.0);
+    let mut text = String::new();
+    let mut cursor = start;
+    for (from, to, replacement) in ordered {
+        if *from < cursor || to < from || *to > end {
+            return None;
+        }
+        text.push_str(source.get(cursor..*from)?);
+        text.push_str(replacement);
+        cursor = *to;
+    }
+    text.push_str(source.get(cursor..end)?);
+    Some(text)
+}
+
+/// The statement widened to its whole lines, or `None` when other code shares them.
+///
+/// Only whitespace may stand before it on its first line; after it, whitespace or a line comment
+/// (`comment`), which goes with it. The line break after it goes too.
+pub(super) fn own_lines(
+    source: &str,
+    start: usize,
+    end: usize,
+    comment: &str,
+) -> Option<(usize, usize)> {
+    let line_start = source
+        .get(..start)?
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    if !source.get(line_start..start)?.trim().is_empty() {
+        return None;
+    }
+    let rest = source.get(end..)?;
+    let line_end = rest.find('\n');
+    let tail = rest.get(..line_end.unwrap_or(rest.len()))?.trim();
+    if !(tail.is_empty() || tail.starts_with(comment)) {
+        return None;
+    }
+    Some((
+        line_start,
+        end + line_end.map_or(rest.len(), |index| index + 1),
+    ))
+}
+
+/// Keeps the rewrites that read back, alone and together, and records why the rest were dropped.
+///
+/// `check(after, applied)` says whether the file with `applied` rewritten reads back as it
+/// should. A rewrite that cannot be placed or overlaps another is dropped first; when the set
+/// fails, each rewrite is tried on its own and only the ones that pass are kept.
+pub(super) fn settle(
+    path: &str,
+    source: &str,
+    outcome: &mut Outcome,
+    check: impl Fn(&str, &[&Rewrite]) -> bool,
+) -> Result<(), Value> {
+    let mut rewrites = std::mem::take(&mut outcome.rewrites);
+    rewrites.sort_by_key(|rewrite| rewrite.start);
+    let mut placed: Vec<Rewrite> = Vec::new();
+    for rewrite in rewrites {
+        let overlaps = placed.last().is_some_and(|last| last.end > rewrite.start);
+        if edit_span(source, rewrite.start, rewrite.end).is_some() && !overlaps {
+            placed.push(rewrite);
+        } else {
+            outcome
+                .skipped
+                .push(skipped_entry(source, rewrite.start, UNPLACEABLE));
+        }
+    }
+    let passes = |set: &[&Rewrite]| apply_all(source, set).is_some_and(|after| check(&after, set));
+    if placed.is_empty() || passes(&placed.iter().collect::<Vec<_>>()) {
+        outcome.rewrites = placed;
+        return Ok(());
+    }
+    let (good, bad): (Vec<Rewrite>, Vec<Rewrite>) =
+        placed.into_iter().partition(|rewrite| passes(&[rewrite]));
+    for rewrite in &bad {
+        outcome
+            .skipped
+            .push(skipped_entry(source, rewrite.start, FILE_NOT_REREAD));
+    }
+    if !good.is_empty() && !passes(&good.iter().collect::<Vec<_>>()) {
+        return Err(blocked(path, COMBINED));
+    }
+    outcome.rewrites = good;
+    Ok(())
+}
+
+/// `source` with every rewrite in `set` applied; `None` when two overlap or one does not fit.
+pub(super) fn apply_all(source: &str, set: &[&Rewrite]) -> Option<String> {
+    let cuts = set
+        .iter()
+        .map(|rewrite| (rewrite.start, rewrite.end, rewrite.after.clone()))
+        .collect::<Vec<_>>();
+    splice(source, 0, source.len(), &cuts)
+}
+
+/// Whether `got` holds exactly `original` minus one occurrence of each name `applied` removed.
+pub(super) fn same_names(mut got: Vec<String>, original: &[String], applied: &[&Rewrite]) -> bool {
+    let mut expected = original.to_vec();
+    for name in applied.iter().flat_map(|rewrite| rewrite.removed.iter()) {
+        let Some(index) = expected.iter().position(|kept| kept == name) else {
+            return false;
+        };
+        expected.swap_remove(index);
+    }
+    expected.sort();
+    got.sort();
+    got == expected
+}
+
+pub(super) fn blocked(path: &str, reason: &str) -> Value {
+    json!({
+        "status": "BLOCKED",
+        "file": path,
+        "reason": reason,
+    })
+}
+
+pub(super) fn uncertain_entry(binding: &str, reason: &str, line: u32) -> Value {
+    json!({
+        "binding": binding,
+        "kind": "UNCERTAIN",
+        "reason": reason,
+        "line": line,
+    })
+}
+
+pub(super) fn skipped_entry(source: &str, at: usize, reason: &str) -> Value {
+    json!({
+        "line": line_at(source, at),
+        "reason": reason,
+    })
+}
+
+/// The 1-based line of a byte offset.
+pub(super) fn line_at(source: &str, offset: usize) -> u32 {
+    let before = source.get(..offset.min(source.len())).unwrap_or(source);
+    u32::try_from(before.matches('\n').count() + 1).unwrap_or(u32::MAX)
+}
+
+/// The (line, byte column) of a byte offset, both 1-based.
+fn position_of(source: &str, offset: usize) -> Option<(u32, u32)> {
+    let before = source.get(..offset)?;
+    let line = u32::try_from(before.matches('\n').count() + 1).ok()?;
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let column = u32::try_from(offset - line_start + 1).ok()?;
+    Some((line, column))
+}
+
+/// The plan coordinates of a byte range, or `None` when it cannot be expressed exactly.
+fn edit_span(source: &str, start: usize, end: usize) -> Option<(u32, u32, u32, u32)> {
+    let (start_line, start_column) = position_of(source, start)?;
+    let (end_line, end_column) = position_of(source, end)?;
+    let start_char = utf16_offset(source, start_line, start_column).ok()?;
+    let end_char = utf16_offset(source, end_line, end_column).ok()?;
+    Some((start_line, start_char, end_line, end_char))
+}
+
+fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
+    if outcome.statements == 0 {
         return json!({
             "status": "NO_UNUSED_IMPORTS",
             "file": path,
             "reason": "the file declares no static imports",
         });
     }
-    let candidates: Vec<&Binding> = statements
-        .iter()
-        .flat_map(|statement| statement.named.iter())
-        .collect();
-    let mut builder = PlanBuilder::new("organize_imports").file(path, &sha256_of(source));
-    let mut removed = Vec::new();
-    let reported = statements
-        .iter()
-        .flat_map(|statement| statement.unnamed.iter())
-        .map(|entry| {
-            json!({
-                "binding": entry.binding,
-                "kind": "UNCERTAIN",
-                "reason": entry.reason,
-            })
-        })
-        .collect::<Vec<_>>();
-    for statement in statements {
-        // A statement that mixes a provable name with one this count cannot prove is left whole.
-        // Removing the provable name from beside an uncertain one is how a trait or a side-effect
-        // import gets deleted with its neighbour.
-        if counted && !statement.unnamed.is_empty() {
-            continue;
-        }
-        builder = plan_statement(builder, source, statement, used, &mut removed);
-    }
-    if removed.is_empty() {
+    if outcome.rewrites.is_empty() {
+        let reason = if outcome.uncertain.is_empty() && outcome.skipped.is_empty() {
+            "every binding is used in its scope".to_owned()
+        } else {
+            format!(
+                "no binding is provably unused: {} binding(s) could not be judged by name (see \
+                 uncertain) and {} statement(s) were left as they are (see skipped)",
+                outcome.uncertain.len(),
+                outcome.skipped.len()
+            )
+        };
         return json!({
             "status": "NO_UNUSED_IMPORTS",
             "file": path,
-            "checkedBindings": candidates.len(),
-            "uncertain": reported,
-            "reason": "every named binding occurs somewhere else in the file",
+            "checkedBindings": outcome.checked,
+            "uncertain": outcome.uncertain,
+            "skipped": outcome.skipped,
+            "reason": reason,
         });
+    }
+    let mut builder = PlanBuilder::new("organize_imports").file(path, &sha256_of(source));
+    let mut removed = Vec::new();
+    for rewrite in &outcome.rewrites {
+        let (Some((start_line, start_char, end_line, end_char)), Some(before)) = (
+            edit_span(source, rewrite.start, rewrite.end),
+            source.get(rewrite.start..rewrite.end),
+        ) else {
+            continue;
+        };
+        builder = builder.edit(
+            start_line,
+            start_char,
+            end_line,
+            end_char,
+            before,
+            rewrite.after.as_str(),
+            "LEXICAL_EXACT",
+        );
+        removed.extend(rewrite.removed.iter().cloned());
     }
     json!({
         "status": "PLANNED",
         "completeness": "PARTIAL",
         "file": path,
         "removed": removed,
-        "uncertain": reported,
+        "uncertain": outcome.uncertain,
+        "skipped": outcome.skipped,
         "plan": builder.build(),
         "warnings": ["OCCURRENCE_COUNTED_WITHIN_FILE"],
-        "next": "apply with apply_edit_plan (preview -> confirm). Sorting is left to the \
-                 formatter; only provably-unused named bindings were removed.",
+        "next": "apply with apply_edit_plan (preview -> confirm). A removed binding has no code \
+                 occurrence in its scope, and each rewritten statement was read back; macro \
+                 expansions defined in other files are not seen, so build or test after \
+                 applying. Sorting is left to the formatter.",
     })
 }
 
-/// The import statements of one language, or `None` when this operation does not read that syntax.
-fn statements_of(language: Language, source: &str, tokens: &[Token]) -> Option<Vec<Import>> {
-    Some(match language {
-        Language::JavaScript | Language::TypeScript => imports(source, tokens),
-        Language::Rust => rust_uses(source, tokens),
-        Language::Python => python_imports(source, tokens),
-        Language::Go => go_imports(source, tokens),
-        Language::Java => super::import_syntax::java_imports(source, tokens),
-        Language::CSharp => super::import_syntax::csharp_imports(source, tokens),
-        Language::C | Language::Cpp => super::import_syntax::cpp_imports(source, tokens),
-        _ => return None,
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::{Fuel, Outcome, Rewrite, runs, settle, splice};
 
-const RUST_TRAIT: &str = "a CamelCase Rust import can be a trait used through its methods, so its \
-     name not appearing does not prove it is unused";
-const RUST_PUB: &str = "a public re-export can be the module's API, so it was not removed";
-const RUST_GLOB: &str = "a glob import has no single name an occurrence count can prove";
-const RUST_SELF: &str = "a self, super or crate import names a module through its path, so it was \
-     left in place";
-const PY_BARE: &str = "a bare import names a module that may exist for its side effects, so it \
-     was not removed";
-const PY_GLOB: &str = "a star import has no single name an occurrence count can prove";
-const GO_SIDE: &str = "a blank or dot import is used for its side effects, so it was not removed";
-
-fn code_tokens(tokens: &[Token]) -> Vec<&Token> {
-    tokens.iter().filter(|token| is_code(token)).collect()
-}
-
-fn rust_uses(source: &str, tokens: &[Token]) -> Vec<Import> {
-    let code = code_tokens(tokens);
-    let mut found = Vec::new();
-    let mut at = 0_usize;
-    while at < code.len() {
-        if code[at].text(source) != "use" {
-            at += 1;
-            continue;
+    fn rewrite(start: usize, end: usize, removed: &str) -> Rewrite {
+        Rewrite {
+            start,
+            end,
+            after: String::new(),
+            removed: vec![removed.to_owned()],
         }
-        let public = rust_reexport(source, &code, at);
-        let mut statement = Import {
-            start: code[at].start,
-            end: code[at].end,
-            named: Vec::new(),
-            braces: None,
-            unnamed: Vec::new(),
+    }
+
+    #[test]
+    fn one_rewrite_that_does_not_read_back_does_not_block_the_others() {
+        let source = "aa\nbb\ncc\n";
+        let mut outcome = Outcome {
+            rewrites: vec![
+                rewrite(0, 3, "aa"),
+                rewrite(3, 6, "bb"),
+                rewrite(6, 9, "cc"),
+            ],
+            statements: 3,
+            ..Outcome::default()
         };
-        at += 1;
-        rust_tree(source, &code, &mut at, &mut statement, public);
-        if code.get(at).is_some_and(|token| token.text(source) == ";") {
-            statement.end = code[at].end;
-            at += 1;
-        }
-        found.push(statement);
+        // The file reads back wrong whenever `bb` is cut.
+        settle("a.py", source, &mut outcome, |after, _| {
+            after.contains("bb")
+        })
+        .expect("the good rewrites stand");
+        let kept = outcome
+            .rewrites
+            .iter()
+            .flat_map(|rewrite| rewrite.removed.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, vec!["aa", "cc"]);
+        assert_eq!(outcome.skipped.len(), 1);
     }
-    found
-}
 
-fn rust_reexport(source: &str, code: &[&Token], use_at: usize) -> bool {
-    let mut index = use_at;
-    while index > 0 {
-        index -= 1;
-        let text = code[index].text(source);
-        if text == ";" || text == "}" {
-            return false;
-        }
-        if text == "pub" {
-            return true;
-        }
-    }
-    false
-}
-
-fn rust_tree(source: &str, code: &[&Token], at: &mut usize, statement: &mut Import, public: bool) {
-    if *at >= code.len() {
-        return;
-    }
-    let text = code[*at].text(source);
-    if text == "{" {
-        *at += 1;
-        while *at < code.len() && code[*at].text(source) != "}" {
-            if code[*at].text(source) == "," {
-                *at += 1;
-                continue;
-            }
-            rust_tree(source, code, at, statement, public);
-        }
-        if *at < code.len() && code[*at].text(source) == "}" {
-            statement.end = code[*at].end;
-            *at += 1;
-        }
-        return;
-    }
-    if text == "*" {
-        push_unnamed(statement, "*", code[*at].end, RUST_GLOB);
-        *at += 1;
-        return;
-    }
-    let mut last: Option<&Token> = None;
-    while *at < code.len() {
-        let text = code[*at].text(source);
-        if text == ":" {
-            *at += 1;
-            continue;
-        }
-        if matches!(text, "{" | "}" | "," | ";" | "as" | "*") {
-            break;
-        }
-        if code[*at].kind == TokenKind::Identifier {
-            last = Some(code[*at]);
-        }
-        *at += 1;
-    }
-    if code
-        .get(*at)
-        .is_some_and(|token| token.text(source) == "as")
-    {
-        *at += 1;
-        if code
-            .get(*at)
-            .is_some_and(|token| token.kind == TokenKind::Identifier)
-        {
-            last = Some(code[*at]);
-            *at += 1;
-        }
-    }
-    if code.get(*at).is_some_and(|token| token.text(source) == "*") {
-        push_unnamed(statement, "*", code[*at].end, RUST_GLOB);
-        *at += 1;
-        return;
-    }
-    if code.get(*at).is_some_and(|token| token.text(source) == "{") {
-        rust_tree(source, code, at, statement, public);
-        return;
-    }
-    let Some(last) = last else {
-        return;
-    };
-    statement.end = last.end;
-    let name = last.text(source);
-    if public {
-        push_unnamed(statement, name, last.end, RUST_PUB);
-    } else if matches!(name, "self" | "super" | "crate") {
-        push_unnamed(statement, name, last.end, RUST_SELF);
-    } else if name.chars().next().is_some_and(char::is_uppercase) {
-        push_unnamed(statement, name, last.end, RUST_TRAIT);
-    } else {
-        statement.named.push(Binding {
-            local: name.to_owned(),
-            start: last.start,
-            end: last.end,
-        });
-    }
-}
-
-fn push_unnamed(statement: &mut Import, name: &str, end: usize, reason: &'static str) {
-    statement.end = end;
-    statement.unnamed.push(Unnamed {
-        binding: name.to_owned(),
-        reason,
-    });
-}
-
-fn python_imports(source: &str, tokens: &[Token]) -> Vec<Import> {
-    let code = code_tokens(tokens);
-    let mut found = Vec::new();
-    let mut at = 0_usize;
-    while at < code.len() {
-        let text = code[at].text(source);
-        if text == "from" {
-            found.push(python_from(source, &code, &mut at));
-        } else if text == "import" {
-            found.push(python_import(source, &code, &mut at));
-        } else {
-            at += 1;
-        }
-    }
-    found
-}
-
-fn python_stops(text: &str) -> bool {
-    matches!(
-        text,
-        "from"
-            | "import"
-            | "def"
-            | "class"
-            | "async"
-            | "if"
-            | "for"
-            | "while"
-            | "try"
-            | "with"
-            | "return"
-            | "raise"
-            | "yield"
-            | "assert"
-            | "pass"
-            | "del"
-            | "@"
-    )
-}
-
-fn python_from(source: &str, code: &[&Token], at: &mut usize) -> Import {
-    let mut statement = Import {
-        start: code[*at].start,
-        end: code[*at].end,
-        named: Vec::new(),
-        braces: None,
-        unnamed: Vec::new(),
-    };
-    *at += 1;
-    while *at < code.len()
-        && code[*at].text(source) != "import"
-        && !python_stops(code[*at].text(source))
-    {
-        *at += 1;
-    }
-    if code
-        .get(*at)
-        .is_some_and(|token| token.text(source) == "import")
-    {
-        *at += 1;
-    }
-    if code.get(*at).is_some_and(|token| token.text(source) == "(") {
-        *at += 1;
-    }
-    while *at < code.len() {
-        let token = code[*at];
-        let text = token.text(source);
-        if text == ")" || text == ";" {
-            statement.end = token.end;
-            *at += 1;
-            break;
-        }
-        if text == "," {
-            *at += 1;
-            continue;
-        }
-        if python_stops(text) {
-            break;
-        }
-        if text == "*" {
-            push_unnamed(&mut statement, "*", token.end, PY_GLOB);
-            *at += 1;
-            continue;
-        }
-        if token.kind != TokenKind::Identifier {
-            break;
-        }
-        let mut local = token;
-        *at += 1;
-        if code.get(*at).is_some_and(|next| next.text(source) == "as") {
-            *at += 1;
-            if let Some(alias) = code.get(*at).copied() {
-                local = alias;
-                *at += 1;
-            }
-        }
-        statement.end = local.end;
-        statement.named.push(Binding {
-            local: local.text(source).to_owned(),
-            start: local.start,
-            end: local.end,
-        });
-    }
-    statement
-}
-
-fn python_import(source: &str, code: &[&Token], at: &mut usize) -> Import {
-    let mut statement = Import {
-        start: code[*at].start,
-        end: code[*at].end,
-        named: Vec::new(),
-        braces: None,
-        unnamed: Vec::new(),
-    };
-    *at += 1;
-    while *at < code.len() {
-        let token = code[*at];
-        let text = token.text(source);
-        if text == "," || text == "." {
-            *at += 1;
-            continue;
-        }
-        if python_stops(text) || token.kind != TokenKind::Identifier {
-            break;
-        }
-        *at += 1;
-        if code.get(*at).is_some_and(|next| next.text(source) == "as") {
-            *at += 1;
-            if let Some(alias) = code.get(*at).copied() {
-                statement.end = alias.end;
-                statement.named.push(Binding {
-                    local: alias.text(source).to_owned(),
-                    start: alias.start,
-                    end: alias.end,
-                });
-                *at += 1;
-            }
-            continue;
-        }
-        push_unnamed(&mut statement, text, token.end, PY_BARE);
-        while code.get(*at).is_some_and(|next| next.text(source) == ".") {
-            *at += 1;
-            if code
-                .get(*at)
-                .is_some_and(|next| next.kind == TokenKind::Identifier)
-            {
-                statement.end = code[*at].end;
-                *at += 1;
-            }
-        }
-    }
-    statement
-}
-
-fn go_imports(source: &str, tokens: &[Token]) -> Vec<Import> {
-    let code = code_tokens(tokens);
-    let mut found = Vec::new();
-    let mut at = 0_usize;
-    while at < code.len() {
-        if code[at].text(source) != "import" {
-            at += 1;
-            continue;
-        }
-        let mut statement = Import {
-            start: code[at].start,
-            end: code[at].end,
-            named: Vec::new(),
-            braces: None,
-            unnamed: Vec::new(),
+    #[test]
+    fn overlapping_rewrites_keep_the_first() {
+        let source = "abcdef";
+        let mut outcome = Outcome {
+            rewrites: vec![rewrite(0, 4, "x"), rewrite(2, 6, "y")],
+            statements: 2,
+            ..Outcome::default()
         };
-        at += 1;
-        if code.get(at).is_some_and(|token| token.text(source) == "(") {
-            at += 1;
-            while at < code.len() && code[at].text(source) != ")" {
-                if !go_spec(source, &code, &mut at, &mut statement) {
-                    at += 1;
-                }
-            }
-            if at < code.len() && code[at].text(source) == ")" {
-                statement.end = code[at].end;
-                at += 1;
-            }
-        } else if !go_spec(source, &code, &mut at, &mut statement) {
-            at += 1;
-        }
-        found.push(statement);
+        settle("a.js", source, &mut outcome, |_, _| true).expect("settles");
+        assert_eq!(outcome.rewrites.len(), 1);
+        assert_eq!(outcome.skipped.len(), 1);
     }
-    found
-}
 
-fn go_spec(source: &str, code: &[&Token], at: &mut usize, statement: &mut Import) -> bool {
-    let Some(first) = code.get(*at).copied() else {
-        return false;
-    };
-    let text = first.text(source);
-    if text == "import" || text == ")" || text == ";" {
-        return false;
-    }
-    let mut alias: Option<&Token> = None;
-    let mut side: Option<&str> = None;
-    if text == "." {
-        side = Some(".");
-        *at += 1;
-    } else if first.kind == TokenKind::Identifier {
-        if text == "_" {
-            side = Some("_");
-        } else {
-            alias = Some(first);
+    #[test]
+    fn a_loop_that_stops_advancing_still_ends_on_its_fuel() {
+        let mut fuel = Fuel::for_input(10);
+        let at = 0_usize;
+        let mut steps = 0_usize;
+        while at < 1 && fuel.step() {
+            steps += 1;
         }
-        *at += 1;
+        assert!(fuel.exhausted());
+        assert_eq!(steps, 10 * 8 + 64);
+        assert!(!fuel.step(), "an exhausted budget stays exhausted");
     }
-    let Some(path) = code
-        .get(*at)
-        .copied()
-        .filter(|token| token.kind == TokenKind::String)
-    else {
-        return false;
-    };
-    *at += 1;
-    statement.end = path.end;
-    if let Some(name) = side {
-        push_unnamed(statement, name, path.end, GO_SIDE);
-    } else if let Some(alias) = alias {
-        statement.named.push(Binding {
-            local: alias.text(source).to_owned(),
-            start: alias.start,
-            end: alias.end,
-        });
-    } else if let Some(segment) = go_segment(path.text(source)) {
-        statement.named.push(Binding {
-            local: segment,
-            start: path.start,
-            end: path.end,
-        });
-    }
-    true
-}
 
-fn go_segment(literal: &str) -> Option<String> {
-    let inner = literal.trim_matches(|character| matches!(character, '"' | '`' | '\''));
-    inner
-        .rsplit('/')
-        .next()
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
+    #[test]
+    fn runs_take_the_separator_of_the_surviving_neighbour() {
+        let spans = [(0, 1), (3, 4), (6, 7)];
+        assert_eq!(runs(&spans, &[true, false, false]), vec![(0, 3)]);
+        assert_eq!(runs(&spans, &[false, false, true]), vec![(4, 7)]);
+        assert_eq!(runs(&spans, &[false, true, true]), vec![(1, 7)]);
+        assert!(runs(&spans, &[true, true, true]).is_empty());
+    }
+
+    #[test]
+    fn a_splice_refuses_cuts_that_overlap_or_leave_the_range() {
+        let source = "abcdef";
+        assert_eq!(
+            splice(
+                source,
+                0,
+                6,
+                &[(1, 2, String::new()), (4, 5, "X".to_owned())]
+            ),
+            Some("acdXf".to_owned())
+        );
+        assert_eq!(
+            splice(
+                source,
+                0,
+                6,
+                &[(1, 3, String::new()), (2, 4, String::new())]
+            ),
+            None
+        );
+        assert_eq!(splice(source, 0, 3, &[(2, 5, String::new())]), None);
+    }
 }
