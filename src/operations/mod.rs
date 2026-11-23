@@ -25,6 +25,8 @@ mod move_symbol;
 pub(crate) mod name_net;
 mod organize_imports;
 mod remove_duplicates;
+mod rename_checks;
+mod rename_paths;
 mod rename_related;
 mod rename_symbol;
 mod rust_type;

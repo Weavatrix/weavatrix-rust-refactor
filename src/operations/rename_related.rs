@@ -11,7 +11,8 @@
 //! with no cascade. That is almost certainly what was meant, but it is the opposite of what
 //! running two renames back to back would do, so it is reported rather than left to be assumed.
 
-use super::rename_symbol::{Rename, Site, build_plan, sites};
+use super::rename_checks;
+use super::rename_symbol::{Rename, Site, build_plan, conflict_answer, sites};
 use crate::envelope::read_envelope;
 use crate::token::TokenStore;
 use blazingly_json::{Value, json};
@@ -89,29 +90,6 @@ fn overlaps(renames: &[Rename]) -> Vec<Value> {
     found
 }
 
-/// Renames that would leave two symbols sharing one name.
-fn collisions(renames: &[Rename]) -> Vec<Value> {
-    let mut by_new_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for rename in renames {
-        by_new_name
-            .entry(&rename.new_name)
-            .or_default()
-            .push(&rename.old_name);
-    }
-    by_new_name
-        .into_iter()
-        .filter(|(_, sources)| sources.len() > 1)
-        .map(|(new_name, sources)| {
-            json!({
-                "kind": "NAME_COLLISION",
-                "newName": new_name,
-                "from": sources,
-                "reason": "more than one symbol would end up with this name",
-            })
-        })
-        .collect()
-}
-
 /// Renames whose target name is another rename's source, reported rather than refused.
 fn chains(renames: &[Rename]) -> Vec<Value> {
     let sources: BTreeSet<&str> = renames.iter().map(|r| r.old_name.as_str()).collect();
@@ -167,22 +145,35 @@ pub(super) fn rename_related_symbols(
         }
     }
 
+    // Contradictions inside the batch, then clashes with what the tree already declares,
+    // imports or binds around a call. A name another rename moves away is not in the way.
     let contested = overlaps(&renames);
-    let colliding = collisions(&renames);
+    let colliding = rename_checks::conflicts(state, &renames);
     if !contested.is_empty() || !colliding.is_empty() {
-        return json!({
-            "status": "CONFLICT",
-            "reason": "the requested renames contradict each other; nothing was planned",
-            "conflicts": contested.into_iter().chain(colliding).collect::<Vec<_>>(),
-        });
+        let mut answer =
+            conflict_answer(&contested.into_iter().chain(colliding).collect::<Vec<_>>());
+        if let Some(object) = answer.as_object_mut() {
+            object.insert(
+                "reason".to_owned(),
+                Value::from(
+                    "the requested renames contradict each other or the names already in the \
+                     tree; nothing was planned",
+                ),
+            );
+        }
+        return answer;
     }
 
+    let previewing = arguments.get("mode").and_then(Value::as_str) != Some("apply");
+    if previewing {
+        rename_checks::settle(state, &mut renames);
+    }
+    let (uncertain, uncertain_count) = rename_checks::merged_uncertain(&renames);
     let batch = Batch {
         plan: build_plan("rename_related_symbols", &renames),
-        uncertain: renames
-            .iter()
-            .flat_map(|rename| rename.uncertain.iter().cloned())
-            .collect(),
+        uncertain,
+        uncertain_count,
+        complete: renames.iter().all(|rename| rename.complete),
         names: renames
             .iter()
             .map(|rename| json!({"from": rename.old_name, "to": rename.new_name}))
@@ -191,7 +182,7 @@ pub(super) fn rename_related_symbols(
         ordering: chains(&renames),
     };
 
-    if arguments.get("mode").and_then(Value::as_str) != Some("apply") {
+    if previewing {
         return preview(state.root(), tokens, &batch);
     }
     if !write_allowed {
@@ -213,6 +204,9 @@ struct Batch {
     names: Vec<Value>,
     ordering: Vec<Value>,
     uncertain: Vec<Value>,
+    uncertain_count: usize,
+    /// Every rename's net is clear.
+    complete: bool,
     total: usize,
 }
 
@@ -242,7 +236,7 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
             let token = tokens.issue(&envelope, root);
             json!({
                 "status": "PREVIEW_OK",
-                "completeness": "PARTIAL",
+                "completeness": if batch.complete { "COMPLETE" } else { "PARTIAL" },
                 "backend": "graph+lexical",
                 "renames": batch.names.clone(),
                 "renamedEdits": batch.total,
@@ -251,7 +245,12 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
                     .collect::<Vec<_>>(),
                 "ordering": batch.ordering.clone(),
                 "uncertainReferences": batch.uncertain.clone(),
-                "warnings": ["GRAPH_PROVEN_SITES_ONLY"],
+                "uncertainCount": batch.uncertain_count,
+                "warnings": if batch.complete {
+                    Vec::new()
+                } else {
+                    vec!["GRAPH_PROVEN_SITES_ONLY"]
+                },
                 "plan": batch.plan.clone(),
                 "confirmToken": token.value,
                 "expiresAt": token.expires_at,
