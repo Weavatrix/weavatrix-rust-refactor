@@ -72,21 +72,23 @@ pub fn body_lines(source: &str, path: &str, name: &str, line: u32) -> (u32, u32)
 /// Finds the declaration named `name` whose signature begins on `line`.
 ///
 /// The line disambiguates same-named declarations in one file, which is why it is required
-/// rather than taking the first match.
+/// rather than taking the first match. When the parser records no declaration of that name on
+/// `line`, its one declaration of that name is taken only if it is the only one; with two
+/// `fn new` in one file and neither on `line`, the range starts on `line` itself or not at all,
+/// never at whichever `new` came first.
 #[must_use]
 pub fn locate(source: &str, path: &str, name: &str, line: u32) -> Option<DeclarationRange> {
     let parsed = weavatrix_parse::extract_path(path, source).and_then(|facts| {
-        facts
+        let mut named = facts
             .declarations
             .iter()
-            .find(|candidate| candidate.name == name && candidate.span.line == line)
-            .or_else(|| {
-                facts
-                    .declarations
-                    .iter()
-                    .find(|candidate| candidate.name == name)
-            })
-            .map(|candidate| candidate.span.start)
+            .filter(|candidate| candidate.name == name);
+        let on_line = named.clone().find(|candidate| candidate.span.line == line);
+        let only = match (named.next(), named.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        };
+        on_line.or(only).map(|candidate| candidate.span.start)
     });
     let start = parsed.or_else(|| line_names(source, line, name))?;
     Some(range_at(source, path, start))
@@ -130,7 +132,12 @@ pub fn body_range(source: &str, path: &str, range: &DeclarationRange) -> Option<
 /// decorators, doc comments) through the end, widened to whole lines: back over the indentation
 /// before `leading`, and forward over trailing spaces and the newline when nothing else follows
 /// on that line. When the removed lines sit between two blank lines (or at the top of the file
-/// above a blank line), one blank line goes too, so a deletion leaves no double gap.
+/// above a blank line), one blank line goes too, so a deletion leaves no double gap. Line
+/// endings are kept whole, so a CRLF file never keeps a stray `\r`.
+///
+/// A span never reaches above its own leading line, only below it, so the spans of two
+/// adjacent declarations never overlap and several deletions in one file compose. The price is
+/// that deleting the last item of a file can leave one trailing blank line.
 ///
 /// Deleting from `start` instead leaves `#[test]` or `@decorator` stranded on the next item,
 /// and deleting a declaration whose end is only the signature line leaves its body behind —
