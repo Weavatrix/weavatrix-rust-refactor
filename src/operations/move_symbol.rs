@@ -1,17 +1,40 @@
-//! What moving a declaration to another file would do, and the edit that does it.
+//! What moving a declaration to another file would do, and the edit plan that does it.
 //!
-//! The cycle verdict is a projection from simulated edges, not a rebuild. The plan is the
-//! mechanical half: cut the declaration out of its file, insert it at the end of `to_file`,
-//! retarget imports that named it, and carry the imports the declaration itself uses.
+//! The answer has two halves. The cycle projection simulates the moved symbol's edges in their
+//! new file — a projection from graph edges, not a rebuild. The plan is the mechanical half: cut
+//! the declaration with its attached docs and attributes (and a Rust type's `impl` blocks),
+//! insert it into `to_file` — creating the file, and the `mod` declaration Rust needs, when it
+//! does not exist — import what the moved code uses, and keep every reference to the old place
+//! resolving.
+//!
+//! A move is planned only where the planner can prove it neither loses code nor breaks a
+//! reference: Rust modules of one crate, and ES-module JavaScript/TypeScript. Anything it cannot
+//! prove is refused (`BLOCKED`, `CONFLICT`, `NOT_SUPPORTED`) or labelled `PARTIAL` with
+//! `uncertainReferences`. The repository-wide name scan ([`NameNet`]) has the last word: an
+//! occurrence of the name the language planner did not account for keeps the plan `PARTIAL`,
+//! never `COMPLETE`.
+//!
+//! The planned result of every touched file is run through the same syntax gate the applier
+//! uses; a plan whose result would not parse is refused here rather than at preview.
 
-use crate::coordinates::utf16_offset;
-use crate::declaration::locate;
+mod rust;
+mod rust_items;
+mod rust_modules;
+mod rust_needs;
+mod rust_refs;
+mod script;
+mod target;
+mod text;
+
+use crate::declaration::{DeclarationRange, locate};
 use crate::evidence::{declaring_file, read_source};
-use crate::plan::{PlanBuilder, sha256_of};
+use crate::operations::name_net::{Explained, NameNet, bare_name};
+use crate::plan::PlanBuilder;
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use weavatrix_rust::{EdgeKind, RepositoryState};
+use target::Family;
+use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
 
 /// Which file each symbol lives in, by node id.
 fn owners(state: &RepositoryState) -> BTreeMap<String, String> {
@@ -107,11 +130,64 @@ fn cycles(edges: &BTreeSet<(String, String)>) -> Vec<(String, String)> {
     found
 }
 
+/// One move, resolved and read.
+struct Request<'a> {
+    state: &'a RepositoryState,
+    label: &'a str,
+    from: &'a str,
+    to: &'a str,
+    name: &'a str,
+    source: &'a str,
+    /// The declaration as [`locate`] found it: attached trivia, start and end.
+    range: DeclarationRange,
+    /// The destination's text; `None` when the file does not exist yet.
+    destination: Option<&'a str>,
+}
+
+impl Request<'_> {
+    /// A refusal under `status`, naming the move, why, and the details behind it.
+    fn refuse(&self, status: &str, reason: impl Into<String>, details: Vec<Value>) -> Value {
+        json!({
+            "status": status,
+            "reason": reason.into(),
+            "move": {"symbol": self.label, "from": self.from, "to": self.to},
+            "details": Value::Array(details),
+        })
+    }
+}
+
+/// What a language planner decided.
+#[derive(Default)]
+struct Planned {
+    edits: text::Edits,
+    /// New files, `(path, content)`.
+    creates: Vec<(String, String)>,
+    /// References the plan could not prove, each `{file, reason}`.
+    uncertain: Vec<Value>,
+    /// What the plan changed beyond cutting and inserting, in words.
+    adjustments: Vec<String>,
+    /// Occurrences of the name the plan accounts for.
+    explained: Explained,
+    /// Files other than the destination whose import of the symbol now names the new file.
+    rewritten: BTreeSet<String>,
+}
+
 pub(super) fn move_symbol(state: &RepositoryState, arguments: &Value) -> Value {
     let symbol = arguments.get("symbol").and_then(Value::as_str);
     let to_file = arguments.get("to_file").and_then(Value::as_str);
     let (Some(symbol), Some(to_file)) = (symbol, to_file) else {
         return super::invalid_args("move_symbol", &["symbol", "to_file"]);
+    };
+    let to = match target::normalize(to_file) {
+        Ok(to) => to,
+        Err(reason) => {
+            return json!({
+                "status": "INVALID_ARGS",
+                "operation": "move_symbol",
+                "invalid": ["to_file"],
+                "reason": format!("{reason}. Nothing was read or planned."),
+            });
+        }
     };
     let Some(index) = resolve_symbol(state.graph(), symbol) else {
         return super::not_found(state.graph(), symbol);
@@ -119,35 +195,154 @@ pub(super) fn move_symbol(state: &RepositoryState, arguments: &Value) -> Value {
     let Some(node) = state.graph().node_at(index) else {
         return super::not_found(state.graph(), symbol);
     };
-    let Some(from) = declaring_file(node) else {
+    let Some(from) = declaring_file(node).map(|file| file.replace('\\', "/")) else {
         return json!({
             "status": "NOT_A_SYMBOL",
             "reason": "the selected node has no declaring file, so there is nothing to move",
             "symbol": symbol,
         });
     };
-    if from == to_file {
+    if from == to {
         return json!({
             "status": "NO_CHANGE",
-            "reason": format!("{symbol} already lives in {to_file}"),
+            "reason": format!("{symbol} already lives in {to}"),
         });
     }
+    let name = bare_name(&node.label).to_owned();
+    let read = match read_move(state, node, &from, &to, &name) {
+        Ok(read) => read,
+        Err(refusal) => return refusal,
+    };
+    let request = Request {
+        state,
+        label: &node.label,
+        from: &from,
+        to: &to,
+        name: &name,
+        source: &read.source,
+        range: read.range,
+        destination: read.destination.as_deref(),
+    };
+    let planned = match read.family {
+        Family::Rust => rust::plan(&request),
+        Family::Script => script::plan(&request),
+    };
+    match planned {
+        Ok(planned) => answer(node, &request, read.family, planned),
+        Err(refusal) => refusal,
+    }
+}
 
-    let id = node.id.as_str().to_owned();
+/// The files of a move, read; or the refusal that says why it cannot be planned.
+struct Read {
+    family: Family,
+    source: String,
+    range: DeclarationRange,
+    destination: Option<String>,
+}
+
+fn read_move(
+    state: &RepositoryState,
+    node: &weavatrix_rust::Node,
+    from: &str,
+    to: &str,
+    name: &str,
+) -> Result<Read, Value> {
+    let refuse = |status: &str, reason: String| {
+        json!({
+            "status": status,
+            "reason": reason,
+            "move": {"symbol": node.label, "from": from, "to": to},
+        })
+    };
+    let family = match (target::family(from), target::family(to)) {
+        (Some(left), Some(right)) if left == right => left,
+        _ => {
+            return Err(refuse(
+                "NOT_SUPPORTED",
+                format!(
+                    "move_symbol plans moves between Rust modules of one crate and between ES \
+                     modules (JavaScript/TypeScript); {from} -> {to} is neither, and imports \
+                     written in another language's syntax would not run"
+                ),
+            ));
+        }
+    };
+    if !matches!(
+        node.kind,
+        NodeKind::Function
+            | NodeKind::Struct
+            | NodeKind::Enum
+            | NodeKind::Trait
+            | NodeKind::TypeAlias
+            | NodeKind::Constant
+            | NodeKind::Static
+    ) {
+        return Err(refuse(
+            "NOT_SUPPORTED",
+            format!(
+                "{} is a {}; only top-level functions, types, traits, constants and statics \
+                 move (a method moves with its type)",
+                node.label,
+                node.kind.as_str()
+            ),
+        ));
+    }
+    let source = read_source(state.root(), from).ok_or_else(|| {
+        refuse(
+            "SOURCE_UNAVAILABLE",
+            format!("{from} cannot be read (missing, too large or not UTF-8)"),
+        )
+    })?;
+    let line = node.span.as_ref().map_or(1, |span| span.start.line);
+    let range = locate(&source, from, name, line).ok_or_else(|| super::stale_graph(from))?;
+    let path = state.root().join(to);
+    let destination = if path.is_dir() {
+        return Err(refuse(
+            "BLOCKED",
+            format!("{to} is a directory, not a file"),
+        ));
+    } else if path.exists() || path.is_symlink() {
+        Some(read_source(state.root(), to).ok_or_else(|| {
+            refuse(
+                "BLOCKED",
+                format!("{to} exists but cannot be read (too large or not UTF-8)"),
+            )
+        })?)
+    } else {
+        None
+    };
+    Ok(Read {
+        family,
+        source,
+        range,
+        destination,
+    })
+}
+
+fn answer(
+    node: &weavatrix_rust::Node,
+    request: &Request<'_>,
+    family: Family,
+    planned: Planned,
+) -> Value {
+    let state = request.state;
+    let id = node.id.as_str();
     let owners = owners(state);
     let before = file_edges(state, &owners, None);
-    let after = file_edges(state, &owners, Some((&id, to_file)));
+    let after = file_edges(state, &owners, Some((id, request.to)));
     let cycles_before = cycles(&before);
     let cycles_after = cycles(&after);
     let introduced = cycles_after
         .iter()
         .filter(|cycle| !cycles_before.contains(cycle))
+        .map(|(a, b)| json!([a, b]))
         .collect::<Vec<_>>();
     let removed = cycles_before
         .iter()
         .filter(|cycle| !cycles_after.contains(cycle))
+        .map(|(a, b)| json!([a, b]))
         .collect::<Vec<_>>();
-
     let new_dependencies = after
         .iter()
         .filter(|edge| !before.contains(*edge))
@@ -159,286 +354,143 @@ pub(super) fn move_symbol(state: &RepositoryState, arguments: &Value) -> Value {
         .iter()
         .filter(|edge| edge.kind != EdgeKind::Contains && edge.target.as_str() == id)
         .filter_map(|edge| owners.get(edge.source.as_str()).cloned())
-        .filter(|file| *file != from)
+        .filter(|file| file != request.from)
         .collect::<BTreeSet<_>>();
-
-    let verdict = if introduced.is_empty() {
+    // An intra-crate Rust module cycle is legal; an ES-module cycle can leave a binding
+    // uninitialized at load time.
+    let rust = family == Family::Rust;
+    let verdict = if introduced.is_empty() || rust {
         "FEASIBLE"
     } else {
         "WOULD_VIOLATE"
     };
-    let name = node.label.trim_end_matches("()");
-    let relocation = relocation_plan(state, node, &from, to_file, name);
-    let uncertain = importers
-        .iter()
-        .filter(|file| {
-            file.as_str() != to_file && !relocation.rewritten.iter().any(|done| done == *file)
-        })
-        .map(|file| {
-            json!({
-                "file": file,
-                "reason": "this file depends on the symbol; its import path was not rewritten",
-            })
-        })
-        .collect::<Vec<_>>();
+    let net = NameNet::scan(state, request.name, &planned.explained);
+    let mut uncertain = planned.uncertain;
+    uncertain.extend(unexplained(&net, request.name));
+    let completeness = if uncertain.is_empty() {
+        "COMPLETE"
+    } else {
+        "PARTIAL"
+    };
+    let plan = match build_plan(
+        request,
+        planned.edits,
+        &planned.creates,
+        completeness,
+        &uncertain,
+    ) {
+        Ok(plan) => plan,
+        Err(refusal) => return refusal,
+    };
     json!({
         "status": "EVALUATED",
         "verdict": verdict,
-        "move": {"symbol": node.label, "from": from, "to": to_file},
+        "completeness": completeness,
+        "move": {
+            "symbol": node.label,
+            "from": request.from,
+            "to": request.to,
+            "createsFile": request.destination.is_none(),
+        },
         "cycles": {
-            "introduced": introduced.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
-            "removed": removed.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+            "introduced": introduced,
+            "removed": removed,
             "before": cycles_before.len(),
             "after": cycles_after.len(),
+            "bearing": if rust { "INFORMATIONAL" } else { "VERDICT" },
+        },
+        "architecture": {
+            "evaluated": false,
+            "reason": "move_symbol evaluates no architecture rules; only file-level dependency \
+                       cycles are projected",
         },
         "blastRadius": {
             "importers": importers.iter().collect::<Vec<_>>(),
             "newDependencies": new_dependencies,
         },
         "fidelity": "PROJECTED_FROM_GRAPH_EDGES",
-        "plan": relocation.plan,
+        "plan": plan,
         "uncertainReferences": uncertain,
-        "next": "review the cycle verdict, then apply the plan with apply_edit_plan \
-                 (preview -> confirm). The plan moves the declaration and retargets the imports \
-                 it can prove.",
+        "unexplainedOccurrences": net.report(),
+        "adjustments": planned.adjustments,
+        "next": if completeness == "COMPLETE" {
+            "apply the plan with apply_edit_plan (preview -> confirm); every occurrence of the \
+             name is accounted for"
+        } else {
+            "the plan is PARTIAL: review uncertainReferences before applying it with \
+             apply_edit_plan, and build the project afterwards"
+        },
     })
 }
 
-struct Relocation {
-    plan: Option<Value>,
-    rewritten: Vec<String>,
-}
-
-/// Cuts the declaration and appends it to `to_file`.
-fn relocation_plan(
-    state: &RepositoryState,
-    node: &weavatrix_rust::Node,
-    from: &str,
-    to_file: &str,
-    name: &str,
-) -> Relocation {
-    let Some(moved) = moved_text(state, node, from, name) else {
-        return Relocation {
-            plan: None,
-            rewritten: Vec::new(),
-        };
-    };
-    let destination = read_source(state.root(), to_file).unwrap_or_default();
-    let origin = super::move_imports::Origin {
-        source: &moved.source,
-        from,
-        to_file,
-        name,
-        declaration: &moved.declaration,
-        at: (moved.range_start, moved.range_end),
-        destination: &destination,
-    };
-    let repairs = super::move_imports::repairs(state, &origin);
-    let mut builder = PlanBuilder::new("move_symbol")
-        .file(from, &sha256_of(&moved.source))
-        .edit(
-            moved.start_line,
-            moved.start_char,
-            moved.end_line,
-            moved.end_char,
-            moved.before,
-            repairs.leftover.clone(),
-            "EXTRACTED",
-        );
-    if !destination.is_empty() || read_source(state.root(), to_file).is_some() {
-        builder = append_declaration(
-            builder,
-            to_file,
-            &destination,
-            name,
-            &moved.declaration,
-            &repairs.carried,
-        );
+/// Unexplained code occurrences and unread files, one entry per file.
+fn unexplained(net: &NameNet, name: &str) -> Vec<Value> {
+    let mut by_file: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    for found in &net.unexplained {
+        by_file
+            .entry(found.file.as_str())
+            .or_default()
+            .push(found.occurrence.line);
     }
-    for edit in &repairs.edits {
-        builder = push_import(builder, state, edit);
-    }
-    Relocation {
-        plan: Some(builder.build()),
-        rewritten: repairs.rewritten,
-    }
+    let mut entries = by_file
+        .into_iter()
+        .map(|(file, lines)| {
+            json!({
+                "file": file,
+                "lines": lines,
+                "reason": format!(
+                    "code here names `{name}` and the plan does not account for it: it may still \
+                     reach the old place"
+                ),
+            })
+        })
+        .collect::<Vec<_>>();
+    entries.extend(net.unreadable.iter().map(|file| {
+        json!({
+            "file": file,
+            "reason": "the file could not be read, so references in it are unknown",
+        })
+    }));
+    entries
 }
 
-struct MovedText {
-    source: String,
-    declaration: String,
-    before: String,
-    range_start: usize,
-    range_end: usize,
-    start_line: u32,
-    start_char: u32,
-    end_line: u32,
-    end_char: u32,
-}
-
-fn moved_text(
-    state: &RepositoryState,
-    node: &weavatrix_rust::Node,
-    from: &str,
-    name: &str,
-) -> Option<MovedText> {
-    let source = read_source(state.root(), from)?;
-    let line = node.span.as_ref().map_or(1, |span| span.start.line);
-    let range = locate(&source, from, name, line)?;
-    let mut end = range.end;
-    if source.as_bytes().get(end) == Some(&b'\n') {
-        end += 1;
-    }
-    let before = source.get(range.start..end)?.to_owned();
-    let declaration = source
-        .get(range.start..range.end)?
-        .trim_end_matches(['\n', '\r'])
-        .to_owned();
-    let (start_line, start_column) = byte_position(&source, range.start)?;
-    let (end_line, end_column) = byte_position(&source, end)?;
-    let start_char = utf16_offset(&source, start_line, start_column).ok()?;
-    let end_char = utf16_offset(&source, end_line, end_column).ok()?;
-    Some(MovedText {
-        source,
-        declaration,
-        before,
-        range_start: range.start,
-        range_end: range.end,
-        start_line,
-        start_char,
-        end_line,
-        end_char,
-    })
-}
-
-fn append_declaration(
-    mut builder: PlanBuilder,
-    to_file: &str,
-    destination: &str,
-    name: &str,
-    declaration: &str,
-    carried: &str,
-) -> PlanBuilder {
-    let Some((insert_line, insert_column)) = byte_position(destination, destination.len()) else {
-        return builder;
-    };
-    let Ok(insert_char) = utf16_offset(destination, insert_line, insert_column) else {
-        return builder;
-    };
-    let prefix = if destination.is_empty() || destination.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    builder = builder.file(to_file, &sha256_of(destination));
-    builder = remove_sole_import(builder, destination, name);
-    builder.edit(
-        insert_line,
-        insert_char,
-        insert_line,
-        insert_char,
-        "",
-        format!("{prefix}{carried}{declaration}\n"),
-        "EXTRACTED",
-    )
-}
-
-fn push_import(
-    builder: PlanBuilder,
-    state: &RepositoryState,
-    edit: &super::move_imports::ImportEdit,
-) -> PlanBuilder {
-    let Some(source) = read_source(state.root(), &edit.file) else {
-        return builder;
-    };
-    let Some(before) = source.get(edit.start..edit.end) else {
-        return builder;
-    };
-    let Some((start_line, start_column)) = byte_position(&source, edit.start) else {
-        return builder;
-    };
-    let Some((end_line, end_column)) = byte_position(&source, edit.end) else {
-        return builder;
-    };
-    let (Ok(start_char), Ok(end_char)) = (
-        utf16_offset(&source, start_line, start_column),
-        utf16_offset(&source, end_line, end_column),
-    ) else {
-        return builder;
-    };
-    builder.file(&edit.file, &sha256_of(&source)).edit(
-        start_line,
-        start_char,
-        end_line,
-        end_char,
-        before,
-        edit.after.clone(),
-        "EXTRACTED",
-    )
-}
-
-fn byte_position(source: &str, offset: usize) -> Option<(u32, u32)> {
-    if offset > source.len() || !source.is_char_boundary(offset) {
-        return None;
-    }
-    let before = source.get(..offset)?;
-    let line = u32::try_from(before.matches('\n').count() + 1).ok()?;
-    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
-    let column = u32::try_from(offset - line_start + 1).ok()?;
-    Some((line, column))
-}
-
-/// Deletes `use ...::name;` when that line imports nothing else.
-fn remove_sole_import(mut builder: PlanBuilder, source: &str, name: &str) -> PlanBuilder {
-    let mut offset = 0_usize;
-    for line in source.split_inclusive('\n') {
-        let end = offset + line.len();
-        if sole_import(line.trim(), name) {
-            builder = delete_bytes(builder, source, offset, end);
+/// The edit plan, after checking that every planned file still parses.
+fn build_plan(
+    request: &Request<'_>,
+    edits: text::Edits,
+    creates: &[(String, String)],
+    completeness: &str,
+    uncertain: &[Value],
+) -> Result<Value, Value> {
+    let results = edits.results().map_err(|file| {
+        request.refuse(
+            "BLOCKED",
+            format!("the planned edits of {file} overlap; nothing was planned"),
+            Vec::new(),
+        )
+    })?;
+    let mut broken = Vec::new();
+    let new_files = creates
+        .iter()
+        .map(|(path, content)| (path.clone(), String::new(), content.clone()));
+    for (path, before, after) in results.into_iter().chain(new_files) {
+        if let Some(refusal) = super::syntax_gate::regression(&path, &before, &after) {
+            broken.push(json!({"path": path, "message": refusal.get("message").cloned()}));
         }
-        offset = end;
     }
-    builder
-}
-
-fn sole_import(trimmed: &str, name: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix("use ") else {
-        return false;
-    };
-    if rest.contains('{') || rest.contains(',') {
-        return false;
+    if !broken.is_empty() {
+        return Err(request.refuse(
+            "BLOCKED",
+            "the planned result would not parse, so nothing was planned",
+            broken,
+        ));
     }
-    let rest = rest.trim_end_matches(';').trim();
-    let imported = rest.rsplit("::").next().unwrap_or(rest).trim();
-    let imported = imported
-        .rsplit_once(" as ")
-        .map_or(imported, |(_, alias)| alias.trim());
-    imported == name
-}
-
-fn delete_bytes(builder: PlanBuilder, source: &str, start: usize, end: usize) -> PlanBuilder {
-    let Some(before) = source.get(start..end) else {
-        return builder;
-    };
-    let Some((start_line, start_column)) = byte_position(source, start) else {
-        return builder;
-    };
-    let Some((end_line, end_column)) = byte_position(source, end) else {
-        return builder;
-    };
-    let (Ok(start_char), Ok(end_char)) = (
-        utf16_offset(source, start_line, start_column),
-        utf16_offset(source, end_line, end_column),
-    ) else {
-        return builder;
-    };
-    builder.edit(
-        start_line,
-        start_char,
-        end_line,
-        end_char,
-        before,
-        "",
-        "EXTRACTED",
-    )
+    let mut builder = edits.into_plan(PlanBuilder::new("move_symbol"))?;
+    for (path, content) in creates {
+        builder = builder.create(path, content.clone());
+    }
+    let mut plan = builder.build();
+    plan["completeness"] = Value::from(completeness);
+    plan["uncertainReferences"] = Value::Array(uncertain.to_vec());
+    Ok(plan)
 }

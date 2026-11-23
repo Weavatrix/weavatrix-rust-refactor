@@ -1,10 +1,14 @@
-//! Import repairs that travel with a symbol move.
+//! Import repairs that travel with a JavaScript or TypeScript symbol move.
 //!
-//! A caller whose import named the symbol is retargeted at the new file. The destination
-//! receives the imports the declaration itself uses, including siblings that stayed behind.
-//! The old file, when it still mentions the name, gains an import of the new location.
+//! A file whose import named the symbol from its old file is retargeted at the new one, keeping
+//! its alias and its `import`/`export ... from` form; the destination's own import of it goes,
+//! because the declaration lives there now. An `export * from` of the old file is recorded rather
+//! than edited: whatever reached the symbol through it stops reaching it, and the move cannot be
+//! complete. New import lines follow the file's own quote and semicolon style.
+//!
+//! Rust moves read `use` trees with `syn` instead (`move_symbol::rust_refs`).
 
-use crate::specifier::{between, is_relative, resolve, rewrite};
+use crate::specifier::{between, is_relative, resolve};
 use weavatrix_parse::Import;
 use weavatrix_rust::RepositoryState;
 
@@ -16,33 +20,111 @@ pub(super) struct ImportEdit {
     pub(super) after: String,
 }
 
-/// What the move has to do to imports, apart from cutting the declaration.
-pub(super) struct MoveImports {
+/// How a file writes an import: its quote, whether statements end with `;`, and whether
+/// relative specifiers carry the file extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Style {
+    pub(super) quote: char,
+    pub(super) semicolon: bool,
+    pub(super) extension: bool,
+}
+
+impl Style {
+    /// The style of `source`, read from its first import, or inferred from its statements.
+    pub(super) fn of(path: &str, source: &str, imports: &[Import]) -> Self {
+        let typescript = std::path::Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| matches!(extension, "ts" | "tsx" | "mts" | "cts"));
+        let extension = imports
+            .iter()
+            .find(|import| is_relative(&import.specifier))
+            .map_or(!typescript, |import| written_extension(&import.specifier));
+        for import in imports {
+            let Some(statement) = source.get(import.span.start..import.span.end) else {
+                continue;
+            };
+            let Some(at) = statement.find(&import.specifier) else {
+                continue;
+            };
+            let quote = statement
+                .get(..at)
+                .and_then(|head| head.chars().next_back())
+                .filter(|quote| matches!(quote, '\'' | '"'))
+                .unwrap_or('\'');
+            return Self {
+                quote,
+                semicolon: semicolon_end(source, import.span.end) > import.span.end
+                    || statement.trim_end().ends_with(';'),
+                extension,
+            };
+        }
+        Self {
+            quote: '\'',
+            semicolon: source.lines().any(|line| line.trim_end().ends_with(';')),
+            extension,
+        }
+    }
+
+    /// `import { imported as local } from 'specifier';` (or `export`, or a default/namespace
+    /// form), in this style.
+    pub(super) fn statement(
+        self,
+        keyword: &str,
+        imported: &str,
+        local: &str,
+        specifier: &str,
+    ) -> String {
+        let quote = self.quote;
+        let terminator = if self.semicolon { ";" } else { "" };
+        let clause = match imported {
+            "*" => format!("* as {local}"),
+            "default" if keyword == "import" => local.to_owned(),
+            _ if imported == local => format!("{{ {local} }}"),
+            _ => format!("{{ {imported} as {local} }}"),
+        };
+        format!("{keyword} {clause} from {quote}{specifier}{quote}{terminator}")
+    }
+
+    /// The relative specifier `importer` writes for `target`.
+    pub(super) fn specifier(self, importer: &str, target: &str) -> String {
+        let full = between(importer, target);
+        if self.extension {
+            return full;
+        }
+        full.rsplit_once('.')
+            .filter(|(stem, _)| !stem.ends_with('.') && !stem.is_empty())
+            .map_or(full.clone(), |(stem, _)| stem.to_owned())
+    }
+}
+
+fn written_extension(specifier: &str) -> bool {
+    specifier
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.contains('.') && !last.starts_with('.'))
+}
+
+/// The edits of a move outside the moved declaration.
+#[derive(Default)]
+pub(super) struct Retargets {
     pub(super) edits: Vec<ImportEdit>,
-    /// Files whose import of the symbol was retargeted or removed.
+    /// Files other than the destination whose import of the symbol now names the new file.
     pub(super) rewritten: Vec<String>,
-    /// Import lines to insert with the declaration.
-    pub(super) carried: String,
-    /// Replacement for the declaration when the old file still uses the name.
-    pub(super) leftover: String,
+    /// `(importer, target)` of every binding-less `export * from` in the repository.
+    pub(super) stars: Vec<(String, String)>,
 }
 
 pub(super) struct Origin<'a> {
-    pub(super) source: &'a str,
     pub(super) from: &'a str,
     pub(super) to_file: &'a str,
     pub(super) name: &'a str,
-    pub(super) declaration: &'a str,
-    pub(super) at: (usize, usize),
-    pub(super) destination: &'a str,
 }
 
-pub(super) fn repairs(state: &RepositoryState, origin: &Origin<'_>) -> MoveImports {
-    let carried = carried_lines(origin);
-    let leftover = leftover_use(origin);
-    let mut edits = Vec::new();
-    let mut rewritten = Vec::new();
-    for file in indexed_files(state) {
+/// Retargets every import of the symbol from its old file, in every indexed script file.
+pub(super) fn retargets(state: &RepositoryState, origin: &Origin<'_>) -> Retargets {
+    let mut found = Retargets::default();
+    for file in indexed_scripts(state) {
         if file == origin.from {
             continue;
         }
@@ -52,158 +134,66 @@ pub(super) fn repairs(state: &RepositoryState, origin: &Origin<'_>) -> MoveImpor
         let Some(facts) = weavatrix_parse::extract_path(&file, &text) else {
             continue;
         };
+        let style = Style::of(&file, &text, &facts.imports);
         let mut changed = false;
         for import in &facts.imports {
+            if import.reexport && import.bindings.is_empty() && import.names.is_empty() {
+                if let Some(target) = resolve_script(&file, &import.specifier) {
+                    found.stars.push((file.clone(), target));
+                }
+                continue;
+            }
             if !names_symbol(import, origin.name)
                 || !points_at(&file, &import.specifier, origin.from)
             {
                 continue;
             }
-            if file == origin.to_file && rust_sole_use(&text, import, origin.name) {
-                // `remove_sole_import` already deletes this line.
+            if let Some(edit) = retarget(&file, &text, import, origin, style) {
+                found.edits.push(edit);
                 changed = true;
-                continue;
             }
-            let Some(edit) = retarget(
-                &file,
-                &text,
-                import,
-                origin.from,
-                origin.to_file,
-                origin.name,
-            ) else {
-                continue;
-            };
-            edits.push(edit);
-            changed = true;
         }
-        if changed {
-            rewritten.push(file);
+        if changed && file != origin.to_file {
+            found.rewritten.push(file);
         }
     }
-    MoveImports {
-        edits,
-        rewritten,
-        carried,
-        leftover,
-    }
-}
-
-fn carried_lines(origin: &Origin<'_>) -> String {
-    let Some(facts) = weavatrix_parse::extract_path(origin.from, origin.source) else {
-        return String::new();
-    };
-    let mut lines = String::new();
-    let mut carried_names = Vec::new();
-    for import in &facts.imports {
-        if points_at(origin.from, &import.specifier, origin.to_file) {
-            continue;
-        }
-        let used = used_locals(import, origin.name, origin.declaration);
-        if used.is_empty() {
-            continue;
-        }
-        carried_names.extend(used);
-        let Some(statement) = origin.source.get(import.span.start..import.span.end) else {
-            continue;
-        };
-        let rewritten = rewrite_carried(origin.from, origin.to_file, &import.specifier, statement);
-        push_line(&mut lines, origin.destination, &rewritten);
-    }
-    for item in &facts.declarations {
-        if item.name.is_empty()
-            || item.name == origin.name
-            || carried_names.iter().any(|have| have == &item.name)
-        {
-            continue;
-        }
-        if item.span.start >= origin.at.0 && item.span.start < origin.at.1 {
-            continue;
-        }
-        if !word_in(origin.declaration, &item.name) {
-            continue;
-        }
-        // The sibling stayed in the old file, so the new file imports it from there.
-        push_line(
-            &mut lines,
-            origin.destination,
-            &import_of(origin.from, origin.to_file, &item.name),
-        );
-    }
-    lines
-}
-
-fn leftover_use(origin: &Origin<'_>) -> String {
-    let (start, end) = origin.at;
-    let Some(outside) = outside_text(origin.source, start, end) else {
-        return String::new();
-    };
-    if !word_in(&outside, origin.name) {
-        return String::new();
-    }
-    import_of(origin.to_file, origin.from, origin.name)
-}
-
-/// An import of `name`, which is defined in `defining_file`, written into `importer`.
-fn import_of(defining_file: &str, importer: &str, name: &str) -> String {
-    if is_rust(defining_file) || is_rust(importer) {
-        let Some(module) = rust_module_path(defining_file) else {
-            return String::new();
-        };
-        return format!("use {module}::{name};\n");
-    }
-    let specifier = between(importer, defining_file);
-    format!("import {{ {name} }} from '{specifier}';\n")
-}
-
-fn rewrite_carried(from: &str, to_file: &str, specifier: &str, statement: &str) -> String {
-    let updated = if is_relative(specifier) {
-        resolve(from, specifier).map_or_else(
-            || specifier.to_owned(),
-            |resolved| rewrite(to_file, specifier, &resolved),
-        )
-    } else if specifier.contains("::") {
-        rust_absolute(from, specifier).unwrap_or_else(|| specifier.to_owned())
-    } else {
-        specifier.to_owned()
-    };
-    statement.replacen(specifier, &updated, 1)
+    found
 }
 
 fn retarget(
     file: &str,
     source: &str,
     import: &Import,
-    from: &str,
-    to_file: &str,
-    name: &str,
+    origin: &Origin<'_>,
+    style: Style,
 ) -> Option<ImportEdit> {
     let end = semicolon_end(source, import.span.end);
     let statement = source.get(import.span.start..end)?;
-    let sole = sole_binding(import, name);
-    let (start, end, after) = if file == to_file {
-        if sole {
-            let end = eat_terminator(source, import.span.end);
-            let start = blank_line_start(source, import.span.start);
-            (start, end, String::new())
-        } else {
-            (
-                import.span.start,
-                end,
-                remove_binding(statement, import, name),
-            )
-        }
+    let sole = sole_binding(import, origin.name);
+    let (start, end, after) = if file == origin.to_file {
+        let local = import
+            .bindings
+            .iter()
+            .find(|binding| binding.local == origin.name || binding.imported == origin.name)
+            .map_or(origin.name, |binding| binding.local.as_str());
+        unbind(source, import, &[local])?
     } else if sole {
-        let updated = retarget_specifier(file, &import.specifier, from, to_file)?;
+        let updated = retarget_relative(file, &import.specifier, origin.to_file);
         (
             import.span.start,
             end,
             statement.replacen(&import.specifier, &updated, 1),
         )
     } else {
-        let updated = fresh_import(file, &import.specifier, from, to_file, name)?;
-        let without = remove_binding(statement, import, name);
-        (import.span.start, end, format!("{without}\n{updated}"))
+        let binding = import
+            .bindings
+            .iter()
+            .find(|binding| binding.local == origin.name || binding.imported == origin.name)?;
+        let keyword = if import.reexport { "export" } else { "import" };
+        let specifier = retarget_relative(file, &import.specifier, origin.to_file);
+        let fresh = style.statement(keyword, &binding.imported, &binding.local, &specifier);
+        let without = remove_binding(statement, import, origin.name);
+        (import.span.start, end, format!("{without}\n{fresh}"))
     };
     Some(ImportEdit {
         file: file.to_owned(),
@@ -211,6 +201,29 @@ fn retarget(
         end,
         after,
     })
+}
+
+/// The edit that removes the bindings `names` from `import`: the whole statement, its line
+/// included, when no other binding is left.
+pub(super) fn unbind(
+    source: &str,
+    import: &Import,
+    names: &[&str],
+) -> Option<(usize, usize, String)> {
+    let end = semicolon_end(source, import.span.end);
+    let mut statement = source.get(import.span.start..end)?.to_owned();
+    let locals = locals_of(import);
+    if locals.iter().all(|local| names.contains(local)) {
+        return Some((
+            blank_line_start(source, import.span.start),
+            eat_terminator(source, import.span.end),
+            String::new(),
+        ));
+    }
+    for name in names {
+        statement = remove_binding(&statement, import, name);
+    }
+    Some((import.span.start, end, statement))
 }
 
 fn semicolon_end(source: &str, end: usize) -> usize {
@@ -221,45 +234,9 @@ fn semicolon_end(source: &str, end: usize) -> usize {
     }
 }
 
-fn retarget_specifier(
-    importer: &str,
-    specifier: &str,
-    from: &str,
-    to_file: &str,
-) -> Option<String> {
-    if is_relative(specifier) {
-        return Some(retarget_relative(importer, specifier, to_file));
-    }
-    retarget_rust(importer, specifier, from, to_file)
-}
-
-fn fresh_import(
-    importer: &str,
-    specifier: &str,
-    from: &str,
-    to_file: &str,
-    name: &str,
-) -> Option<String> {
-    if is_relative(specifier) {
-        let path = retarget_relative(importer, specifier, to_file);
-        return Some(format!("import {{ {name} }} from '{path}';"));
-    }
-    let module = retarget_rust(importer, specifier, from, to_file)?;
-    let path = if module.ends_with(&format!("::{name}")) {
-        module
-    } else {
-        format!("{module}::{name}")
-    };
-    Some(format!("use {path};"))
-}
-
 fn retarget_relative(importer: &str, specifier: &str, to_file: &str) -> String {
     let updated = between(importer, to_file);
-    let wrote_extension = specifier
-        .rsplit('/')
-        .next()
-        .is_some_and(|last| last.contains('.') && !last.starts_with('.'));
-    if wrote_extension {
+    if written_extension(specifier) {
         return updated;
     }
     match updated.rsplit_once('.') {
@@ -268,107 +245,37 @@ fn retarget_relative(importer: &str, specifier: &str, to_file: &str) -> String {
     }
 }
 
-fn retarget_rust(importer: &str, specifier: &str, from: &str, to_file: &str) -> Option<String> {
-    let old = rust_module_path(from)?;
-    let new_module = rust_module_path(to_file)?;
-    let absolute = rust_absolute(importer, specifier)?;
-    if absolute == old {
-        return Some(new_module);
-    }
-    let rest = absolute.strip_prefix(&old)?.strip_prefix("::")?;
-    if rest.is_empty() {
-        Some(new_module)
-    } else {
-        Some(format!("{new_module}::{rest}"))
-    }
+/// The script file a relative specifier resolves to, extension as the importer wrote it.
+pub(super) fn resolve_script(importer: &str, specifier: &str) -> Option<String> {
+    is_relative(specifier)
+        .then(|| resolve(importer, specifier))
+        .flatten()
 }
 
-fn points_at(importer: &str, specifier: &str, file: &str) -> bool {
-    if is_relative(specifier) {
-        let Some(resolved) = resolve(importer, specifier) else {
-            return false;
-        };
-        return resolved == file
-            || file
-                .rsplit_once('.')
-                .is_some_and(|(stem, _)| resolved == stem);
-    }
-    if !is_rust(file) {
-        return false;
-    }
-    let Some(module) = rust_module_path(file) else {
+/// Whether a relative specifier in `importer` names `file`: exactly, without its extension, or
+/// with `.js` written for a `.ts` file.
+pub(super) fn points_at(importer: &str, specifier: &str, file: &str) -> bool {
+    let Some(resolved) = resolve_script(importer, specifier) else {
         return false;
     };
-    let Some(absolute) = rust_absolute(importer, specifier) else {
-        return false;
-    };
-    absolute == module
-        || absolute
-            .strip_prefix(&module)
-            .is_some_and(|rest| rest.starts_with("::"))
+    resolved == file || script_stem(&resolved) == script_stem(file)
 }
 
-fn is_rust(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
-}
-
-fn rust_module_path(file: &str) -> Option<String> {
-    if !is_rust(file) {
-        return None;
-    }
-    let path = std::path::Path::new(file)
-        .with_extension("")
-        .to_string_lossy()
-        .replace('\\', "/");
-    let path = path.as_str();
-    let path = path.strip_prefix("./").unwrap_or(path);
-    let path = path.strip_prefix("src/").unwrap_or(path);
-    if path.is_empty() || path == "lib" || path == "main" {
-        return Some("crate".to_owned());
-    }
-    let path = path.strip_suffix("/mod").unwrap_or(path);
-    let path = path.strip_suffix("/lib").unwrap_or(path);
-    if path.is_empty() {
-        Some("crate".to_owned())
-    } else {
-        Some(format!("crate::{}", path.replace('/', "::")))
-    }
-}
-
-fn rust_absolute(file: &str, specifier: &str) -> Option<String> {
-    if specifier.is_empty() {
-        return None;
-    }
-    let mut module = rust_module_path(file).unwrap_or_else(|| "crate".to_owned());
-    let mut parts = specifier.split("::").peekable();
-    while let Some(head) = parts.peek().copied() {
-        match head {
-            "self" => {
-                parts.next();
-            }
-            "crate" => {
-                parts.next();
-                "crate".clone_into(&mut module);
-            }
-            "super" => {
-                parts.next();
-                let index = module.rfind("::")?;
-                module.truncate(index);
-            }
-            _ => break,
+fn script_stem(path: &str) -> &str {
+    match path.rsplit_once('.') {
+        Some((stem, extension))
+            if matches!(
+                extension,
+                "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts"
+            ) && !stem.ends_with('/') =>
+        {
+            stem
         }
-    }
-    let rest = parts.collect::<Vec<_>>().join("::");
-    if rest.is_empty() {
-        Some(module)
-    } else {
-        Some(format!("{module}::{rest}"))
+        _ => path,
     }
 }
 
-fn names_symbol(import: &Import, name: &str) -> bool {
+pub(super) fn names_symbol(import: &Import, name: &str) -> bool {
     if import.bindings.is_empty() {
         return import.names.iter().any(|local| local == name);
     }
@@ -380,7 +287,16 @@ fn names_symbol(import: &Import, name: &str) -> bool {
 
 fn sole_binding(import: &Import, name: &str) -> bool {
     let locals = locals_of(import);
-    locals.len() == 1 && locals.first().is_some_and(|local| *local == name)
+    if locals.len() != 1 {
+        return false;
+    }
+    if import.bindings.is_empty() {
+        return locals.first().is_some_and(|local| *local == name);
+    }
+    import
+        .bindings
+        .iter()
+        .any(|binding| binding.local == name || binding.imported == name)
 }
 
 fn locals_of(import: &Import) -> Vec<&str> {
@@ -395,32 +311,15 @@ fn locals_of(import: &Import) -> Vec<&str> {
     }
 }
 
-fn used_locals(import: &Import, symbol: &str, declaration: &str) -> Vec<String> {
-    locals_of(import)
-        .into_iter()
-        .filter(|local| *local != symbol && word_in(declaration, local))
-        .map(str::to_owned)
-        .collect()
-}
-
-fn rust_sole_use(source: &str, import: &Import, name: &str) -> bool {
-    if !sole_binding(import, name) {
-        return false;
-    }
-    let Some(statement) = source.get(import.span.start..import.span.end) else {
-        return false;
-    };
-    let trimmed = statement.trim();
-    trimmed.starts_with("use ") && !trimmed.contains('{') && !trimmed.contains(',')
-}
-
 fn remove_binding(statement: &str, import: &Import, name: &str) -> String {
-    let imported = import
+    let (imported, local) = import
         .bindings
         .iter()
-        .find(|binding| binding.local == name)
-        .map_or(name, |binding| binding.imported.as_str());
-    let Some((start, end)) = binding_at(statement, imported, name) else {
+        .find(|binding| binding.local == name || binding.imported == name)
+        .map_or((name, name), |binding| {
+            (binding.imported.as_str(), binding.local.as_str())
+        });
+    let Some((start, end)) = binding_at(statement, imported, local) else {
         return statement.to_owned();
     };
     let (start, end) = comma_around(statement, start, end);
@@ -441,20 +340,25 @@ fn binding_at(statement: &str, imported: &str, local: &str) -> Option<(usize, us
     Some((start, start + local.len()))
 }
 
+/// Widens a binding's range over one separating comma and the spaces after it, so removing
+/// `a` from `{ a, b }` leaves `{ b }` rather than `{  b }`.
 fn comma_around(text: &str, start: usize, end: usize) -> (usize, usize) {
     let Some(rest) = text.get(end..) else {
         return (start, end);
     };
-    let spaces = rest
-        .chars()
-        .take_while(|character| *character == ' ' || *character == '\t')
-        .map(char::len_utf8)
-        .sum::<usize>();
+    let spaces = |tail: &str| {
+        tail.chars()
+            .take_while(|character| *character == ' ' || *character == '\t')
+            .map(char::len_utf8)
+            .sum::<usize>()
+    };
+    let gap = spaces(rest);
     if text
-        .get(end + spaces..)
+        .get(end + gap..)
         .is_some_and(|tail| tail.starts_with(','))
     {
-        return (start, end + spaces + 1);
+        let after = text.get(end + gap + 1..).map_or(0, spaces);
+        return (start, end + gap + 1 + after);
     }
     let Some(before) = text.get(..start) else {
         return (start, end);
@@ -471,10 +375,6 @@ fn comma_around(text: &str, start: usize, end: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn word_in(text: &str, name: &str) -> bool {
-    word_at(text, name).is_some()
-}
-
 fn word_at(text: &str, name: &str) -> Option<usize> {
     if name.is_empty() {
         return None;
@@ -488,7 +388,9 @@ fn word_at(text: &str, name: &str) -> Option<usize> {
             .and_then(|prefix| prefix.chars().next_back());
         let after = text.get(end..).and_then(|rest| rest.chars().next());
         let boundary = |character: Option<char>| {
-            character.is_none_or(|character| !character.is_alphanumeric() && character != '_')
+            character.is_none_or(|character| {
+                !character.is_alphanumeric() && character != '_' && character != '$'
+            })
         };
         if boundary(before) && boundary(after) {
             return Some(start);
@@ -496,31 +398,6 @@ fn word_at(text: &str, name: &str) -> Option<usize> {
         from = start + 1;
     }
     None
-}
-
-fn outside_text(source: &str, start: usize, end: usize) -> Option<String> {
-    let mut text = String::new();
-    text.push_str(source.get(..start)?);
-    text.push_str(source.get(end..)?);
-    Some(text)
-}
-
-fn push_line(lines: &mut String, destination: &str, statement: &str) {
-    let mut trimmed = statement.trim().to_owned();
-    if trimmed.is_empty() {
-        return;
-    }
-    let is_import = trimmed.starts_with("use ") || trimmed.starts_with("import ");
-    if is_import && !trimmed.ends_with(';') {
-        trimmed.push(';');
-    }
-    if destination.contains(trimmed.trim_end_matches(';')) || lines.contains(&trimmed) {
-        return;
-    }
-    lines.push_str(&trimmed);
-    if !lines.ends_with('\n') {
-        lines.push('\n');
-    }
 }
 
 fn eat_terminator(source: &str, mut end: usize) -> usize {
@@ -537,7 +414,10 @@ fn eat_terminator(source: &str, mut end: usize) -> usize {
 }
 
 fn blank_line_start(source: &str, start: usize) -> usize {
-    let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
+    let line_start = source
+        .get(..start)
+        .and_then(|head| head.rfind('\n'))
+        .map_or(0, |index| index + 1);
     if source
         .get(line_start..start)
         .is_some_and(|prefix| prefix.chars().all(char::is_whitespace))
@@ -548,16 +428,71 @@ fn blank_line_start(source: &str, start: usize) -> usize {
     }
 }
 
-fn indexed_files(state: &RepositoryState) -> Vec<String> {
+/// Every indexed file the script planner reads: ES modules and `CommonJS` alike, so a `require`
+/// of the old file is at least seen.
+pub(super) fn indexed_scripts(state: &RepositoryState) -> Vec<String> {
     let mut files = state
         .graph()
         .nodes()
         .iter()
         .filter(|node| node.kind == weavatrix_rust::NodeKind::File)
-        .map(|node| node.label.clone())
-        .filter(|path| !path.is_empty())
+        .map(|node| node.label.replace('\\', "/"))
+        .filter(|path| is_script(path))
         .collect::<Vec<_>>();
     files.sort_unstable();
     files.dedup();
     files
+}
+
+/// Whether `path` is a JavaScript or TypeScript file of any module system.
+pub(super) fn is_script(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts"
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Style, comma_around, points_at};
+
+    #[test]
+    fn removing_the_first_binding_leaves_no_double_space() {
+        let statement = "import { a, b } from './x.js';";
+        let start = statement.find('a').expect("a");
+        let (from, to) = comma_around(statement, start, start + 1);
+        let mut out = statement[..from].to_owned();
+        out.push_str(&statement[to..]);
+        assert_eq!(out, "import { b } from './x.js';");
+    }
+
+    #[test]
+    fn a_js_specifier_points_at_its_ts_file() {
+        assert!(points_at("src/b.ts", "./a.js", "src/a.ts"));
+        assert!(points_at("src/b.ts", "./a", "src/a.ts"));
+        assert!(!points_at("src/b.ts", "./ab.js", "src/a.ts"));
+    }
+
+    #[test]
+    fn statements_follow_the_file_style() {
+        let style = Style {
+            quote: '"',
+            semicolon: false,
+            extension: false,
+        };
+        assert_eq!(
+            style.statement("import", "x", "x", "./a"),
+            "import { x } from \"./a\""
+        );
+        assert_eq!(style.specifier("src/b.ts", "src/a.ts"), "./a");
+        assert_eq!(
+            style.statement("export", "x", "y", "./a"),
+            "export { x as y } from \"./a\""
+        );
+    }
 }
