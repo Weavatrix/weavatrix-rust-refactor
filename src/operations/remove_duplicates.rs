@@ -1,32 +1,64 @@
 //! Plan removal of exact duplicate functions and methods.
 //!
-//! Two declarations are duplicates when their source, including the name, is the same bytes.
-//! One copy stays. A copy another symbol uses, an exported copy, and a copy whose own body can
-//! load code dynamically stay as well. The plan is not written here.
+//! Two declarations are one family when their source, including the name, is the same bytes.
+//! The same text under different attached attributes (`#[cfg(windows)]` against
+//! `#[cfg(not(windows))]`, `#[inline]` against nothing) is two different items, never a family.
+//!
+//! A copy goes in one of two ways, and only when nothing can tell the difference:
+//!
+//! * **Same scope.** Two copies directly in one block are one name: every reference resolves to
+//!   whichever stays. The first stays; later ones go, used or not.
+//! * **Unused elsewhere.** A copy in another block, file or module goes only when no graph edge
+//!   targets it, nothing binds it (`main`, `#[test]`, `@app.route`), it is not exported, its body
+//!   loads nothing dynamically, and the repository-wide name net finds no occurrence of its name
+//!   — in a macro argument, a callback, an `export { name }`, a string, a comment — that a copy
+//!   which stays does not explain ([`usage`]). A method on another type is never such a copy:
+//!   trait impls, overrides and framework protocols call it without naming it.
+//!
+//! The deletion removes the attached attributes, decorators and docs with the body, and the gap
+//! it leaves. Each file is parsed after its deletions; a result that does not parse is not
+//! planned. Every copy that stays says why. The plan is not written here.
 
+mod members;
+mod scope;
+mod usage;
+
+use super::name_net::{Explained, NameNet, bare_name};
 use super::syntax_gate::{self, Syntax};
 use crate::coordinates::utf16_offset;
 use crate::declaration::locate;
-use crate::evidence::{Risk, read_source};
+use crate::evidence::read_source;
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
+use members::{Decl, declarations};
+use scope::{Modules, Sources, same_block, tidy_span};
+use std::collections::BTreeMap;
+use weavatrix_rust::{NodeKind, RepositoryState};
 
 const MAX_DELETIONS: usize = 200;
 
-#[derive(Clone)]
-struct Decl {
-    id: String,
-    label: String,
-    kind: String,
-    file: String,
-    line: u32,
-    start: usize,
-    end: usize,
-    text: String,
-    reason: Option<&'static str>,
+const METHOD_ELSEWHERE: &str = "a method on another type or in another block is not \
+    interchangeable: a trait impl, an override or a framework protocol calls it without naming \
+    it; share_method_body covers identical bodies on different types";
+
+/// What happens to each family member, by index into the declarations.
+#[derive(Default)]
+struct Verdicts {
+    deleted: BTreeMap<usize, String>,
+    kept: BTreeMap<usize, String>,
+}
+
+impl Verdicts {
+    fn delete(&mut self, index: usize, reason: String) {
+        self.kept.remove(&index);
+        self.deleted.insert(index, reason);
+    }
+
+    fn keep(&mut self, index: usize, reason: impl Into<String>) {
+        self.deleted.remove(&index);
+        self.kept.insert(index, reason.into());
+    }
 }
 
 pub(super) fn remove_duplicates(state: &RepositoryState, arguments: &Value) -> Value {
@@ -34,38 +66,25 @@ pub(super) fn remove_duplicates(state: &RepositoryState, arguments: &Value) -> V
         Ok(text) => text,
         Err(refusal) => return refusal,
     };
-    let decls = declarations(state);
-    let mut deleted = choose(&decls, selected.as_deref());
-    let mut kept = Vec::new();
-    retain_safe(state, &decls, &mut deleted, &mut kept);
-    if deleted.len() > MAX_DELETIONS {
-        return json!({
-            "status": "BLOCKED",
-            "reason": format!(
-                "{MAX_DELETIONS} is the deletion cap; narrow the call with symbol. Nothing was planned."
-            ),
-        });
+    let mut sources = Sources::new(state.root());
+    let decls = declarations(state, &mut sources);
+    let families = families(&decls, selected.as_deref());
+    let mut verdicts = Verdicts::default();
+    let mut nets = BTreeMap::<String, NameNet>::new();
+    let modules = Modules::of(state);
+    for family in &families {
+        let mut planner = Planner {
+            state,
+            modules: &modules,
+            sources: &mut sources,
+            nets: &mut nets,
+            decls: &decls,
+            verdicts: &mut verdicts,
+        };
+        planner.family(family);
     }
-    if deleted.is_empty() {
-        return json!({
-            "status": "NO_EDITS",
-            "reason": "no exact unused duplicate function or method",
-            "kept": kept,
-        });
-    }
-    let plan = match plan_for(state, &decls, &deleted) {
-        Ok(plan) => plan,
-        Err(refusal) => return refusal,
-    };
-    json!({
-        "status": "PLANNED",
-        "completeness": "PARTIAL",
-        "deleted": rows(&decls, &deleted, None),
-        "kept": kept,
-        "plan": plan,
-        "warnings": ["GRAPH_PROVEN_USES_ONLY"],
-        "next": "apply with apply_edit_plan (preview -> confirm).",
-    })
+    let spans = gate(&mut sources, &decls, &mut verdicts);
+    respond(&mut sources, &decls, &verdicts, &spans, selected.is_some())
 }
 
 fn selected_text(state: &RepositoryState, arguments: &Value) -> Result<Option<String>, Value> {
@@ -81,7 +100,7 @@ fn selected_text(state: &RepositoryState, arguments: &Value) -> Result<Option<St
     let Some(node) = state.graph().node_at(index) else {
         return Err(super::not_found(state.graph(), symbol));
     };
-    if !is_callable(&node.kind) {
+    if !matches!(node.kind, NodeKind::Function | NodeKind::Method) {
         return Err(not_symbol(
             symbol,
             "remove_duplicates removes a function or method",
@@ -96,8 +115,7 @@ fn selected_text(state: &RepositoryState, arguments: &Value) -> Result<Option<St
             "reason": format!("{}: the file is missing, too large, or not valid UTF-8", span.file),
         }));
     };
-    let name = node.label.trim_end_matches("()");
-    let Some(range) = locate(&source, &span.file, name, span.start.line) else {
+    let Some(range) = locate(&source, &span.file, bare_name(&node.label), span.start.line) else {
         return Err(not_symbol(
             symbol,
             "the parser does not report this declaration",
@@ -123,95 +141,9 @@ fn not_symbol(symbol: &str, reason: &str) -> Value {
     })
 }
 
-fn declarations(state: &RepositoryState) -> Vec<Decl> {
-    let graph = state.graph();
-    let mut sources = BTreeMap::<String, String>::new();
-    let mut seen = BTreeSet::<(String, usize, usize)>::new();
-    let mut found = Vec::new();
-    for node in graph.nodes() {
-        if !is_callable(&node.kind) {
-            continue;
-        }
-        let Some(span) = node.span.as_ref() else {
-            continue;
-        };
-        let file = span.file.clone();
-        if !sources.contains_key(&file) {
-            let Some(text) = read_source(state.root(), &file) else {
-                continue;
-            };
-            sources.insert(file.clone(), text);
-        }
-        let Some(source) = sources.get(&file) else {
-            continue;
-        };
-        let name = node.label.trim_end_matches("()");
-        let Some(range) = locate(source, &file, name, span.start.line) else {
-            continue;
-        };
-        if !range.end_proven || !seen.insert((file.clone(), range.start, range.end)) {
-            continue;
-        }
-        let Some(text) = source.get(range.start..range.end) else {
-            continue;
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        let Some(index) = graph.node_index(node.id.as_str()) else {
-            continue;
-        };
-        let reason = keep_reason(graph, index, node, text);
-        found.push(Decl {
-            id: node.id.as_str().to_owned(),
-            label: name.to_owned(),
-            kind: node.kind.as_str().to_owned(),
-            file,
-            line: span.start.line,
-            start: range.start,
-            end: range.end,
-            text: text.to_owned(),
-            reason,
-        });
-    }
-    drop_nested(&found)
-}
-
-fn keep_reason(
-    graph: &weavatrix_graph::Graph,
-    index: weavatrix_graph::NodeIndex,
-    node: &weavatrix_graph::Node,
-    text: &str,
-) -> Option<&'static str> {
-    let blocking = Risk::assess(node, Some(text)).blocking();
-    if blocking.contains(&"EXTERNAL_CONSUMERS") {
-        return Some("exported symbol may have callers outside this repository");
-    }
-    if blocking.contains(&"DYNAMIC_LOADING") || blocking.contains(&"REFLECTION") {
-        return Some("the body can load code dynamically");
-    }
-    let used = graph
-        .incoming_at(index)
-        .any(|edge| edge.kind != EdgeKind::Contains);
-    used.then_some("another symbol still uses this copy")
-}
-
-fn drop_nested(decls: &[Decl]) -> Vec<Decl> {
-    decls
-        .iter()
-        .filter(|decl| {
-            !decls.iter().any(|other| {
-                other.file == decl.file
-                    && other.start <= decl.start
-                    && other.end >= decl.end
-                    && (other.start != decl.start || other.end != decl.end)
-            })
-        })
-        .cloned()
-        .collect()
-}
-
-fn choose(decls: &[Decl], only: Option<&str>) -> Vec<usize> {
+/// Declarations with the same text, two or more, each sorted by place; only the selected
+/// declaration's family when a symbol was passed.
+fn families(decls: &[Decl], only: Option<&str>) -> Vec<Vec<usize>> {
     let mut groups = BTreeMap::<&str, Vec<usize>>::new();
     for (index, decl) in decls.iter().enumerate() {
         if only.is_some_and(|text| text != decl.text) {
@@ -219,189 +151,385 @@ fn choose(decls: &[Decl], only: Option<&str>) -> Vec<usize> {
         }
         groups.entry(decl.text.as_str()).or_default().push(index);
     }
-    let mut deleted = Vec::new();
-    for members in groups.values() {
-        if members.len() < 2 {
-            continue;
-        }
-        let mut removable = members
-            .iter()
-            .copied()
-            .filter(|index| decls[*index].reason.is_none())
-            .collect::<Vec<_>>();
-        let anchored = members.iter().any(|index| decls[*index].reason.is_some());
-        sort_by_place(decls, &mut removable);
-        if !anchored && !removable.is_empty() {
-            removable.remove(0);
-        }
-        deleted.extend(removable);
-    }
-    deleted
+    groups
+        .into_values()
+        .filter(|members| members.len() >= 2)
+        .map(|mut members| {
+            sort_by_place(decls, &mut members);
+            members
+        })
+        .collect()
 }
 
 fn sort_by_place(decls: &[Decl], indexes: &mut [usize]) {
     indexes.sort_by(|&left, &right| {
-        (&decls[left].file, decls[left].line, &decls[left].id).cmp(&(
+        (&decls[left].file, decls[left].start, &decls[left].id).cmp(&(
             &decls[right].file,
-            decls[right].line,
+            decls[right].start,
             &decls[right].id,
         ))
     });
 }
 
-fn retain_safe(
-    state: &RepositoryState,
-    decls: &[Decl],
-    deleted: &mut Vec<usize>,
-    kept: &mut Vec<Value>,
-) {
-    let mut dropped = BTreeMap::<usize, &'static str>::new();
-    drop_overlaps(decls, deleted, &mut dropped);
-    drop_unparsed(state, decls, deleted, &mut dropped);
-    for (index, decl) in decls.iter().enumerate() {
-        let family = decls.iter().filter(|other| other.text == decl.text).count();
-        if family < 2 {
-            continue;
-        }
-        if deleted.contains(&index) {
-            continue;
-        }
-        let reason = dropped
-            .get(&index)
-            .copied()
-            .or(decl.reason)
-            .unwrap_or("kept as the remaining copy");
-        kept.push(row(decl, reason));
-    }
+struct Planner<'p, 's> {
+    state: &'p RepositoryState,
+    modules: &'p Modules,
+    sources: &'p mut Sources<'s>,
+    nets: &'p mut BTreeMap<String, NameNet>,
+    decls: &'p [Decl],
+    verdicts: &'p mut Verdicts,
 }
 
-fn drop_overlaps(
-    decls: &[Decl],
-    deleted: &mut Vec<usize>,
-    dropped: &mut BTreeMap<usize, &'static str>,
-) {
-    let mut blocked = Vec::new();
-    for index in deleted.iter().copied() {
-        let decl = &decls[index];
-        let overlaps = deleted.iter().any(|other| {
-            if *other == index {
-                return false;
+impl Planner<'_, '_> {
+    /// Splits one text family by attached trivia: only copies under the same attributes are
+    /// duplicates of each other.
+    fn family(&mut self, family: &[usize]) {
+        let decls = self.decls;
+        let mut groups = BTreeMap::<&str, Vec<usize>>::new();
+        for index in family {
+            groups
+                .entry(decls[*index].attached.as_str())
+                .or_default()
+                .push(*index);
+        }
+        let split = groups.len() > 1;
+        for members in groups.values() {
+            if members.len() >= 2 {
+                self.group(family, members);
+            } else if split {
+                let shown = decls[members[0]]
+                    .attached
+                    .lines()
+                    .next()
+                    .map_or_else(|| "none".to_owned(), |line| format!("`{line}`"));
+                self.verdicts.keep(
+                    members[0],
+                    format!(
+                        "not a removable duplicate: the same text under different attached \
+                         attributes, decorators or docs (here: {shown}) is a different item"
+                    ),
+                );
             }
-            let right = &decls[*other];
-            decl.file == right.file && decl.start < right.end && right.start < decl.end
-        });
-        if overlaps {
-            blocked.push(index);
         }
     }
-    deleted.retain(|index| !blocked.contains(index));
-    for index in blocked {
-        dropped.insert(index, "the span overlaps another copy");
-    }
-}
 
-fn drop_unparsed(
-    state: &RepositoryState,
-    decls: &[Decl],
-    deleted: &mut Vec<usize>,
-    dropped: &mut BTreeMap<usize, &'static str>,
-) {
-    let mut files = BTreeSet::<String>::new();
-    for index in &*deleted {
-        files.insert(decls[*index].file.clone());
+    /// One group of copies under the same attributes.
+    fn group(&mut self, family: &[usize], members: &[usize]) {
+        let clusters = self.clusters(members);
+        for cluster in &clusters {
+            self.same_scope(cluster);
+        }
+        if clusters.len() == 1 {
+            self.keep_alone(clusters[0][0], "kept as the remaining copy");
+            return;
+        }
+        if members.iter().any(|index| self.decls[*index].method) {
+            for cluster in &clusters {
+                self.keep_alone(cluster[0], METHOD_ELSEWHERE);
+            }
+            return;
+        }
+        self.unused_elsewhere(family, &clusters);
     }
-    let mut blocked = Vec::new();
-    for file in files {
-        let ranges = deleted
+
+    /// Consecutive copies directly in one block, grouped; each cluster's first copy is first.
+    fn clusters(&mut self, members: &[usize]) -> Vec<Vec<usize>> {
+        let mut clusters: Vec<Vec<usize>> = Vec::new();
+        for &index in members {
+            let decl = &self.decls[index];
+            let joined = clusters.iter_mut().find(|cluster| {
+                cluster.last().is_some_and(|last| {
+                    let previous = &self.decls[*last];
+                    previous.file == decl.file
+                        && self.sources.code(&decl.file).is_some_and(|code| {
+                            same_block(
+                                &decl.file,
+                                &code,
+                                (previous.start, previous.end, previous.leading),
+                                (decl.start, decl.end, decl.leading),
+                            )
+                        })
+                })
+            });
+            match joined {
+                Some(cluster) => cluster.push(index),
+                None => clusters.push(vec![index]),
+            }
+        }
+        clusters
+    }
+
+    fn same_scope(&mut self, cluster: &[usize]) {
+        let first = &self.decls[cluster[0]];
+        for &mate in &cluster[1..] {
+            let decl = &self.decls[mate];
+            if let Some(bound) = &decl.bound {
+                self.verdicts.keep(mate, format!("never removed: {bound}"));
+            } else {
+                self.verdicts.delete(
+                    mate,
+                    format!(
+                        "same-scope duplicate of {}:{}: every reference to `{}` resolves to the \
+                         copy that stays",
+                        first.file, first.line, decl.name
+                    ),
+                );
+            }
+        }
+    }
+
+    /// A copy no other block competes with: kept, with its strongest reason.
+    fn keep_alone(&mut self, index: usize, otherwise: &str) {
+        let decl = &self.decls[index];
+        let reason = decl.bound.as_ref().map_or_else(
+            || otherwise.to_owned(),
+            |bound| format!("never removed: {bound}"),
+        );
+        self.verdicts.keep(index, reason);
+    }
+
+    /// Free-function copies in different blocks: unused ones go, if nothing names them.
+    fn unused_elsewhere(&mut self, family: &[usize], clusters: &[Vec<usize>]) {
+        let decls = self.decls;
+        let name = decls[clusters[0][0]].name.clone();
+        let state = self.state;
+        let net = self
+            .nets
+            .entry(name.clone())
+            .or_insert_with(|| NameNet::scan(state, &name, &Explained::new()))
+            .clone();
+        let family_decls = family
             .iter()
-            .filter(|index| decls[**index].file == file)
-            .map(|index| (decls[*index].start, decls[*index].end))
+            .map(|index| &decls[*index])
             .collect::<Vec<_>>();
-        let Some(source) = read_source(state.root(), &file) else {
-            blocked.extend(
-                deleted
-                    .iter()
-                    .copied()
-                    .filter(|index| decls[*index].file == file),
-            );
-            continue;
-        };
-        let Some(rewritten) = without_ranges(&source, &ranges) else {
-            blocked.extend(
-                deleted
-                    .iter()
-                    .copied()
-                    .filter(|index| decls[*index].file == file),
-            );
-            continue;
-        };
-        if !matches!(syntax_gate::check(&file, &rewritten), Syntax::Proven) {
-            blocked.extend(
-                deleted
-                    .iter()
-                    .copied()
-                    .filter(|index| decls[*index].file == file),
-            );
+        let mut anchored = Vec::new();
+        let mut candidates = Vec::new();
+        for cluster in clusters {
+            match self.anchor(&net, &family_decls, cluster) {
+                Some(reason) => {
+                    self.verdicts.keep(cluster[0], reason);
+                    anchored.push(cluster.clone());
+                }
+                None => candidates.push(cluster.clone()),
+            }
+        }
+        if anchored.is_empty() {
+            let survivor = candidates.remove(0);
+            self.verdicts
+                .keep(survivor[0], "kept as the remaining copy");
+            anchored.push(survivor);
+        }
+        let keeper = &decls[anchored[0][0]];
+        let kept = anchored
+            .iter()
+            .flatten()
+            .map(|index| &decls[*index])
+            .collect::<Vec<_>>();
+        for cluster in &candidates {
+            let candidate = &decls[cluster[0]];
+            let scope = usage::Scope {
+                candidate,
+                family: &family_decls,
+                kept: &kept,
+                modules: self.modules,
+            };
+            let rest = usage::unexplained(&net, &scope, self.sources);
+            if rest.is_clear() {
+                self.verdicts.delete(
+                    cluster[0],
+                    format!(
+                        "exact duplicate of {}:{}; no use edge, binding or export, and every \
+                         occurrence of `{name}` is explained by a copy that stays",
+                        keeper.file, keeper.line
+                    ),
+                );
+            } else {
+                self.verdicts.keep(
+                    cluster[0],
+                    format!(
+                        "the name occurs where no copy that stays explains it: {}",
+                        rest.summary(&name)
+                    ),
+                );
+            }
         }
     }
-    deleted.retain(|index| !blocked.contains(index));
-    for index in blocked {
-        dropped
-            .entry(index)
-            .or_insert("removing it would leave a file that does not parse");
+
+    /// Why a cluster's first copy must stay whatever the others do, if it must.
+    fn anchor(&self, net: &NameNet, family: &[&Decl], cluster: &[usize]) -> Option<String> {
+        let decl = &self.decls[cluster[0]];
+        if let Some(bound) = &decl.bound {
+            return Some(format!("never removed: {bound}"));
+        }
+        if let Some(pinned) = decl.pinned {
+            return Some(pinned.to_owned());
+        }
+        if cluster.iter().any(|index| self.decls[*index].used) {
+            return Some("another symbol still uses this copy".to_owned());
+        }
+        let own = usage::own_file(net, decl, family);
+        (!own.unexplained.is_empty()).then(|| {
+            format!(
+                "used in its own file where no graph edge reaches: {}",
+                own.summary(&decl.name)
+            )
+        })
     }
 }
 
-fn without_ranges(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
-    let mut ordered = ranges.to_vec();
-    ordered.sort_by_key(|range| std::cmp::Reverse(range.0));
-    let mut text = source.to_owned();
-    for (start, end) in ordered {
-        if start > end
-            || end > text.len()
-            || !text.is_char_boundary(start)
-            || !text.is_char_boundary(end)
-        {
-            return None;
-        }
-        text.replace_range(start..end, "");
-    }
-    Some(text)
-}
-
-fn plan_for(state: &RepositoryState, decls: &[Decl], deleted: &[usize]) -> Result<Value, Value> {
-    let mut builder = PlanBuilder::new("remove_duplicates");
-    let mut files = BTreeMap::<String, Vec<usize>>::new();
-    for index in deleted {
-        files
+/// The bytes each deletion removes, merged per file, after every deletion that cannot be
+/// proven whole or would leave a file that does not parse is turned back into a kept copy.
+fn gate(
+    sources: &mut Sources<'_>,
+    decls: &[Decl],
+    verdicts: &mut Verdicts,
+) -> BTreeMap<String, Vec<(usize, usize)>> {
+    let mut by_file = BTreeMap::<String, Vec<usize>>::new();
+    for index in verdicts.deleted.keys() {
+        by_file
             .entry(decls[*index].file.clone())
             .or_default()
             .push(*index);
     }
-    for (file, indexes) in files {
-        let Some(source) = read_source(state.root(), &file) else {
-            return Err(super::stale_graph(&file));
+    let mut spans = BTreeMap::new();
+    for (file, indexes) in by_file {
+        match file_spans(sources, decls, &file, &indexes) {
+            Ok(merged) => {
+                spans.insert(file, merged);
+            }
+            Err(reason) => {
+                for index in indexes {
+                    verdicts.keep(index, reason);
+                }
+            }
+        }
+    }
+    spans
+}
+
+fn file_spans(
+    sources: &mut Sources<'_>,
+    decls: &[Decl],
+    file: &str,
+    indexes: &[usize],
+) -> Result<Vec<(usize, usize)>, &'static str> {
+    let source = sources
+        .text(file)
+        .ok_or("the file can no longer be read, so the deletion cannot be checked")?;
+    let mut spans = Vec::new();
+    for index in indexes {
+        let decl = &decls[*index];
+        let span = decl
+            .removal
+            .ok_or("the declaration's full extent is not proven, so it cannot be removed whole")?;
+        if indexes.iter().any(|other| {
+            let other = &decls[*other];
+            other.id != decl.id && decl.leading < other.end && other.leading < decl.end
+        }) {
+            return Err("the span overlaps another copy");
+        }
+        spans.push(tidy_span(file, &source, span));
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let mut rewritten = (*source).to_owned();
+    for (start, end) in merged.iter().rev() {
+        if *end > rewritten.len()
+            || !rewritten.is_char_boundary(*start)
+            || !rewritten.is_char_boundary(*end)
+        {
+            return Err("the declaration no longer matches the file");
+        }
+        rewritten.replace_range(*start..*end, "");
+    }
+    if matches!(syntax_gate::check(file, &rewritten), Syntax::Proven) {
+        Ok(merged)
+    } else {
+        Err("removing it would leave a file that does not parse")
+    }
+}
+
+fn respond(
+    sources: &mut Sources<'_>,
+    decls: &[Decl],
+    verdicts: &Verdicts,
+    spans: &BTreeMap<String, Vec<(usize, usize)>>,
+    scoped: bool,
+) -> Value {
+    let kept = rows(decls, &verdicts.kept);
+    if verdicts.deleted.len() > MAX_DELETIONS {
+        return json!({
+            "status": "BLOCKED",
+            "reason": format!(
+                "{MAX_DELETIONS} is the deletion cap; narrow the call with symbol. Nothing was planned."
+            ),
+        });
+    }
+    if verdicts.deleted.is_empty() {
+        let reason = if verdicts.kept.is_empty() && scoped {
+            "the declaration has no exact duplicate"
+        } else if verdicts.kept.is_empty() {
+            "no exact duplicate function or method"
+        } else {
+            "no copy can go without leaving something that still names it; each kept copy says why"
         };
-        builder = builder.file(&file, &sha256_of(&source));
-        for index in indexes {
-            let decl = &decls[index];
-            let (Some((start_line, start_column)), Some((end_line, end_column))) =
-                (position(&source, decl.start), position(&source, decl.end))
-            else {
-                return Err(super::stale_graph(&file));
+        return json!({
+            "status": "NO_EDITS",
+            "reason": reason,
+            "kept": kept,
+        });
+    }
+    let plan = match plan_for(sources, spans) {
+        Ok(plan) => plan,
+        Err(refusal) => return refusal,
+    };
+    json!({
+        "status": "PLANNED",
+        "completeness": "PARTIAL",
+        "deleted": rows(decls, &verdicts.deleted),
+        "kept": kept,
+        "plan": plan,
+        "warnings": ["INDEXED_FILES_ONLY"],
+        "next": "apply with apply_edit_plan (preview -> confirm).",
+    })
+}
+
+fn plan_for(
+    sources: &mut Sources<'_>,
+    spans: &BTreeMap<String, Vec<(usize, usize)>>,
+) -> Result<Value, Value> {
+    let mut builder = PlanBuilder::new("remove_duplicates");
+    for (file, ranges) in spans {
+        let Some(source) = sources.text(file) else {
+            return Err(super::stale_graph(file));
+        };
+        builder = builder.file(file, &sha256_of(&source));
+        for (start, end) in ranges {
+            let (Some((start_line, start_column)), Some((end_line, end_column)), Some(before)) = (
+                position(&source, *start),
+                position(&source, *end),
+                source.get(*start..*end),
+            ) else {
+                return Err(super::stale_graph(file));
             };
             let (Ok(start_char), Ok(end_char)) = (
                 utf16_offset(&source, start_line, start_column),
                 utf16_offset(&source, end_line, end_column),
             ) else {
-                return Err(super::stale_graph(&file));
+                return Err(super::stale_graph(file));
             };
             builder = builder.edit(
                 start_line,
                 start_char,
                 end_line,
                 end_char,
-                decl.text.clone(),
+                before,
                 "",
                 "EXTRACTED",
             );
@@ -421,33 +549,43 @@ fn position(source: &str, offset: usize) -> Option<(u32, u32)> {
     Some((line, column))
 }
 
-fn rows(decls: &[Decl], indexes: &[usize], reason: Option<&str>) -> Vec<Value> {
+fn rows(decls: &[Decl], verdicts: &BTreeMap<usize, String>) -> Vec<Value> {
+    let mut indexes = verdicts.keys().copied().collect::<Vec<_>>();
+    sort_by_place(decls, &mut indexes);
     indexes
-        .iter()
-        .map(|index| row(&decls[*index], reason.unwrap_or("exact duplicate")))
+        .into_iter()
+        .map(|index| {
+            let decl = &decls[index];
+            json!({
+                "id": decl.id,
+                "symbol": decl.name,
+                "kind": decl.kind,
+                "file": decl.file,
+                "line": decl.line,
+                "reason": verdicts.get(&index).map_or("", String::as_str),
+            })
+        })
         .collect()
-}
-
-fn row(decl: &Decl, reason: &str) -> Value {
-    json!({
-        "id": decl.id,
-        "symbol": decl.label,
-        "kind": decl.kind,
-        "file": decl.file,
-        "line": decl.line,
-        "reason": reason,
-    })
-}
-
-const fn is_callable(kind: &NodeKind) -> bool {
-    matches!(kind, NodeKind::Function | NodeKind::Method)
 }
 
 #[cfg(test)]
 mod tests {
     use super::remove_duplicates;
-    use crate::test_support::fixture_state;
+    use crate::test_support::{fixture_repository, fixture_state, remove_fixture_path};
     use blazingly_json::{Value, json};
+
+    fn answer_for(name: &str, files: &[(&str, &str)]) -> Value {
+        let root = fixture_repository(&format!("dupes-{name}"), files);
+        let engine = weavatrix_rust::Weavatrix::open(&root).expect("open");
+        let answer = remove_duplicates(engine.state(), &json!({}));
+        remove_fixture_path(&root);
+        answer
+    }
+
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
 
     #[test]
     fn a_repository_without_exact_copies_plans_nothing() {
@@ -467,6 +605,42 @@ mod tests {
         assert_eq!(
             answer.get("status").and_then(Value::as_str),
             Some("INVALID_ARGS")
+        );
+    }
+
+    #[test]
+    fn a_copy_used_only_inside_its_own_macro_keeps_itself_and_lets_the_unused_one_go() {
+        let answer = answer_for(
+            "own-macro",
+            &[
+                MANIFEST,
+                ("src/lib.rs", "mod one;\nmod two;\n"),
+                (
+                    "src/one.rs",
+                    "fn label(n: u32) -> String {\n    format!(\"n={n}\")\n}\n\npub(crate) fn run() -> bool {\n    assert!(label(1).len() > 1);\n    true\n}\n",
+                ),
+                (
+                    "src/two.rs",
+                    "fn label(n: u32) -> String {\n    format!(\"n={n}\")\n}\n",
+                ),
+            ],
+        );
+        let text = format!("{answer:?}");
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("PLANNED"),
+            "{text}"
+        );
+        let deleted = answer
+            .get("deleted")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(deleted.len(), 1, "{text}");
+        assert_eq!(
+            deleted[0].get("file").and_then(Value::as_str),
+            Some("src/two.rs"),
+            "{text}"
         );
     }
 }
