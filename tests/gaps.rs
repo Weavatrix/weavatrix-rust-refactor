@@ -475,7 +475,7 @@ fn edit_symbol_refuses_a_body_that_does_not_parse() {
             }),
         )
         .expect("tool");
-    expect_status(&answer, "INVALID_PLAN");
+    expect_status(&answer, "BLOCKED");
     assert!(answer.get("plan").is_none(), "{answer:?}");
 }
 

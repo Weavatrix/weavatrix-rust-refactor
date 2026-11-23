@@ -1,16 +1,37 @@
 //! Plan a shared helper for identical method bodies on different types.
 //!
 //! Both methods stay. The helper takes the fields the body reads, in the order they appear, and
-//! each method becomes a wrapper. Same-type copies stay with `remove_duplicates`. The plan is
-//! not written here.
+//! each method becomes a wrapper that passes them. Same-type copies stay with
+//! `remove_duplicates`. The plan is not written here.
+//!
+//! A field is passed the way the body can use it without changing ownership:
+//!
+//! * a field whose resolved type is known to be `Copy` (a primitive, a shared reference, a few
+//!   `std` value types) is passed by value, exactly as the body read it;
+//! * any other field is passed by reference when the body only calls methods on it: `&self.f`
+//!   from `&self` methods, `&mut self.f` from `&mut self` methods. Otherwise the family is
+//!   refused: reading the field by value would move it out of `self`, and methods that borrow
+//!   `self` differently have no single borrow to pass.
+//!
+//! Field and return types must resolve to the same item in every copy, through each module's
+//! aliases and imports ([`rust_module`]); the same text is not enough. The methods must be
+//! compiled under the same `cfg` conditions, and the helper is placed under them; a type the
+//! helper names that is imported only under some other `cfg` is refused. The helper's name must
+//! not occur in the repository's code yet ([`NameNet`]), so adding it shadows and collides with
+//! nothing. Each wrapper keeps the body's own surrounding whitespace, and the helper is written
+//! in the file's line endings.
 
-use super::edits::{self, ByteEdit};
+mod rust_module;
+
+use super::edits::{self, ByteEdit, with_line_endings_of};
+use super::name_net::{Explained, NameNet};
 use super::rust_type::render_type;
 use crate::declaration::locate;
 use crate::evidence::read_source;
 use crate::plan::PlanBuilder;
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
+use rust_module::{Fields, Receiver, Resolved, RustModule, StructLookup, is_copy};
 use std::collections::{BTreeMap, BTreeSet};
 use weavatrix_parse::{Language, tokenize};
 use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
@@ -29,7 +50,7 @@ struct Copy {
     interior: String,
     body_start: usize,
     body_end: usize,
-    ret: Option<String>,
+    output: syn::ReturnType,
 }
 
 #[derive(Clone)]
@@ -40,23 +61,87 @@ struct Family {
     methods: Vec<usize>,
 }
 
+/// How a field reaches the helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// `self.f`, for a `Copy` type.
+    Value,
+    /// `&self.f`
+    Shared,
+    /// `&mut self.f`
+    Mut,
+}
+
+struct Param {
+    name: String,
+    /// The field's type as the helper writes it, before any `&`.
+    ty: String,
+    pass: Pass,
+}
+
+/// The helper's signature and the `cfg` conditions it is placed under.
+struct Shape {
+    params: Vec<Param>,
+    ret: String,
+    cfgs: Vec<String>,
+}
+
+/// One field the body reads, and whether every read is a method call on it.
+struct FieldUse {
+    name: String,
+    receiver_only: bool,
+}
+
+/// Each Rust file parsed at most once per call.
+struct Modules<'a> {
+    state: &'a RepositoryState,
+    parsed: BTreeMap<String, Option<RustModule>>,
+}
+
+impl<'a> Modules<'a> {
+    fn new(state: &'a RepositoryState) -> Self {
+        Self {
+            state,
+            parsed: BTreeMap::new(),
+        }
+    }
+
+    fn load(&mut self, file: &str) {
+        if !self.parsed.contains_key(file) {
+            let module = read_source(self.state.root(), file)
+                .and_then(|source| RustModule::parse(file, &source));
+            self.parsed.insert(file.to_owned(), module);
+        }
+    }
+
+    fn module(&self, file: &str) -> Option<&RustModule> {
+        self.parsed.get(file).and_then(Option::as_ref)
+    }
+
+    fn resolve(&mut self, file: &str, ty: &syn::Type) -> Option<Resolved> {
+        self.load(file);
+        self.module(file)?.resolve(ty)
+    }
+}
+
 pub(super) fn share_method_body(state: &RepositoryState, arguments: &Value) -> Value {
     let selected = match selected(state, arguments) {
         Ok(text) => text,
         Err(refusal) => return refusal,
     };
     let copies = methods(state);
+    let mut modules = Modules::new(state);
     let mut kept = Vec::new();
     let mut families = Vec::new();
     let mut reserved = BTreeMap::<String, BTreeSet<String>>::new();
     for members in groups(&copies, selected.as_deref()) {
         consider(
-            state,
             &copies,
             &members,
             &mut reserved,
             &mut families,
             &mut kept,
+            &mut modules,
         );
         let queued = families
             .iter()
@@ -75,7 +160,7 @@ pub(super) fn share_method_body(state: &RepositoryState, arguments: &Value) -> V
     if families.is_empty() {
         return json!({
             "status": "NO_EDITS",
-            "reason": "no identical method body on different types",
+            "reason": "no identical method body on different types could be shared safely",
             "kept": kept,
         });
     }
@@ -205,7 +290,7 @@ fn one_method(state: &RepositoryState, node: &weavatrix_graph::Node, source: &st
         interior,
         body_start: range.start.saturating_add(relative_start),
         body_end: range.start.saturating_add(relative_end),
-        ret: render_return(&method.sig),
+        output: method.sig.output,
     })
 }
 
@@ -258,13 +343,6 @@ fn brace_interior(text: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn render_return(signature: &syn::Signature) -> Option<String> {
-    match &signature.output {
-        syn::ReturnType::Default => Some(String::new()),
-        syn::ReturnType::Type(_, ty) => render_type(ty),
-    }
-}
-
 fn groups(copies: &[Copy], only: Option<&str>) -> Vec<Vec<usize>> {
     let mut grouped = BTreeMap::<&str, Vec<usize>>::new();
     for (index, copy) in copies.iter().enumerate() {
@@ -283,16 +361,16 @@ fn groups(copies: &[Copy], only: Option<&str>) -> Vec<Vec<usize>> {
 }
 
 fn consider(
-    state: &RepositoryState,
     copies: &[Copy],
     members: &[usize],
     reserved: &mut BTreeMap<String, BTreeSet<String>>,
     families: &mut Vec<Family>,
     kept: &mut Vec<Value>,
+    modules: &mut Modules<'_>,
 ) {
     let mut ordered = members.to_vec();
     sort_by_place(copies, &mut ordered);
-    match assemble(state, copies, &ordered, reserved) {
+    match assemble(copies, &ordered, reserved, modules) {
         Ok(family) => {
             reserved
                 .entry(family.helper_file.clone())
@@ -305,10 +383,10 @@ fn consider(
 }
 
 fn assemble(
-    state: &RepositoryState,
     copies: &[Copy],
     members: &[usize],
     reserved: &BTreeMap<String, BTreeSet<String>>,
+    modules: &mut Modules<'_>,
 ) -> Result<Family, &'static str> {
     if members
         .iter()
@@ -317,10 +395,10 @@ fn assemble(
         return Err("a shared method body is implemented for Rust");
     }
     distinct_parents(copies, members)?;
-    let ret = same_return(copies, members)?;
-    let fields = field_order(&copies[members[0]].interior)?;
-    let typed = shared_fields(state, copies, members, &fields)?;
-    build_family(state, copies, members, &typed, &ret, reserved)
+    let (receivers, cfgs) = shared_context(copies, members, modules)?;
+    let uses = field_uses(&copies[members[0]].interior)?;
+    let shape = shape(copies, members, modules, &uses, &receivers, cfgs)?;
+    build_family(modules.state, copies, members, &shape, reserved)
 }
 
 fn distinct_parents(copies: &[Copy], members: &[usize]) -> Result<(), &'static str> {
@@ -336,24 +414,34 @@ fn distinct_parents(copies: &[Copy], members: &[usize]) -> Result<(), &'static s
     Ok(())
 }
 
-fn same_return(copies: &[Copy], members: &[usize]) -> Result<String, &'static str> {
-    let first = copies[members[0]]
-        .ret
-        .as_ref()
-        .ok_or("the return type is not a plain path")?;
-    for index in members.iter().skip(1) {
-        let ret = copies[*index]
-            .ret
-            .as_ref()
-            .ok_or("the return type is not a plain path")?;
-        if ret != first {
-            return Err("the copies disagree on a return type");
+/// How each member borrows `self`, and the `cfg` conditions all of them are compiled under.
+fn shared_context(
+    copies: &[Copy],
+    members: &[usize],
+    modules: &mut Modules<'_>,
+) -> Result<(Vec<Receiver>, Vec<String>), &'static str> {
+    let mut receivers = Vec::new();
+    let mut shared: Option<Vec<String>> = None;
+    for index in members {
+        let copy = &copies[*index];
+        modules.load(&copy.file);
+        let context = modules
+            .module(&copy.file)
+            .ok_or("the method's file does not parse")?
+            .method(&copy.owner_name, &copy.label)?;
+        if shared.as_ref().is_some_and(|cfgs| *cfgs != context.cfgs) {
+            return Err(
+                "the methods are compiled under different cfg conditions, so no one place fits \
+                 the helper",
+            );
         }
+        shared = Some(context.cfgs.clone());
+        receivers.push(context.receiver);
     }
-    Ok(first.clone())
+    Ok((receivers, shared.unwrap_or_default()))
 }
 
-fn field_order(interior: &str) -> Result<Vec<String>, &'static str> {
+fn field_uses(interior: &str) -> Result<Vec<FieldUse>, &'static str> {
     let wrapped = format!("{{{interior}}}");
     let block: syn::Block = syn::parse_str(&wrapped).map_err(|_| "the body is not a field read")?;
     let mut fields = Vec::new();
@@ -369,7 +457,7 @@ fn field_order(interior: &str) -> Result<Vec<String>, &'static str> {
     Ok(fields)
 }
 
-fn walk(expr: &syn::Expr, fields: &mut Vec<String>) -> Result<(), &'static str> {
+fn walk(expr: &syn::Expr, fields: &mut Vec<FieldUse>) -> Result<(), &'static str> {
     match expr {
         syn::Expr::Lit(_) => Ok(()),
         syn::Expr::Paren(inner) => walk(&inner.expr, fields),
@@ -379,7 +467,7 @@ fn walk(expr: &syn::Expr, fields: &mut Vec<String>) -> Result<(), &'static str> 
             walk(&binary.left, fields)?;
             walk(&binary.right, fields)
         }
-        syn::Expr::Field(field) => note_field(field, fields),
+        syn::Expr::Field(field) => note_field(field, fields, false),
         syn::Expr::MethodCall(call) => note_call(call, fields),
         syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self") => {
             Err("the body reads self")
@@ -388,7 +476,12 @@ fn walk(expr: &syn::Expr, fields: &mut Vec<String>) -> Result<(), &'static str> 
     }
 }
 
-fn note_field(field: &syn::ExprField, fields: &mut Vec<String>) -> Result<(), &'static str> {
+/// Records a read of `self.name`; `receiver` says it is the receiver of a method call.
+fn note_field(
+    field: &syn::ExprField,
+    fields: &mut Vec<FieldUse>,
+    receiver: bool,
+) -> Result<(), &'static str> {
     let base_is_self = matches!(
         field.base.as_ref(),
         syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self")
@@ -400,21 +493,24 @@ fn note_field(field: &syn::ExprField, fields: &mut Vec<String>) -> Result<(), &'
         return Err("the body reads more than a field");
     };
     let name = name.to_string();
-    if !fields.iter().any(|field| field == &name) {
-        fields.push(name);
+    match fields.iter_mut().find(|known| known.name == name) {
+        Some(known) => known.receiver_only &= receiver,
+        None => fields.push(FieldUse {
+            name,
+            receiver_only: receiver,
+        }),
     }
     Ok(())
 }
 
-fn note_call(call: &syn::ExprMethodCall, fields: &mut Vec<String>) -> Result<(), &'static str> {
-    let receiver_is_self = matches!(
-        call.receiver.as_ref(),
-        syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self")
-    );
-    if receiver_is_self {
-        return Err("the body calls a method on self");
+fn note_call(call: &syn::ExprMethodCall, fields: &mut Vec<FieldUse>) -> Result<(), &'static str> {
+    match call.receiver.as_ref() {
+        syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self") => {
+            return Err("the body calls a method on self");
+        }
+        syn::Expr::Field(field) => note_field(field, fields, true)?,
+        receiver => walk(receiver, fields)?,
     }
-    walk(&call.receiver, fields)?;
     for argument in &call.args {
         walk(argument, fields)?;
     }
@@ -432,33 +528,170 @@ fn arithmetic(op: &syn::BinOp) -> bool {
     )
 }
 
-fn shared_fields(
-    state: &RepositoryState,
+// ---------------------------------------------------------------------------------------------
+// Types, resolved per module
+// ---------------------------------------------------------------------------------------------
+
+/// The helper's parameters, return type and placement, or why the copies cannot share one.
+fn shape(
     copies: &[Copy],
     members: &[usize],
-    names: &[String],
-) -> Result<Vec<(String, String)>, &'static str> {
-    let mut maps = Vec::new();
-    for index in members {
-        maps.push(fields_of(
-            state,
-            &copies[*index].owner_file,
-            &copies[*index].owner_name,
-        )?);
+    modules: &mut Modules<'_>,
+    uses: &[FieldUse],
+    receivers: &[Receiver],
+    cfgs: Vec<String>,
+) -> Result<Shape, &'static str> {
+    let mut helper_cfgs = BTreeSet::new();
+    let ret = return_type(copies, members, modules, &mut helper_cfgs)?;
+    let mut params = Vec::new();
+    for field in uses {
+        let (ty, key) = field_type(copies, members, modules, &field.name, &mut helper_cfgs)?;
+        let pass = passing(key.as_deref(), field.receiver_only, receivers)?;
+        params.push(Param {
+            name: field.name.clone(),
+            ty,
+            pass,
+        });
     }
-    agree(&maps, names)
+    if helper_cfgs.iter().any(|cfg| !cfgs.contains(cfg)) {
+        return Err(
+            "a type the helper names is imported only under a cfg the methods are not compiled \
+             under",
+        );
+    }
+    Ok(Shape { params, ret, cfgs })
 }
 
-fn fields_of(
-    state: &RepositoryState,
+/// One copy's view of a type: the file it is written in, what it resolves to, and its text.
+type View = (String, Option<Resolved>, String);
+
+/// Whether every copy names the same type.
+///
+/// Resolved types agree by what they resolve to. A type that does not resolve everywhere agrees
+/// only when every copy writes the same text in the helper's own file, where it means one thing.
+fn agree(views: &[View], helper_file: &str, reason: &'static str) -> Result<(), &'static str> {
+    if views.iter().all(|(_, resolved, _)| resolved.is_some()) {
+        let first = views.first().and_then(|(_, resolved, _)| resolved.as_ref());
+        let same = views.iter().all(|(_, resolved, _)| {
+            resolved.as_ref().map(|resolved| &resolved.key) == first.map(|first| &first.key)
+        });
+        return if same { Ok(()) } else { Err(reason) };
+    }
+    let first_text = views.first().map(|(_, _, text)| text);
+    let local = views
+        .iter()
+        .all(|(file, _, text)| file == helper_file && Some(text) == first_text);
+    if local {
+        Ok(())
+    } else {
+        Err("a type does not resolve to one definition across the files involved")
+    }
+}
+
+fn return_type(
+    copies: &[Copy],
+    members: &[usize],
+    modules: &mut Modules<'_>,
+    helper_cfgs: &mut BTreeSet<String>,
+) -> Result<String, &'static str> {
+    let mut views = Vec::new();
+    for index in members {
+        let copy = &copies[*index];
+        let view = match &copy.output {
+            syn::ReturnType::Default => (
+                copy.file.clone(),
+                Some(Resolved {
+                    key: "()".to_owned(),
+                    cfgs: Vec::new(),
+                }),
+                String::new(),
+            ),
+            syn::ReturnType::Type(_, ty) => {
+                let text = render_type(ty).ok_or("the return type is not a plain path")?;
+                (copy.file.clone(), modules.resolve(&copy.file, ty), text)
+            }
+        };
+        views.push(view);
+    }
+    let helper_file = &copies[members[0]].file;
+    agree(
+        &views,
+        helper_file,
+        "the copies disagree on the return type once aliases and imports are resolved",
+    )?;
+    let (_, resolved, text) = views.swap_remove(0);
+    if let Some(resolved) = resolved {
+        helper_cfgs.extend(resolved.cfgs);
+    }
+    Ok(text)
+}
+
+/// The helper's type text for field `name`, and what it resolves to, when all copies agree.
+fn field_type(
+    copies: &[Copy],
+    members: &[usize],
+    modules: &mut Modules<'_>,
+    name: &str,
+    helper_cfgs: &mut BTreeSet<String>,
+) -> Result<(String, Option<String>), &'static str> {
+    let helper_file = copies[members[0]].file.clone();
+    let mut views = Vec::new();
+    let mut first_type = None;
+    for index in members {
+        let copy = &copies[*index];
+        let (declared_in, fields) = struct_of(modules, &copy.owner_file, &copy.owner_name)?;
+        let ty = fields
+            .into_iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, ty)| ty)
+            .ok_or("the owning type has no such field")?;
+        let text = render_type(&ty).ok_or("a field type is not a plain path")?;
+        let resolved = modules.resolve(&declared_in, &ty);
+        views.push((declared_in, resolved, text));
+        first_type.get_or_insert(ty);
+    }
+    agree(
+        &views,
+        &helper_file,
+        "the copies disagree on a field type once aliases and imports are resolved",
+    )?;
+    let (declared_in, resolved, text) = views.swap_remove(0);
+    // The helper writes the type in its own file, which need not be where the struct is.
+    let in_helper = if declared_in == helper_file {
+        resolved.clone()
+    } else {
+        first_type
+            .as_ref()
+            .and_then(|ty| modules.resolve(&helper_file, ty))
+    };
+    match (&resolved, in_helper) {
+        (Some(declared), Some(helper)) if declared.key == helper.key => {
+            helper_cfgs.extend(helper.cfgs);
+        }
+        (None, _) if declared_in == helper_file => {}
+        _ => return Err("a field type does not name the same item where the helper is placed"),
+    }
+    Ok((text, resolved.map(|resolved| resolved.key)))
+}
+
+/// The file declaring struct `name` and its named fields: the owner's own file first, then the
+/// one other Rust file that declares it.
+fn struct_of(
+    modules: &mut Modules<'_>,
     file: &str,
     name: &str,
-) -> Result<BTreeMap<String, Option<String>>, &'static str> {
-    if let Some(map) = read_struct(state, file, name) {
-        return Ok(map);
+) -> Result<(String, Fields), &'static str> {
+    modules.load(file);
+    match modules
+        .module(file)
+        .map_or(StructLookup::Missing, |module| module.struct_fields(name))
+    {
+        StructLookup::Fields(fields) => return Ok((file.to_owned(), fields.to_vec())),
+        StructLookup::Ambiguous => return Err("the owning type is declared more than once"),
+        StructLookup::Missing => {}
     }
     let mut files = BTreeSet::new();
-    for node in state.graph().nodes() {
+    for node in modules.state.graph().nodes() {
         if let Some(span) = node.span.as_ref()
             && edits::is_rust(&span.file)
             && span.file != file
@@ -468,88 +701,64 @@ fn fields_of(
     }
     let mut found = None;
     for candidate in files {
-        let Some(map) = read_struct(state, &candidate, name) else {
-            continue;
-        };
-        if found.is_some() {
-            return Err("the owning type is not in the graph");
+        modules.load(&candidate);
+        match modules
+            .module(&candidate)
+            .map_or(StructLookup::Missing, |module| module.struct_fields(name))
+        {
+            StructLookup::Missing => {}
+            StructLookup::Fields(fields) if found.is_none() => {
+                found = Some((candidate.clone(), fields.to_vec()));
+            }
+            _ => return Err("the owning type is not in the graph"),
         }
-        found = Some(map);
     }
     found.ok_or("the owning type is not in the graph")
 }
 
-fn read_struct(
-    state: &RepositoryState,
-    file: &str,
-    name: &str,
-) -> Option<BTreeMap<String, Option<String>>> {
-    let source = read_source(state.root(), file)?;
-    let parsed = syn::parse_file(&source).ok()?;
-    let mut found = None;
-    for item in parsed.items {
-        let syn::Item::Struct(item) = item else {
-            continue;
-        };
-        if item.ident != name {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(named_fields(&item));
+/// How a field reaches the helper without moving it out of `self`.
+fn passing(
+    key: Option<&str>,
+    receiver_only: bool,
+    receivers: &[Receiver],
+) -> Result<Pass, &'static str> {
+    if key.is_some_and(is_copy) {
+        return Ok(Pass::Value);
     }
-    found
+    if !receiver_only {
+        return Err(
+            "a field whose type is not known to be Copy is read by value; passing it would move \
+             it out of self",
+        );
+    }
+    if receivers
+        .iter()
+        .all(|receiver| *receiver == Receiver::Shared)
+    {
+        Ok(Pass::Shared)
+    } else if receivers.iter().all(|receiver| *receiver == Receiver::Mut) {
+        Ok(Pass::Mut)
+    } else if receivers
+        .iter()
+        .all(|receiver| *receiver == Receiver::Other)
+    {
+        Err("the methods take self by value, so whether a field may be borrowed is unclear")
+    } else {
+        Err(
+            "the methods borrow self differently, so a field passed by reference has no single borrow",
+        )
+    }
 }
 
-fn named_fields(item: &syn::ItemStruct) -> BTreeMap<String, Option<String>> {
-    let mut fields = BTreeMap::new();
-    let syn::Fields::Named(named) = &item.fields else {
-        return fields;
-    };
-    for field in &named.named {
-        let Some(name) = &field.ident else {
-            continue;
-        };
-        fields.insert(name.to_string(), render_type(&field.ty));
-    }
-    fields
-}
-
-fn agree(
-    maps: &[BTreeMap<String, Option<String>>],
-    names: &[String],
-) -> Result<Vec<(String, String)>, &'static str> {
-    let mut out = Vec::new();
-    for name in names {
-        let mut seen = None;
-        for map in maps {
-            let ty = match map.get(name) {
-                Some(Some(ty)) => ty.clone(),
-                Some(None) => return Err("a field type is not a plain path"),
-                None => return Err("the owning type has no such field"),
-            };
-            if let Some(previous) = &seen
-                && previous != &ty
-            {
-                return Err("the copies disagree on a field type");
-            }
-            seen = Some(ty);
-        }
-        let Some(ty) = seen else {
-            return Err("the owning type has no such field");
-        };
-        out.push((name.clone(), ty));
-    }
-    Ok(out)
-}
+// ---------------------------------------------------------------------------------------------
+// The edits
+// ---------------------------------------------------------------------------------------------
 
 fn build_family(
     state: &RepositoryState,
     copies: &[Copy],
     members: &[usize],
-    fields: &[(String, String)],
-    ret: &str,
+    shape: &Shape,
     reserved: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Family, &'static str> {
     let helper_file = copies[members[0]].file.clone();
@@ -557,13 +766,26 @@ fn build_family(
         return Err("the edit does not parse");
     };
     let base = format!("{}_of", copies[members[0]].label);
-    let helper = fresh_name(&source, reserved.get(&helper_file), &base);
+    let helper = fresh_name(
+        state,
+        &helper_file,
+        &source,
+        reserved.get(&helper_file),
+        &base,
+    )
+    .ok_or("no free name for the helper")?;
     let public = members
         .iter()
         .any(|index| copies[*index].file != helper_file);
-    let names = fields
+    let names = shape
+        .params
         .iter()
-        .map(|(name, _)| name.clone())
+        .map(|param| param.name.clone())
+        .collect::<Vec<_>>();
+    let arguments = shape
+        .params
+        .iter()
+        .map(|param| format!("{}self.{}", borrow(param.pass), param.name))
         .collect::<Vec<_>>();
     let mut edits = BTreeMap::<String, Vec<ByteEdit>>::new();
     for index in members {
@@ -574,17 +796,18 @@ fn build_family(
             &ByteEdit::new(
                 copy.body_start,
                 copy.body_end,
-                invocation(&callee, &names, &copy.interior),
+                invocation(&callee, &arguments, &copy.interior),
             ),
         );
     }
     let body = indent_body(&strip_self(&copies[members[0]].interior, &names));
+    let text = helper_source(&source, shape, public, &helper, &body);
     add_edit(
         edits.entry(helper_file.clone()).or_default(),
         &ByteEdit::new(
             source.len(),
             source.len(),
-            helper_source(public, &helper, fields, ret, &body),
+            with_line_endings_of(&source, &text),
         ),
     );
     if !files_parse(state, &edits) {
@@ -598,6 +821,14 @@ fn build_family(
     })
 }
 
+fn borrow(pass: Pass) -> &'static str {
+    match pass {
+        Pass::Value => "",
+        Pass::Shared => "&",
+        Pass::Mut => "&mut ",
+    }
+}
+
 fn callee(helper_file: &str, method_file: &str, name: &str) -> Result<String, &'static str> {
     if helper_file == method_file {
         return Ok(name.to_owned());
@@ -606,70 +837,63 @@ fn callee(helper_file: &str, method_file: &str, name: &str) -> Result<String, &'
     Ok(format!("{module}::{name}"))
 }
 
-fn invocation(callee: &str, fields: &[String], interior: &str) -> String {
-    let args = fields
-        .iter()
-        .map(|field| format!("self.{field}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let call = format!("{callee}({args})");
-    if !interior.contains('\n') {
-        return if interior.starts_with(' ') {
-            format!(" {call}")
-        } else {
-            call
-        };
-    }
-    let indent = first_indent(interior);
-    let newline = if interior.ends_with('\n') { "\n" } else { "" };
-    format!("\n{indent}{call}{newline}")
+/// The call that replaces a body, inside the body's own leading and trailing whitespace, so the
+/// closing brace stays where it was and the file keeps its line endings.
+fn invocation(callee: &str, arguments: &[String], interior: &str) -> String {
+    let call = format!("{callee}({})", arguments.join(", "));
+    let code = interior.trim();
+    let lead_end = interior.len() - interior.trim_start().len();
+    let lead = interior.get(..lead_end).unwrap_or_default();
+    let trail = interior
+        .get(lead_end.saturating_add(code.len())..)
+        .unwrap_or_default();
+    format!("{lead}{call}{trail}")
 }
 
-fn first_indent(text: &str) -> String {
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let spaces = line.len().saturating_sub(line.trim_start().len());
-        return " ".repeat(spaces);
-    }
-    "    ".to_owned()
-}
-
-fn helper_source(
-    public: bool,
-    name: &str,
-    fields: &[(String, String)],
-    ret: &str,
-    body: &str,
-) -> String {
+fn helper_source(source: &str, shape: &Shape, public: bool, name: &str, body: &str) -> String {
     let visibility = if public { "pub(crate) " } else { "" };
-    let args = fields
+    let params = shape
+        .params
         .iter()
-        .map(|(name, ty)| format!("{name}: {ty}"))
+        .map(|param| format!("{}: {}{}", param.name, borrow(param.pass), param.ty))
         .collect::<Vec<_>>()
         .join(", ");
-    let arrow = if ret.is_empty() {
+    let arrow = if shape.ret.is_empty() {
         String::new()
     } else {
-        format!(" -> {ret}")
+        format!(" -> {}", shape.ret)
     };
-    format!("\n{visibility}fn {name}({args}){arrow} {{\n{body}\n}}\n")
+    let mut attributes = String::new();
+    for cfg in &shape.cfgs {
+        attributes.push_str("#[");
+        attributes.push_str(cfg);
+        attributes.push_str("]\n");
+    }
+    let separator = if source.ends_with('\n') { "\n" } else { "\n\n" };
+    format!("{separator}{attributes}{visibility}fn {name}({params}){arrow} {{\n{body}\n}}\n")
 }
 
+/// The body at one level of indentation, keeping the relative indentation of its lines.
 fn indent_body(body: &str) -> String {
-    let mut out = String::new();
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("    ");
-        out.push_str(line.trim_start());
-    }
-    out
+    let lines = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    let common = lines
+        .iter()
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .iter()
+        .map(|line| {
+            format!(
+                "    {}",
+                line.get(common..).unwrap_or_else(|| line.trim_start())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn strip_self(source: &str, fields: &[String]) -> String {
@@ -707,28 +931,37 @@ fn strip_self(source: &str, fields: &[String]) -> String {
     out
 }
 
-fn fresh_name(source: &str, reserved: Option<&BTreeSet<String>>, base: &str) -> String {
+/// `base`, or `base_2`, `base_3`, ... — the first name nothing in the repository uses yet.
+fn fresh_name(
+    state: &RepositoryState,
+    file: &str,
+    source: &str,
+    reserved: Option<&BTreeSet<String>>,
+    base: &str,
+) -> Option<String> {
     let mut name = base.to_owned();
-    let mut suffix = 2_u32;
-    while reserved.is_some_and(|taken| taken.contains(&name)) || has_fn(source, &name) {
-        name = format!("{base}_{suffix}");
-        suffix = suffix.saturating_add(1);
-        if suffix > 40 {
-            break;
+    for suffix in 2..=40_u32 {
+        let free = !reserved.is_some_and(|taken| taken.contains(&name))
+            && !occurs_as_code(state, file, source, &name);
+        if free {
+            return Some(name);
         }
+        name = format!("{base}_{suffix}");
     }
-    name
+    None
 }
 
-fn has_fn(source: &str, name: &str) -> bool {
-    let tokens = tokenize(source, Language::Rust);
-    let significant = tokens
+/// Whether `name` already occurs as code: in the helper's own file, or in any indexed file.
+///
+/// A same-named item or import in the helper's module would collide with the new function, and
+/// one elsewhere could become ambiguous through a glob import of it.
+fn occurs_as_code(state: &RepositoryState, file: &str, source: &str, name: &str) -> bool {
+    crate::lexical::occurrences(file, source, name)
         .iter()
-        .filter(|token| !token.is_trivia())
-        .collect::<Vec<_>>();
-    significant
-        .windows(2)
-        .any(|pair| pair[0].text(source) == "fn" && pair[1].text(source) == name)
+        .any(|found| found.context.is_code())
+        || !NameNet::scan(state, name, &Explained::new())
+            .unexplained
+            .is_empty()
 }
 
 fn add_edit(slot: &mut Vec<ByteEdit>, edit: &ByteEdit) {
@@ -854,7 +1087,7 @@ fn helper_row(copies: &[Copy], family: &Family) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::share_method_body;
+    use super::{indent_body, invocation, share_method_body};
     use crate::test_support::fixture_state;
     use blazingly_json::{Value, json};
 
@@ -876,6 +1109,27 @@ mod tests {
         assert_eq!(
             answer.get("status").and_then(Value::as_str),
             Some("INVALID_ARGS")
+        );
+    }
+
+    #[test]
+    fn the_call_keeps_the_body_whitespace_around_it() {
+        let arguments = ["self.w".to_owned(), "self.h".to_owned()];
+        assert_eq!(
+            invocation("area_of", &arguments, "\r\n        self.w * self.h\r\n    "),
+            "\r\n        area_of(self.w, self.h)\r\n    "
+        );
+        assert_eq!(
+            invocation("area_of", &arguments, " self.w * self.h "),
+            " area_of(self.w, self.h) "
+        );
+    }
+
+    #[test]
+    fn the_helper_body_keeps_its_relative_indentation() {
+        assert_eq!(
+            indent_body("\n        a\n            .max(b)\n    "),
+            "    a\n        .max(b)"
         );
     }
 }
