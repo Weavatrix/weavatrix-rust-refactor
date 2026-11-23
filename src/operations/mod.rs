@@ -22,6 +22,7 @@ mod journal;
 mod move_file;
 mod move_imports;
 mod move_symbol;
+pub(crate) mod name_net;
 mod organize_imports;
 mod remove_duplicates;
 mod rename_related;

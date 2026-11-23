@@ -123,6 +123,67 @@ pub fn body_range(source: &str, path: &str, range: &DeclarationRange) -> Option<
         .then_some((open + 1, close))
 }
 
+/// The bytes to remove when the declaration is deleted outright, or `None` when its end is not
+/// proven.
+///
+/// The span runs from the attached leading trivia ([`DeclarationRange::leading`]: attributes,
+/// decorators, doc comments) through the end, widened to whole lines: back over the indentation
+/// before `leading`, and forward over trailing spaces and the newline when nothing else follows
+/// on that line. When the removed lines sit between two blank lines (or at the top of the file
+/// above a blank line), one blank line goes too, so a deletion leaves no double gap.
+///
+/// Deleting from `start` instead leaves `#[test]` or `@decorator` stranded on the next item,
+/// and deleting a declaration whose end is only the signature line leaves its body behind —
+/// both write code that does not parse, which is why an unproven end gives `None`.
+#[must_use]
+pub fn removal_span(source: &str, range: &DeclarationRange) -> Option<(usize, usize)> {
+    if !range.end_proven
+        || range.end > source.len()
+        || range.leading > range.start
+        || range.start >= range.end
+        || !source.is_char_boundary(range.leading)
+        || !source.is_char_boundary(range.end)
+    {
+        return None;
+    }
+    let line_start = source[..range.leading]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let start = if source[line_start..range.leading].trim().is_empty() {
+        line_start
+    } else {
+        range.leading
+    };
+    let rest = &source[range.end..];
+    let mut end = if source[..range.end].ends_with('\n') {
+        // A Python block already ends past its last newline.
+        range.end
+    } else {
+        match rest.find('\n') {
+            Some(index) if rest[..index].trim().is_empty() => range.end + index + 1,
+            None if rest.trim().is_empty() => source.len(),
+            _ => range.end,
+        }
+    };
+    let whole_lines = start == line_start && (end == source.len() || source[..end].ends_with('\n'));
+    if whole_lines {
+        let previous_blank = start == 0
+            || source[..start - 1]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|line| line.trim().is_empty());
+        let next = &source[end..];
+        if previous_blank
+            && let Some(index) = next
+                .find('\n')
+                .filter(|index| next[..*index].trim().is_empty())
+        {
+            end += index + 1;
+        }
+    }
+    Some((start, end))
+}
+
 fn language_of(path: &str) -> Option<Language> {
     std::path::Path::new(path)
         .extension()

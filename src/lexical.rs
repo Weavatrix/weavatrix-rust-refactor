@@ -145,6 +145,34 @@ pub fn repository_occurrences(
         .unwrap_or_else(|| scan_files(root, &files, name, false))
 }
 
+/// `source` with every comment and every string literal's text blanked to spaces, newlines
+/// kept, so a substring search over it sees only program text.
+///
+/// Interpolated code (`${x}`, `f"{x}"`, `"{x}"` in a Rust format string) stays: it is code.
+/// Offsets and line numbers are unchanged, so a hit maps straight back to the source.
+#[must_use]
+pub fn code_only(path: &str, source: &str) -> String {
+    let regions = if matches!(language_of(path), Some(Language::Rust)) {
+        on_fresh_thread(|| regions_for(path, source, true))
+            .unwrap_or_else(|| regions_for(path, source, false))
+    } else {
+        regions_for(path, source, false)
+    };
+    let mut out = String::with_capacity(source.len());
+    for (offset, character) in source.char_indices() {
+        let blank = matches!(
+            region_at(&regions, offset),
+            Some(Kind::Text | Kind::Comment)
+        );
+        if blank && character != '\n' && character != '\r' {
+            out.extend(std::iter::repeat_n(' ', character.len_utf8()));
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
 /// Runs `work` on a scoped thread of its own and returns its result, or `None` if it panicked.
 ///
 /// `proc_macro2` (and so `syn`) keeps every lexed file in a thread-local source map that is

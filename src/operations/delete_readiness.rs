@@ -1,52 +1,90 @@
 //! Per-symbol deletion verdict.
 //!
 //! `safe: true` means a private symbol whose declaring file was read, whose file shows no
-//! dynamic or reflection load, and which has no incoming use edge. A public symbol stays unsafe
-//! because consumers outside this repository are invisible. The verdict stays `REVIEW_REQUIRED`:
-//! this operation never writes.
+//! dynamic or reflection load in its code, which no attribute or decorator binds to a runtime
+//! (`#[test]`, `@app.route`, `main`), which has no incoming use edge, and whose name occurs
+//! nowhere else in any indexed file — not in a macro argument, a format string, a callback
+//! position or a `getattr` string. Any of those the graph cannot explain makes the answer
+//! `UNPROVEN`. An exported symbol caps at `UNPROVEN`, because consumers outside this repository
+//! are invisible. The verdict stays `REVIEW_REQUIRED`: this operation never writes.
 
+use crate::declaration::{DeclarationRange, locate, removal_span};
 use crate::evidence::{Risk, declaring_file, read_source};
+use crate::operations::name_net::{Explained, NameNet, bare_name, binding};
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
 use weavatrix_rust::{EdgeKind, RepositoryState};
 
 const MAX_REFERENCES: usize = 200;
 
+// TODO(p0): split the verdict ladder into its own function.
+#[allow(clippy::too_many_lines)]
 pub(super) fn delete_readiness(state: &RepositoryState, arguments: &Value) -> Value {
     let Some(symbol) = arguments.get("symbol").and_then(Value::as_str) else {
         return crate::operations::invalid_args("delete_readiness", &["symbol"]);
     };
-    let Some(index) = resolve_symbol(state.graph(), symbol) else {
-        return json!({
-            "status": "NOT_FOUND",
-            "reason": "the selected symbol is not present in the active graph",
-            "symbol": symbol,
-        });
-    };
-    let Some(node) = state.graph().node_at(index) else {
-        return json!({
-            "status": "NOT_FOUND",
-            "reason": "the selected symbol is not present in the active graph",
-            "symbol": symbol,
-        });
+    let Some((index, node)) = resolve_symbol(state.graph(), symbol)
+        .and_then(|index| state.graph().node_at(index).map(|node| (index, node)))
+    else {
+        return crate::operations::not_found(state.graph(), symbol);
     };
 
     let file = declaring_file(node);
     let source = file
         .as_deref()
         .and_then(|path| read_source(state.root(), path));
+    let name = bare_name(&node.label);
+    let declaration = match (file.as_deref(), source.as_deref(), node.span.as_ref()) {
+        (Some(file), Some(source), Some(span)) => locate(source, file, name, span.start.line),
+        _ => None,
+    };
 
-    // Containment is structure, not use: a file containing a symbol is not a caller of it.
-    let known_references = state
+    // Containment and method membership are structure, not use: a file containing a symbol,
+    // or a type listing its method, is not a caller of it.
+    let use_edges = state
         .graph()
         .incoming_at(index)
-        .filter(|edge| edge.kind != EdgeKind::Contains)
+        .filter(|edge| !matches!(edge.kind, EdgeKind::Contains | EdgeKind::Method))
+        .collect::<Vec<_>>();
+    let known_references = use_edges
+        .iter()
         .take(MAX_REFERENCES)
         .map(|edge| known_reference(state, edge))
         .collect::<Vec<_>>();
 
-    let signals = Risk::assess(node, source.as_deref());
+    let code = match (file.as_deref(), source.as_deref()) {
+        (Some(file), Some(source)) => Some(crate::lexical::code_only(file, source)),
+        _ => None,
+    };
+    let signals = Risk::assess(node, code.as_deref());
     let blocking = signals.blocking();
+    let bound = match (source.as_deref(), declaration.as_ref()) {
+        (Some(source), Some(range)) => binding(name, &source[range.leading..range.start]),
+        _ => binding(name, ""),
+    };
+
+    let mut explained = Explained::new();
+    match (file.as_deref(), declaration.as_ref(), node.span.as_ref()) {
+        (Some(file), Some(range), _) => {
+            explained.range(file, range.leading, range.end);
+        }
+        (Some(file), None, Some(span)) => {
+            explained.line(file, span.start.line);
+        }
+        _ => {}
+    }
+    for edge in &use_edges {
+        if let Some(span) = edge.provenance.span.as_ref() {
+            explained.line(&span.file, span.start.line);
+        }
+    }
+    let net = NameNet::scan(state, name, &explained);
+    let exported = blocking.contains(&"EXTERNAL_CONSUMERS");
+    let local_blocking = blocking
+        .iter()
+        .copied()
+        .filter(|signal| *signal != "EXTERNAL_CONSUMERS")
+        .collect::<Vec<_>>();
 
     let (safe, confidence, reason) = if !known_references.is_empty() {
         (
@@ -57,13 +95,11 @@ pub(super) fn delete_readiness(state: &RepositoryState, arguments: &Value) -> Va
                 known_references.len()
             ),
         )
-    } else if blocking.is_empty() {
+    } else if let Some(bound) = bound {
         (
-            Value::from(true),
+            Value::from(false),
             "high",
-            "private symbol, declaring file read, no dynamic or reflection pattern, and no \
-             incoming use edge"
-                .to_owned(),
+            format!("not safe: {bound}; nothing in the repository calls it by name"),
         )
     } else if source.is_none() {
         (
@@ -74,11 +110,38 @@ pub(super) fn delete_readiness(state: &RepositoryState, arguments: &Value) -> Va
                 blocking.join(", ")
             ),
         )
+    } else if !net.is_clear() {
+        (
+            Value::from("UNPROVEN"),
+            "low",
+            format!(
+                "no graph edge targets it, but the name occurs where the graph cannot see: {}",
+                net.summary(name)
+            ),
+        )
+    } else if !local_blocking.is_empty() {
+        (
+            Value::from("UNPROVEN"),
+            "low",
+            format!(
+                "absence of references is not proven safe: {}",
+                local_blocking.join(", ")
+            ),
+        )
+    } else if exported {
+        (
+            Value::from("UNPROVEN"),
+            "medium",
+            "exported: no use inside this repository, but consumers outside it are invisible"
+                .to_owned(),
+        )
     } else {
         (
-            Value::from(false),
+            Value::from(true),
             "high",
-            format!("not safe: {}", blocking.join(", ")),
+            "private symbol, declaring file read, no dynamic or reflection pattern, no binding \
+             attribute, no incoming use edge, and the name occurs nowhere else in any indexed file"
+                .to_owned(),
         )
     };
 
@@ -91,7 +154,8 @@ pub(super) fn delete_readiness(state: &RepositoryState, arguments: &Value) -> Va
         "reason": reason,
         "knownReferences": known_references,
         "unknownDynamicUsages": signals.report(),
-        "deletion": deletion_span(node, file.as_deref()),
+        "unexplainedOccurrences": net.report(),
+        "deletion": deletion_span(node, file.as_deref(), source.as_deref(), declaration.as_ref()),
         "verdict": "REVIEW_REQUIRED",
     })
 }
@@ -120,7 +184,31 @@ fn known_reference(state: &RepositoryState, edge: &weavatrix_rust::Edge) -> Valu
     })
 }
 
-fn deletion_span(node: &weavatrix_graph::Node, file: Option<&str>) -> Value {
+/// The lines a deletion removes: attached attributes, decorators and docs through the proven
+/// end of the body. Falls back to the graph's span, flagged, when the end cannot be proven.
+fn deletion_span(
+    node: &weavatrix_graph::Node,
+    file: Option<&str>,
+    source: Option<&str>,
+    declaration: Option<&DeclarationRange>,
+) -> Value {
+    if let Some((source, (start, end))) = source
+        .zip(declaration)
+        .and_then(|(source, range)| removal_span(source, range).map(|span| (source, span)))
+    {
+        let line_of = |offset: usize| source[..offset].matches('\n').count() + 1;
+        let last = if end > start && source[..end].ends_with('\n') {
+            end - 1
+        } else {
+            end
+        };
+        return json!({
+            "file": file,
+            "startLine": line_of(start),
+            "endLine": line_of(last),
+            "includesAttachedTrivia": true,
+        });
+    }
     node.span.as_ref().map_or_else(
         || {
             json!({

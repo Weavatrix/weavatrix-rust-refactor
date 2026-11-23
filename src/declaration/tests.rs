@@ -1,7 +1,58 @@
-use super::{DeclarationRange, body_range, locate};
+use super::{DeclarationRange, body_range, locate, removal_span};
 
 fn located(source: &str, path: &str, name: &str, line: u32) -> DeclarationRange {
     locate(source, path, name, line).expect("declaration")
+}
+
+fn removed(source: &str, path: &str, name: &str, line: u32) -> String {
+    let range = located(source, path, name, line);
+    let (start, end) = removal_span(source, &range).expect("a proven span");
+    format!("{}{}", &source[..start], &source[end..])
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a deletion removes
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn removing_a_rust_test_takes_its_attribute_and_docs_and_one_blank_line() {
+    let source =
+        "fn keep() {}\n\n/// Docs.\n#[test]\nfn gone() {\n    assert!(true);\n}\n\nfn after() {}\n";
+    assert_eq!(
+        removed(source, "src/lib.rs", "gone", 5),
+        "fn keep() {}\n\nfn after() {}\n"
+    );
+}
+
+#[test]
+fn removing_an_indented_method_keeps_its_neighbours_parseable() {
+    let source = "impl A {\n    #[inline]\n    pub fn gone(&self) -> u32 {\n        1\n    }\n\n    fn keep(&self) {}\n}\n";
+    assert_eq!(
+        removed(source, "src/lib.rs", "gone", 3),
+        "impl A {\n\n    fn keep(&self) {}\n}\n"
+    );
+}
+
+#[test]
+fn removing_a_python_def_takes_its_whole_body_and_decorator() {
+    let source = "def keep():\n    return 0\n\n\n@cache\ndef gone(x):\n    y = x + 1\n    return y\n\n\ndef after():\n    return 2\n";
+    let after = removed(source, "pkg/m.py", "gone", 6);
+    assert!(
+        !after.contains("gone") && !after.contains("@cache") && !after.contains("y = x"),
+        "{after}"
+    );
+    assert!(after.contains("def keep():\n    return 0\n") && after.contains("def after():"));
+}
+
+#[test]
+fn an_unproven_end_is_not_removable() {
+    let range = DeclarationRange {
+        leading: 0,
+        start: 0,
+        end: 5,
+        end_proven: false,
+    };
+    assert_eq!(removal_span("fn a(\n", &range), None);
 }
 
 fn text<'source>(source: &'source str, range: &DeclarationRange) -> &'source str {
