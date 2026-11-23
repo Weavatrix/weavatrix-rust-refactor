@@ -40,7 +40,11 @@ pub(super) fn position(source: &str, offset: usize) -> Option<(u32, u32)> {
 }
 
 /// Absolute byte offset of a 1-based line and 1-based byte column.
+///
+/// `extract_duplicate` no longer edits call sites by line, so nothing here calls this; it stays
+/// for planners that locate by line and column.
 #[must_use]
+#[allow(dead_code)]
 pub(super) fn offset_at(source: &str, line: u32, column: u32) -> Option<usize> {
     let mut offset = 0_usize;
     for (index, row) in source.split('\n').enumerate() {
