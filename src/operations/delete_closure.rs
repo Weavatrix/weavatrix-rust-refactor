@@ -13,16 +13,47 @@
 //! deletes that file and the relative import statements that name it. A named import of a
 //! deleted symbol is removed in the same plan. A symbol with no source span is `NOT_A_SYMBOL`.
 //! The operation returns an edit plan. It does not write.
+//!
+//! Three checks stand between the walk and a plan:
+//!
+//! * every declaration is cut over its proven extent — attributes, decorators and docs through
+//!   the end of its body ([`extent`]). One whose end is not proven is never cut: a callee stays
+//!   in `kept` with the reason, and the selection or a referrer refuses the plan (`BLOCKED`);
+//! * every deleted name is looked up across the repository ([`review`]). A use the graph has no
+//!   edge for — a macro argument, a callback value, module-level code, a `getattr` string —
+//!   keeps a callee, and makes the selection `UNPROVEN` (or `BLOCKED` for a module-level use
+//!   edge or a program entry point). A callee a framework binds stays as well;
+//! * the cut files are parsed as the apply gate will parse them, and a plan that would not
+//!   parse is `BLOCKED` here, not at preview.
 
-use crate::coordinates::{slice_between, utf16_offset};
+mod extent;
+mod review;
+
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
+use extent::{Cut, Declared, Sources};
 use std::collections::{BTreeMap, BTreeSet};
-use weavatrix_graph::{Graph, NodeIndex, SourcePosition, SourceSpan};
+use weavatrix_graph::{Graph, NodeIndex, SourceSpan};
 use weavatrix_rust::{Edge, EdgeKind, NodeKind, RepositoryState};
 
 const MAX_CLOSURE: usize = 200;
+
+/// Why a symbol the walk reached stays, and the occurrences that kept it.
+#[derive(Clone)]
+struct Keep {
+    reason: String,
+    evidence: Option<Value>,
+}
+
+impl Keep {
+    fn because(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            evidence: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -96,10 +127,10 @@ pub(super) fn delete_closure(state: &RepositoryState, arguments: &Value) -> Valu
         Some(_) => return super::invalid_args("delete_closure", &["scope"]),
     };
     let Some(index) = resolve_symbol(state.graph(), symbol) else {
-        return super::not_found(state.graph(), symbol);
+        return not_found(state.graph(), symbol);
     };
     let Some(node) = state.graph().node_at(index) else {
-        return super::not_found(state.graph(), symbol);
+        return not_found(state.graph(), symbol);
     };
     if node.kind == NodeKind::Repository {
         return blocked(
@@ -135,116 +166,264 @@ pub(super) fn delete_closure(state: &RepositoryState, arguments: &Value) -> Valu
         seed: index,
         handlers,
     };
-    let mut closure = Closure::seed(index);
-    let seed_uses = classify(&walk, index, &closure.set);
+    let call = Call {
+        state,
+        walk: &walk,
+        scope,
+        label: node.label.as_str(),
+        kind: &node.kind,
+        source: source.as_deref(),
+    };
+    let mut vetoed: BTreeMap<NodeIndex, Keep> = BTreeMap::new();
+    let mut names = review::Names::default();
+    // Each pass keeps at least one more member, and a closure holds at most MAX_CLOSURE.
+    for _ in 0..=MAX_CLOSURE {
+        let (closure, kept) = match close_over(&call, &vetoed) {
+            Ok(found) => found,
+            Err(refusal) => return refusal,
+        };
+        match settle(&call, closure, &kept, &mut names) {
+            Settled::Answer(answer) => return answer,
+            Settled::Keep(more) => {
+                let before = vetoed.len();
+                vetoed.extend(more);
+                if vetoed.len() == before {
+                    break;
+                }
+            }
+        }
+    }
+    blocked(
+        graph,
+        scope,
+        call.label,
+        "the closure did not settle on what it may delete; narrow the selection. Nothing was planned.",
+        &[],
+    )
+}
+
+/// One `delete_closure` call: the repository, the walk, and the selection.
+struct Call<'a> {
+    state: &'a RepositoryState,
+    walk: &'a Walk<'a>,
+    scope: Scope,
+    label: &'a str,
+    kind: &'a NodeKind,
+    source: Option<&'a str>,
+}
+
+/// What one pass over the closure decided.
+enum Settled {
+    /// The answer to return: a plan or a refusal.
+    Answer(Value),
+    /// Members to keep; the walk runs again without them.
+    Keep(BTreeMap<NodeIndex, Keep>),
+}
+
+/// The closure the graph proves, leaving every vetoed symbol in `kept`.
+fn close_over(
+    call: &Call<'_>,
+    vetoed: &BTreeMap<NodeIndex, Keep>,
+) -> Result<(Closure, BTreeMap<NodeIndex, Keep>), Value> {
+    let walk = call.walk;
+    let (graph, scope, label) = (walk.graph, call.scope, call.label);
+    let mut closure = Closure::seed(walk.seed);
+    let seed_uses = classify(walk, walk.seed, &closure.set);
     if seed_uses.unresolved {
-        return blocked(
+        return Err(blocked(
             graph,
             scope,
-            node.label.as_str(),
+            label,
             "a use of this symbol has no source in the graph; exclusive mode will not guess",
             &[],
-        );
+        ));
     }
     if scope == Scope::Exclusive && !seed_uses.blocking.is_empty() {
-        return blocked(
+        return Err(blocked(
             graph,
             scope,
-            node.label.as_str(),
+            label,
             "another symbol still uses this selection; exclusive mode refuses so other contracts stay intact",
             &seed_uses.blocking,
-        );
+        ));
     }
     closure.sites.extend(seed_uses.absorbable);
     if scope == Scope::Connected {
         for outsider in &seed_uses.blocking {
             if closure.set.len() >= MAX_CLOSURE {
-                return too_large(scope, node.label.as_str());
+                return Err(too_large(scope, label));
             }
             closure.insert(outsider.source, "referrer");
         }
     }
-    if let Err(refusal) = attach_function_routes(
+    attach_function_routes(
         graph,
         &mut closure,
-        index,
-        &node.kind,
-        node.label.as_str(),
-        source.as_deref(),
+        walk.seed,
+        call.kind,
+        label,
+        call.source,
         scope,
-    ) {
-        return refusal;
-    }
-    let mut kept: BTreeMap<NodeIndex, &'static str> = BTreeMap::new();
-    if let Err(refusal) = grow(&walk, &mut closure, &mut kept, scope, node.label.as_str()) {
-        return refusal;
-    }
-    for index in contained_symbols(&walk, &closure) {
-        closure.insert(index, "contained");
-    }
-    finish(state, &walk, &closure, &kept, scope, node.label.as_str())
+    )?;
+    let mut kept = BTreeMap::new();
+    grow(walk, &mut closure, &mut kept, vetoed, scope, label)?;
+    Ok((closure, kept))
 }
 
-fn finish(
-    state: &RepositoryState,
-    walk: &Walk<'_>,
-    closure: &Closure,
-    kept: &BTreeMap<NodeIndex, &'static str>,
-    scope: Scope,
-    label: &str,
-) -> Value {
-    let spans = match concrete_spans(state, &deletion_spans(walk, closure)) {
-        Ok(spans) => spans,
-        Err(refusal) => return refusal,
+/// Cuts the closure, reviews what the graph cannot see, and gates the result on parsing.
+fn settle(
+    call: &Call<'_>,
+    mut closure: Closure,
+    kept: &BTreeMap<NodeIndex, Keep>,
+    names: &mut review::Names,
+) -> Settled {
+    let mut sources = Sources::default();
+    let measured = match measure(call, &closure, &mut sources) {
+        Ok(measured) => measured,
+        Err(settled) => return settled,
     };
-    if spans.iter().any(|span| damages_kept(walk, span, closure)) {
-        return blocked(
-            walk.graph,
-            scope,
-            label,
-            "the recorded range also covers a symbol this mode keeps, so nothing was planned",
-            &[],
-        );
+    for index in contained(call.walk, &closure, kept, &measured.members, &sources) {
+        closure.insert(index, "contained");
     }
-    let affected = if scope == Scope::Connected {
-        affected_uses(walk, closure)
-    } else {
-        Vec::new()
-    };
-    let extra =
-        super::delete_imports::statement_spans(state, &[], &removed_symbols(walk, closure), &spans);
-    let mut spans = spans;
-    spans.extend(extra);
-    spans.sort();
-    spans.dedup();
-    let spans = without_nested(&spans);
-    match plan_for(state, &spans) {
-        Ok(plan) if plan_files(&plan) == 0 => json!({
-            "status": "NO_CHANGE",
-            "reason": "the closure produced no edit",
-            "scope": scope_name(scope),
-            "symbol": label,
-        }),
-        Ok(plan) => json!({
-            "status": "PLANNED",
-            "scope": scope_name(scope),
-            "completeness": "PARTIAL",
-            "symbol": label,
-            "deleted": member_rows(walk, closure),
-            "kept": kept_rows(walk, kept),
-            "affected": outsider_rows(walk, &affected),
-            "plan": plan,
-            "warnings": ["GRAPH_PROVEN_USES_ONLY"],
-            "next": "apply with apply_edit_plan (preview -> confirm). Review kept and affected before confirming.",
-        }),
-        Err(refusal) => refusal,
+    let mut cuts = measured.members;
+    cuts.extend(measured.sites);
+    match import_cuts(call, &closure, &cuts, &mut sources) {
+        Ok(more) => cuts.extend(more),
+        Err(refusal) => return Settled::Answer(refusal),
     }
+    let cuts = extent::merged(cuts);
+    if let Some(refusal) = damaged(call, &closure, &cuts, &sources) {
+        return Settled::Answer(refusal);
+    }
+    let findings = review::review(
+        &review::Plan {
+            state: call.state,
+            walk: call.walk,
+            closure: &closure,
+            declared: &measured.declared,
+            cuts: &cuts,
+            sources: &sources,
+            scope: call.scope,
+            label: call.label,
+        },
+        names,
+    );
+    if let Some(refusal) = findings.refusal {
+        return Settled::Answer(refusal);
+    }
+    if !findings.vetoes.is_empty() {
+        return Settled::Keep(findings.vetoes);
+    }
+    if let Some(refusal) = gate(call.scope, call.label, &cuts, &sources) {
+        return Settled::Answer(refusal);
+    }
+    Settled::Answer(planned(call, &closure, kept, &cuts, &sources, findings))
+}
+
+/// Each member's cut, each declaration's proven extent, and the absorbed route sites.
+#[derive(Default)]
+struct Measured {
+    declared: BTreeMap<NodeIndex, Declared>,
+    /// Declarations and whole route statements: what a symbol inside goes with.
+    members: Vec<Cut>,
+    sites: Vec<Cut>,
+}
+
+fn measure(call: &Call<'_>, closure: &Closure, sources: &mut Sources) -> Result<Measured, Settled> {
+    let graph = call.walk.graph;
+    let mut measured = Measured::default();
+    let mut unproven = BTreeMap::new();
+    for member in &closure.order {
+        let Some(node) = graph.node_at(*member) else {
+            continue;
+        };
+        let Some(span) = node.span.as_ref() else {
+            continue;
+        };
+        let text = loaded(call, sources, &span.file).map_err(Settled::Answer)?;
+        if node.kind == NodeKind::Endpoint {
+            let cut = if span.start == span.end {
+                extent::statement(text, span)
+            } else {
+                extent::site(text, span)
+            };
+            let cut = cut.ok_or_else(|| Settled::Answer(super::stale_graph(&span.file)))?;
+            measured.members.push(cut);
+            continue;
+        }
+        match declaration(node, span, text) {
+            Ok(found) => {
+                measured.members.push(found.cut.clone());
+                measured.declared.insert(*member, found);
+            }
+            Err(reason) => match closure.roles.get(member).copied() {
+                Some("callee" | "handler") => {
+                    unproven.insert(*member, Keep::because(reason));
+                }
+                _ => {
+                    return Err(Settled::Answer(blocked(
+                        graph,
+                        call.scope,
+                        call.label,
+                        &format!("{reason}. Nothing was planned."),
+                        &[],
+                    )));
+                }
+            },
+        }
+    }
+    if !unproven.is_empty() {
+        return Err(Settled::Keep(unproven));
+    }
+    for site in &closure.sites {
+        let text = loaded(call, sources, &site.file).map_err(Settled::Answer)?;
+        let cut = extent::site(text, site)
+            .ok_or_else(|| Settled::Answer(super::stale_graph(&site.file)))?;
+        measured.sites.push(cut);
+    }
+    Ok(measured)
+}
+
+fn loaded<'s>(call: &Call<'_>, sources: &'s mut Sources, file: &str) -> Result<&'s str, Value> {
+    if !sources.load(call.state.root(), file) {
+        return Err(source_unavailable(file));
+    }
+    sources.text(file).ok_or_else(|| source_unavailable(file))
+}
+
+fn source_unavailable(file: &str) -> Value {
+    json!({
+        "status": "SOURCE_UNAVAILABLE",
+        "reason": format!("{file} could not be read, so no deletion was planned"),
+    })
+}
+
+/// The proven extent of a declaration member, or why there is none.
+fn declaration(
+    node: &weavatrix_graph::Node,
+    span: &SourceSpan,
+    text: &str,
+) -> Result<Declared, String> {
+    if !is_declaration(&node.kind) {
+        return Err(format!(
+            "`{}` is a {} and not a declaration this tool can cut",
+            node.label,
+            node.kind.as_str()
+        ));
+    }
+    extent::declaration(
+        text,
+        &span.file,
+        super::name_net::bare_name(&node.label),
+        span,
+    )
 }
 
 fn grow(
     walk: &Walk<'_>,
     closure: &mut Closure,
-    kept: &mut BTreeMap<NodeIndex, &'static str>,
+    kept: &mut BTreeMap<NodeIndex, Keep>,
+    vetoed: &BTreeMap<NodeIndex, Keep>,
     scope: Scope,
     label: &str,
 ) -> Result<(), Value> {
@@ -254,6 +433,10 @@ fn grow(
         for index in snapshot {
             for target in candidates(walk, index) {
                 if closure.set.contains(&target) {
+                    continue;
+                }
+                if let Some(keep) = vetoed.get(&target) {
+                    kept.entry(target).or_insert_with(|| keep.clone());
                     continue;
                 }
                 let uses = classify(walk, target, &closure.set);
@@ -267,7 +450,8 @@ fn grow(
                         grew = true;
                         continue;
                     }
-                    kept.entry(target).or_insert("used outside the closure");
+                    kept.entry(target)
+                        .or_insert_with(|| Keep::because("used outside the closure"));
                     continue;
                 }
                 if closure.set.len() >= MAX_CLOSURE {
@@ -852,88 +1036,226 @@ fn exclusive_end_line(span: &SourceSpan) -> u32 {
     }
 }
 
-fn contained_symbols(walk: &Walk<'_>, closure: &Closure) -> Vec<NodeIndex> {
-    let mut found = Vec::new();
-    for node in walk.graph.nodes() {
-        if is_container(&node.kind) {
-            continue;
-        }
-        let Some(index) = walk.graph.node_index(node.id.as_str()) else {
-            continue;
-        };
-        if closure.set.contains(&index) {
-            continue;
-        }
-        let Some(span) = node.span.as_ref() else {
-            continue;
-        };
-        if closure.order.iter().any(|selected| {
-            walk.graph
-                .node_at(*selected)
-                .and_then(|node| node.span.as_ref())
-                .is_some_and(|outer| span_contains(outer, span))
-        }) {
-            found.push(index);
-        }
-    }
-    found
-}
-
-fn deletion_spans(walk: &Walk<'_>, closure: &Closure) -> Vec<SourceSpan> {
-    let mut spans = Vec::new();
-    for index in &closure.order {
-        if let Some(span) = walk
-            .graph
-            .node_at(*index)
-            .and_then(|node| node.span.clone())
-        {
-            spans.push(span);
-        }
-    }
-    spans.extend(closure.sites.iter().cloned());
-    spans.sort();
-    spans.dedup();
-    without_nested(&spans)
-}
-
-fn without_nested(spans: &[SourceSpan]) -> Vec<SourceSpan> {
-    spans
+/// Symbols declared inside a declaration or route statement the plan cuts — a method of a
+/// deleted class, a nested function, an inline handler's helper — that the walk did not reach.
+/// They go with it. A symbol the walk keeps is not taken; [`damaged`] then refuses the cut that
+/// would remove it.
+fn contained(
+    walk: &Walk<'_>,
+    closure: &Closure,
+    kept: &BTreeMap<NodeIndex, Keep>,
+    members: &[Cut],
+    sources: &Sources,
+) -> Vec<NodeIndex> {
+    walk.graph
+        .nodes()
         .iter()
-        .enumerate()
-        .filter(|(index, span)| {
-            !spans
+        .filter_map(|node| {
+            if is_container(&node.kind) {
+                return None;
+            }
+            let index = walk.graph.node_index(node.id.as_str())?;
+            if closure.set.contains(&index) || kept.contains_key(&index) {
+                return None;
+            }
+            let (file, start, end) = located(node, sources)?;
+            members
                 .iter()
-                .enumerate()
-                .any(|(other, candidate)| other != *index && span_contains(candidate, span))
+                .any(|cut| cut.file == file && cut.start <= start && end <= cut.end)
+                .then_some(index)
         })
-        .map(|(_, span)| span.clone())
         .collect()
 }
 
-fn damages_kept(walk: &Walk<'_>, span: &SourceSpan, closure: &Closure) -> bool {
-    walk.graph.nodes().iter().any(|node| {
+/// A node's graph span in bytes, when its file is one the plan read.
+fn located<'n>(
+    node: &'n weavatrix_graph::Node,
+    sources: &Sources,
+) -> Option<(&'n str, usize, usize)> {
+    let span = node.span.as_ref()?;
+    let text = sources.text(&span.file)?;
+    let start = extent::byte_at(text, span.start)?;
+    let end = extent::byte_at(text, span.end)?.max(start);
+    Some((span.file.as_str(), start, end))
+}
+
+/// A cut that reaches into a symbol the plan keeps, without lying wholly inside it.
+fn damaged(call: &Call<'_>, closure: &Closure, cuts: &[Cut], sources: &Sources) -> Option<Value> {
+    let graph = call.walk.graph;
+    for node in graph.nodes() {
         if is_container(&node.kind) {
-            return false;
+            continue;
         }
-        let Some(index) = walk.graph.node_index(node.id.as_str()) else {
-            return false;
+        let Some(index) = graph.node_index(node.id.as_str()) else {
+            continue;
         };
         if closure.set.contains(&index) {
-            return false;
+            continue;
         }
-        let Some(other) = node.span.as_ref() else {
-            return false;
+        let Some((file, start, end)) = located(node, sources) else {
+            continue;
         };
-        if closure.order.iter().any(|selected| {
-            walk.graph
-                .node_at(*selected)
-                .and_then(|node| node.span.as_ref())
-                .is_some_and(|outer| span_contains(outer, other))
-        }) {
-            return false;
+        let hit = cuts
+            .iter()
+            .any(|cut| cut.overlaps(file, start, end) && !(start <= cut.start && cut.end <= end));
+        if hit {
+            let span = node.span.as_ref();
+            return Some(blocked(
+                graph,
+                call.scope,
+                call.label,
+                "a deleted range also covers a symbol this plan keeps, so nothing was planned",
+                &[Outsider {
+                    source: index,
+                    relation: "overlaps".to_owned(),
+                    file: span.map(|span| span.file.clone()),
+                    line: span.map(|span| span.start.line),
+                }],
+            ));
         }
-        spans_overlap(span, other) && !span_contains(other, span)
+    }
+    None
+}
+
+/// Named imports of deleted symbols, as cuts.
+fn import_cuts(
+    call: &Call<'_>,
+    closure: &Closure,
+    cuts: &[Cut],
+    sources: &mut Sources,
+) -> Result<Vec<Cut>, Value> {
+    let occupied = cuts
+        .iter()
+        .filter_map(|cut| extent::span_of(sources.text(&cut.file)?, cut))
+        .collect::<Vec<_>>();
+    let spans = super::delete_imports::statement_spans(
+        call.state,
+        &[],
+        &removed_symbols(call.walk, closure),
+        &occupied,
+    );
+    spans_to_cuts(call.state, &spans, sources)
+}
+
+fn spans_to_cuts(
+    state: &RepositoryState,
+    spans: &[SourceSpan],
+    sources: &mut Sources,
+) -> Result<Vec<Cut>, Value> {
+    let mut found = Vec::with_capacity(spans.len());
+    for span in spans {
+        if !sources.load(state.root(), &span.file) {
+            return Err(source_unavailable(&span.file));
+        }
+        let cut = sources
+            .text(&span.file)
+            .and_then(|text| extent::cut_of(text, span))
+            .ok_or_else(|| super::stale_graph(&span.file))?;
+        found.push(cut);
+    }
+    Ok(found)
+}
+
+/// The refusal the apply gate would give, given here instead of after a preview round trip.
+fn gate(scope: Scope, label: &str, cuts: &[Cut], sources: &Sources) -> Option<Value> {
+    let files = cuts
+        .iter()
+        .map(|cut| cut.file.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut regressions = Vec::new();
+    for file in files {
+        let Some(text) = sources.text(file) else {
+            return Some(source_unavailable(file));
+        };
+        let Some(after) = extent::without(text, file, cuts) else {
+            return Some(super::stale_graph(file));
+        };
+        if let Some(found) = super::syntax_gate::regression(file, text, &after) {
+            regressions.push(json!({
+                "path": file,
+                "message": found.get("message").and_then(Value::as_str).unwrap_or_default(),
+            }));
+        }
+    }
+    let first = regressions.first()?;
+    Some(json!({
+        "status": "BLOCKED",
+        "scope": scope_name(scope),
+        "symbol": label,
+        "reason": format!(
+            "the deletion would leave {} that does not parse ({}: {}); nothing was planned",
+            if regressions.len() == 1 { "a file" } else { "files" },
+            first.get("path").and_then(Value::as_str).unwrap_or_default(),
+            first.get("message").and_then(Value::as_str).unwrap_or_default(),
+        ),
+        "syntaxRegressions": regressions,
+        "outsiders": [],
+    }))
+}
+
+fn planned(
+    call: &Call<'_>,
+    closure: &Closure,
+    kept: &BTreeMap<NodeIndex, Keep>,
+    cuts: &[Cut],
+    sources: &Sources,
+    findings: review::Findings,
+) -> Value {
+    let plan = match plan_of(cuts, sources) {
+        Ok(plan) => plan,
+        Err(refusal) => return refusal,
+    };
+    if plan_files(&plan) == 0 {
+        return json!({
+            "status": "NO_CHANGE",
+            "reason": "the closure produced no edit",
+            "scope": scope_name(call.scope),
+            "symbol": call.label,
+        });
+    }
+    let mut affected = if call.scope == Scope::Connected {
+        affected_uses(call.walk, closure)
+    } else {
+        Vec::new()
+    };
+    affected.extend(findings.affected);
+    json!({
+        "status": "PLANNED",
+        "scope": scope_name(call.scope),
+        "completeness": "PARTIAL",
+        "symbol": call.label,
+        "deleted": member_rows(call.walk, closure),
+        "kept": kept_rows(call.walk, kept),
+        "affected": outsider_rows(call.walk, &affected),
+        "unexplainedOccurrences": findings.notes,
+        "plan": plan,
+        "warnings": ["GRAPH_PROVEN_USES_ONLY", "NAME_OCCURRENCES_CHECKED"],
+        "next": "apply with apply_edit_plan (preview -> confirm). Review kept, affected and unexplainedOccurrences before confirming.",
     })
+}
+
+fn plan_of(cuts: &[Cut], sources: &Sources) -> Result<Value, Value> {
+    plan_into(PlanBuilder::new("delete_closure"), cuts, sources).map(PlanBuilder::build)
+}
+
+fn plan_into(
+    mut builder: PlanBuilder,
+    cuts: &[Cut],
+    sources: &Sources,
+) -> Result<PlanBuilder, Value> {
+    for cut in cuts {
+        let Some(text) = sources.text(&cut.file) else {
+            return Err(source_unavailable(&cut.file));
+        };
+        let Some((start_line, start_char, end_line, end_char, before)) = extent::edit_of(text, cut)
+        else {
+            return Err(super::stale_graph(&cut.file));
+        };
+        builder = builder.file(&cut.file, &sha256_of(text)).edit(
+            start_line, start_char, end_line, end_char, before, "", "RESOLVED",
+        );
+    }
+    Ok(builder)
 }
 
 fn affected_uses(walk: &Walk<'_>, closure: &Closure) -> Vec<Outsider> {
@@ -947,116 +1269,6 @@ fn affected_uses(walk: &Walk<'_>, closure: &Closure) -> Vec<Outsider> {
         }
     }
     rows
-}
-
-struct DraftEdit {
-    start_line: u32,
-    start_char: u32,
-    end_line: u32,
-    end_char: u32,
-    before: String,
-}
-
-/// A point span is the line the extractor marked and not a range. The route text is that line.
-///
-/// A function span often ends on the line of its closing brace without including that brace.
-/// Extending across brace-only lines keeps the deletion from leaving a stray `}`.
-fn concrete_spans(state: &RepositoryState, spans: &[SourceSpan]) -> Result<Vec<SourceSpan>, Value> {
-    let mut concrete = Vec::with_capacity(spans.len());
-    for span in spans {
-        let Some(text) = crate::evidence::read_source(state.root(), &span.file) else {
-            return Err(json!({
-                "status": "SOURCE_UNAVAILABLE",
-                "reason": format!("{} could not be read, so no deletion was planned", span.file),
-            }));
-        };
-        let widened = if span.start == span.end {
-            let Some(line) = line_span(span, &text) else {
-                return Err(super::stale_graph(&span.file));
-            };
-            line
-        } else {
-            span.clone()
-        };
-        concrete.push(cover_closers(&widened, &text));
-    }
-    Ok(without_nested(&concrete))
-}
-
-fn cover_closers(span: &SourceSpan, text: &str) -> SourceSpan {
-    let Some(before) = slice_between(
-        text,
-        (span.start.line, span.start.column),
-        (span.end.line, span.end.column),
-    ) else {
-        return span.clone();
-    };
-    let mut debt = brace_debt(&before);
-    if debt <= 0 {
-        return span.clone();
-    }
-    let mut line_no = span.end.line;
-    let mut column = span.end.column;
-    let mut advanced = false;
-    while debt > 0 {
-        let Some(line) = nth_line(text, line_no) else {
-            break;
-        };
-        let Some(rest) = byte_tail(line, column) else {
-            break;
-        };
-        let Some(closers) = closer_count(rest) else {
-            break;
-        };
-        debt -= closers;
-        advanced = true;
-        if nth_line(text, line_no.saturating_add(1)).is_some() {
-            line_no = line_no.saturating_add(1);
-            column = 1;
-        } else {
-            column = u32::try_from(line.len())
-                .unwrap_or(u32::MAX)
-                .saturating_add(1);
-            break;
-        }
-    }
-    if !advanced {
-        return span.clone();
-    }
-    SourceSpan::new(
-        span.file.clone(),
-        span.start,
-        SourcePosition::new(line_no, column),
-    )
-}
-
-fn brace_debt(text: &str) -> i32 {
-    let mut debt = 0_i32;
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '{' => debt += 1,
-            '}' => debt -= 1,
-            '/' if chars.peek() == Some(&'/') => {
-                chars.next();
-                while chars.peek().is_some_and(|next| *next != '\n') {
-                    chars.next();
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                while let Some(current) = chars.next() {
-                    if current == '*' && chars.peek() == Some(&'/') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            '"' | '\'' | '`' => skip_quoted(&mut chars, character),
-            _ => {}
-        }
-    }
-    debt
 }
 
 fn skip_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) {
@@ -1076,78 +1288,6 @@ fn skip_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char
     }
 }
 
-/// A closer line may carry a trailing `//` or `/* */` comment. `#` stays, so a Rust attribute
-/// is not treated as a comment.
-fn closer_body(rest: &str) -> String {
-    let mut body = String::new();
-    let mut chars = rest.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '/' && chars.peek() == Some(&'/') {
-            break;
-        }
-        if character == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            while let Some(current) = chars.next() {
-                if current == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    break;
-                }
-            }
-            continue;
-        }
-        body.push(character);
-    }
-    body
-}
-
-fn byte_tail(line: &str, column: u32) -> Option<&str> {
-    let offset = usize::try_from(column.saturating_sub(1)).ok()?;
-    if offset > line.len() || !line.is_char_boundary(offset) {
-        return None;
-    }
-    Some(&line[offset..])
-}
-
-fn closer_count(rest: &str) -> Option<i32> {
-    let body = closer_body(rest);
-    let trimmed = body.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .chars()
-            .all(|character| character == '}' || character == ';')
-    {
-        return None;
-    }
-    let count = trimmed
-        .chars()
-        .filter(|character| *character == '}')
-        .count();
-    i32::try_from(count).ok().filter(|count| *count > 0)
-}
-
-fn line_span(span: &SourceSpan, text: &str) -> Option<SourceSpan> {
-    let index = usize::try_from(span.start.line.saturating_sub(1)).ok()?;
-    let mut lines = text.split('\n');
-    let line = lines.nth(index)?;
-    let body = line.strip_suffix('\r').unwrap_or(line);
-    if body.trim().is_empty() {
-        return None;
-    }
-    let end = if lines.next().is_some() {
-        SourcePosition::new(span.start.line.saturating_add(1), 1)
-    } else {
-        SourcePosition::new(
-            span.start.line,
-            u32::try_from(body.len()).ok()?.saturating_add(1),
-        )
-    };
-    Some(SourceSpan::new(
-        span.file.clone(),
-        SourcePosition::new(span.start.line, 1),
-        end,
-    ))
-}
-
 fn removed_symbols(
     walk: &Walk<'_>,
     closure: &Closure,
@@ -1165,80 +1305,6 @@ fn removed_symbols(
             (!name.is_empty()).then_some(super::delete_imports::RemovedSymbol { name, file })
         })
         .collect()
-}
-
-fn plan_for(state: &RepositoryState, spans: &[SourceSpan]) -> Result<Value, Value> {
-    Ok(span_edits(PlanBuilder::new("delete_closure"), state, spans)?.build())
-}
-
-fn span_edits(
-    mut builder: PlanBuilder,
-    state: &RepositoryState,
-    spans: &[SourceSpan],
-) -> Result<PlanBuilder, Value> {
-    let mut texts: BTreeMap<String, String> = BTreeMap::new();
-    for span in spans {
-        if texts.contains_key(span.file.as_str()) {
-            continue;
-        }
-        let Some(text) = crate::evidence::read_source(state.root(), &span.file) else {
-            return Err(json!({
-                "status": "SOURCE_UNAVAILABLE",
-                "reason": format!("{} could not be read, so no deletion was planned", span.file),
-            }));
-        };
-        texts.insert(span.file.clone(), text);
-    }
-    let mut grouped: BTreeMap<String, Vec<DraftEdit>> = BTreeMap::new();
-    for span in spans {
-        let Some(text) = texts.get(span.file.as_str()) else {
-            return Err(super::stale_graph(&span.file));
-        };
-        let Some(before) = slice_between(
-            text,
-            (span.start.line, span.start.column),
-            (span.end.line, span.end.column),
-        ) else {
-            return Err(super::stale_graph(&span.file));
-        };
-        if before.is_empty() {
-            return Err(super::stale_graph(&span.file));
-        }
-        let (Ok(start_char), Ok(end_char)) = (
-            utf16_offset(text, span.start.line, span.start.column),
-            utf16_offset(text, span.end.line, span.end.column),
-        ) else {
-            return Err(super::stale_graph(&span.file));
-        };
-        grouped
-            .entry(span.file.clone())
-            .or_default()
-            .push(DraftEdit {
-                start_line: span.start.line,
-                start_char,
-                end_line: span.end.line,
-                end_char,
-                before,
-            });
-    }
-    for (path, edits) in grouped {
-        let Some(text) = texts.get(&path) else {
-            return Err(super::stale_graph(&path));
-        };
-        builder = builder.file(&path, &sha256_of(text));
-        for edit in edits {
-            builder = builder.edit(
-                edit.start_line,
-                edit.start_char,
-                edit.end_line,
-                edit.end_char,
-                edit.before,
-                "",
-                "RESOLVED",
-            );
-        }
-    }
-    Ok(builder)
 }
 
 fn plan_files(plan: &Value) -> usize {
@@ -1266,18 +1332,22 @@ fn member_rows(walk: &Walk<'_>, closure: &Closure) -> Vec<Value> {
         .collect()
 }
 
-fn kept_rows(walk: &Walk<'_>, kept: &BTreeMap<NodeIndex, &'static str>) -> Vec<Value> {
+fn kept_rows(walk: &Walk<'_>, kept: &BTreeMap<NodeIndex, Keep>) -> Vec<Value> {
     kept.iter()
-        .filter_map(|(index, reason)| {
+        .filter_map(|(index, keep)| {
             let node = walk.graph.node_at(*index)?;
-            Some(json!({
+            let mut row = json!({
                 "id": node.id.as_str(),
                 "symbol": node.label.as_str(),
                 "kind": node.kind.as_str(),
-                "reason": reason,
+                "reason": keep.reason.as_str(),
                 "file": node.span.as_ref().map(|span| span.file.as_str()),
                 "line": node.span.as_ref().map(|span| span.start.line),
-            }))
+            });
+            if let (Some(evidence), Some(object)) = (keep.evidence.as_ref(), row.as_object_mut()) {
+                object.insert("unexplainedOccurrences".to_owned(), evidence.clone());
+            }
+            Some(row)
         })
         .collect()
 }
@@ -1338,7 +1408,15 @@ fn delete_contained_files(state: &RepositoryState, label: &str, scope: Scope) ->
         builder = builder.delete_path(path, &sha256_of(&text));
     }
     let imports = super::delete_imports::statement_spans(state, &paths, &[], &[]);
-    builder = match span_edits(builder, state, &imports) {
+    let mut sources = Sources::default();
+    let cuts = match spans_to_cuts(state, &imports, &mut sources) {
+        Ok(cuts) => extent::merged(cuts),
+        Err(refusal) => return refusal,
+    };
+    if let Some(refusal) = gate(scope, label, &cuts, &sources) {
+        return refusal;
+    }
+    builder = match plan_into(builder, &cuts, &sources) {
         Ok(builder) => builder,
         Err(refusal) => return refusal,
     };
@@ -1528,9 +1606,60 @@ const fn is_handler_kind(kind: &NodeKind) -> bool {
     matches!(kind, NodeKind::Function | NodeKind::Method)
 }
 
+/// Kinds whose source is a declaration [`crate::declaration::locate`] can bound.
+const fn is_declaration(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Function
+            | NodeKind::Method
+            | NodeKind::Struct
+            | NodeKind::Enum
+            | NodeKind::Trait
+            | NodeKind::TypeAlias
+            | NodeKind::Constant
+            | NodeKind::Static
+    )
+}
+
 const fn scope_name(scope: Scope) -> &'static str {
     match scope {
         Scope::Exclusive => "exclusive",
         Scope::Connected => "connected",
     }
+}
+
+/// `NOT_FOUND` with the resolver's candidates, and — for a bare route path such as `/health`,
+/// which names no symbol — the endpoints that serve that path.
+fn not_found(graph: &Graph, symbol: &str) -> Value {
+    let mut answer = super::not_found(graph, symbol);
+    let counted = answer
+        .get("candidateCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if counted > 0 || !symbol.starts_with('/') {
+        return answer;
+    }
+    let routes = graph
+        .nodes()
+        .iter()
+        .filter(|node| {
+            node.kind == NodeKind::Endpoint
+                && node
+                    .label
+                    .split_once(' ')
+                    .is_some_and(|(_, path)| path == symbol)
+        })
+        .map(|node| Value::from(node.id.as_str()))
+        .collect::<Vec<_>>();
+    if routes.is_empty() {
+        return answer;
+    }
+    answer["reason"] = Value::from(
+        "a bare path names no symbol; the endpoints below serve it. Pass one of their ids, or \
+         its METHOD /path label",
+    );
+    answer["candidateCount"] = Value::from(routes.len());
+    answer["truncated"] = Value::from(false);
+    answer["candidates"] = Value::Array(routes);
+    answer
 }
