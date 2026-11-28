@@ -15,12 +15,15 @@
 //! no input can keep a scan spinning.
 //!
 //! Reported rather than removed: a binding that can be used without its name appearing (a
-//! CamelCase Rust import can be a trait, `use Trait as _`, a JS default or namespace import, a
-//! bare Python import, a Go blank or dot import, a glob), one visible outside the file (`pub
-//! use`, a private Rust import a child module can reach, a Python name another module may import
-//! from here, a C# `global using`, a using-declaration in a C++ header), headers and namespace
-//! directives. Rust use items are read in [`super::rust_imports`]; Kotlin, which this parser
-//! crate does not tokenize, is read from the line.
+//! CamelCase Rust import can be a trait, `use Trait as _`, a Rust path spelled in an attribute
+//! string, a JS default or namespace import, a bare Python import or a submodule imported from
+//! its package, a Go blank or dot import or a package whose name its path does not give, a
+//! Kotlin operator convention, a C++ `using enum` or operator, a glob), one visible outside the
+//! file (`pub use`, a private Rust import a child module can reach, a Python name another module
+//! imports from here, a C# `global using`, a using-declaration in a C++ header), one a comment
+//! keeps on purpose (`# noqa`), headers and namespace directives. Rust use items are read in
+//! [`super::rust_imports`]; Kotlin, which this parser crate does not tokenize, is read from the
+//! line. Each file is lexed once ([`crate::lexical::Classified`]) however many names it imports.
 
 use crate::coordinates::utf16_offset;
 use crate::evidence::read_source;
@@ -43,8 +46,10 @@ const NO_SHAPE: &str = "every listed binding is unused, but the statement has no
      reader can remove them from, so it was left in place";
 const NOT_REREAD: &str = "the rewritten statement did not read back as the same import minus \
      the removed bindings, so it was left in place";
-const FILE_NOT_REREAD: &str = "the file did not read back with the expected imports after this \
-     rewrite, so it was left in place";
+pub(super) const FILE_NOT_REREAD: &str = "the file did not read back with the expected imports \
+     after this rewrite, so it was left in place";
+const GATE_REFUSED: &str = "the syntax check refuses the file after this rewrite (removing the \
+     statement would leave, say, an empty block), so it was left in place";
 const UNPLACEABLE: &str = "the rewrite could not be placed exactly in the file, so it was left \
      in place";
 const COMBINED: &str = "each rewrite reads back on its own, but together they do not, so \
@@ -82,6 +87,8 @@ pub(super) struct Import {
     pub(super) unnamed: Vec<Unnamed>,
     /// Why the statement is left alone: the reader did not understand all of it.
     pub(super) skip: Option<String>,
+    /// The module a Python `from ... import` reads, leading dots included.
+    pub(super) module: Option<String>,
 }
 
 impl Import {
@@ -93,6 +100,7 @@ impl Import {
             braces: None,
             unnamed: Vec::new(),
             skip: None,
+            module: None,
         }
     }
 
@@ -318,8 +326,12 @@ fn token_outcome(
         .flat_map(Import::labels)
         .collect::<Vec<_>>();
     settle(path, source, &mut outcome, |after, applied| {
-        if super::syntax_gate::regression(path, source, after).is_some() {
-            return false;
+        if let Some(refusal) = super::syntax_gate::regression(path, source, after) {
+            let message = refusal
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the file does not pass it");
+            return Some(format!("{GATE_REFUSED}: {message}"));
         }
         let mut fuel = Fuel::for_input(after.len());
         let reread = reader.read(path, after, &mut fuel);
@@ -328,7 +340,8 @@ fn token_outcome(
             .filter(|statement| statement.skip.is_none())
             .flat_map(Import::labels)
             .collect::<Vec<_>>();
-        !fuel.exhausted() && same_names(got, &original, applied)
+        (fuel.exhausted() || !same_names(got, &original, applied))
+            .then(|| FILE_NOT_REREAD.to_owned())
     })?;
     Ok(outcome)
 }
@@ -352,10 +365,11 @@ fn judge_statement(
     let line = line_at(source, statement.start);
     let mut drop = Vec::with_capacity(statement.named.len());
     for binding in &statement.named {
-        let seen = usage.seen(&binding.local);
-        let hold = binding.hold.or_else(|| {
+        let (name, reader_hold) = usage.judged(binding);
+        let seen = usage.seen(&name);
+        let hold = reader_hold.or_else(|| {
             (!seen.code)
-                .then(|| usage.hold(&binding.local, seen))
+                .then(|| usage.hold(statement, &name, seen))
                 .flatten()
         });
         let always = hold.is_some_and(import_syntax::always_reported);
@@ -567,14 +581,15 @@ pub(super) fn own_lines(
 
 /// Keeps the rewrites that read back, alone and together, and records why the rest were dropped.
 ///
-/// `check(after, applied)` says whether the file with `applied` rewritten reads back as it
-/// should. A rewrite that cannot be placed or overlaps another is dropped first; when the set
-/// fails, each rewrite is tried on its own and only the ones that pass are kept.
+/// `check(after, applied)` gives the reason the file with `applied` rewritten does not read back
+/// as it should, or `None` when it does. A rewrite that cannot be placed or overlaps another is
+/// dropped first; when the set fails, each rewrite is tried on its own and only the ones that
+/// pass are kept, each failure skipped with its own reason.
 pub(super) fn settle(
     path: &str,
     source: &str,
     outcome: &mut Outcome,
-    check: impl Fn(&str, &[&Rewrite]) -> bool,
+    check: impl Fn(&str, &[&Rewrite]) -> Option<String>,
 ) -> Result<(), Value> {
     let mut rewrites = std::mem::take(&mut outcome.rewrites);
     rewrites.sort_by_key(|rewrite| rewrite.start);
@@ -589,19 +604,26 @@ pub(super) fn settle(
                 .push(skipped_entry(source, rewrite.start, UNPLACEABLE));
         }
     }
-    let passes = |set: &[&Rewrite]| apply_all(source, set).is_some_and(|after| check(&after, set));
-    if placed.is_empty() || passes(&placed.iter().collect::<Vec<_>>()) {
+    let failure = |set: &[&Rewrite]| match apply_all(source, set) {
+        Some(after) => check(&after, set),
+        None => Some(UNPLACEABLE.to_owned()),
+    };
+    if placed.is_empty() || failure(&placed.iter().collect::<Vec<_>>()).is_none() {
         outcome.rewrites = placed;
         return Ok(());
     }
-    let (good, bad): (Vec<Rewrite>, Vec<Rewrite>) =
-        placed.into_iter().partition(|rewrite| passes(&[rewrite]));
-    for rewrite in &bad {
-        outcome
-            .skipped
-            .push(skipped_entry(source, rewrite.start, FILE_NOT_REREAD));
+    let mut good = Vec::new();
+    for rewrite in placed {
+        match failure(&[&rewrite]) {
+            None => good.push(rewrite),
+            Some(reason) => {
+                outcome
+                    .skipped
+                    .push(skipped_entry(source, rewrite.start, &reason));
+            }
+        }
     }
-    if !good.is_empty() && !passes(&good.iter().collect::<Vec<_>>()) {
+    if !good.is_empty() && failure(&good.iter().collect::<Vec<_>>()).is_some() {
         return Err(blocked(path, COMBINED));
     }
     outcome.rewrites = good;
@@ -692,8 +714,9 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
             "every binding is used in its scope".to_owned()
         } else {
             format!(
-                "no binding is provably unused: {} binding(s) could not be judged by name (see \
-                 uncertain) and {} statement(s) were left as they are (see skipped)",
+                "no import was removed: {} binding(s) could not be judged by name (see \
+                 uncertain) and {} statement(s) were left in place (see skipped); each entry \
+                 gives its reason",
                 outcome.uncertain.len(),
                 outcome.skipped.len()
             )
@@ -737,9 +760,10 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
         "plan": builder.build(),
         "warnings": ["OCCURRENCE_COUNTED_WITHIN_FILE"],
         "next": "apply with apply_edit_plan (preview -> confirm). A removed binding has no code \
-                 occurrence in its scope, and each rewritten statement was read back; macro \
-                 expansions defined in other files are not seen, so build or test after \
-                 applying. Sorting is left to the formatter.",
+                 occurrence in its scope, in a path through it or in the child modules that \
+                 can reach it, and each rewritten statement was read back; macro expansions \
+                 defined in other files are not seen, so build or test after applying. Sorting \
+                 is left to the formatter.",
     })
 }
 
@@ -770,7 +794,7 @@ mod tests {
         };
         // The file reads back wrong whenever `bb` is cut.
         settle("a.py", source, &mut outcome, |after, _| {
-            after.contains("bb")
+            (!after.contains("bb")).then(|| "bb is gone".to_owned())
         })
         .expect("the good rewrites stand");
         let kept = outcome
@@ -780,6 +804,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(kept, vec!["aa", "cc"]);
         assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(
+            outcome.skipped[0]
+                .get("reason")
+                .and_then(|reason| reason.as_str()),
+            Some("bb is gone"),
+            "the failure keeps its own reason"
+        );
     }
 
     #[test]
@@ -790,7 +821,7 @@ mod tests {
             statements: 2,
             ..Outcome::default()
         };
-        settle("a.js", source, &mut outcome, |_, _| true).expect("settles");
+        settle("a.js", source, &mut outcome, |_, _| None).expect("settles");
         assert_eq!(outcome.rewrites.len(), 1);
         assert_eq!(outcome.skipped.len(), 1);
     }

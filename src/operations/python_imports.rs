@@ -7,13 +7,17 @@
 //! the statement skipped with a reason; the reader never guesses where a statement ends, which
 //! is how the old reader took the next line's `CWD` for an imported name and deleted it.
 //!
-//! `from __future__ import ...` is a compiler directive, not a binding: it is read and kept.
+//! `from __future__ import ...` is a compiler directive, not a binding: it is read and kept. A
+//! statement whose line carries `# noqa` (bare or naming F401) or a pylint `unused-import`
+//! disable is kept on purpose; its bindings are reported, never removed.
 
 use super::organize_imports::{Binding, Fuel, Import, Unnamed};
 use weavatrix_parse::{Token, TokenKind};
 
 const PY_BARE: &str = "a bare import names a module that may exist for its side effects, so it \
      was not removed";
+const PY_NOQA: &str = "a `# noqa` or `unused-import` comment marks the import as kept on \
+     purpose, so it was not removed";
 const PY_GLOB: &str = "a star import has no single name an occurrence count can prove";
 const UNREAD: &str = "the import statement is not in a shape this reader understands, so it was \
      left in place";
@@ -192,6 +196,11 @@ fn statement(
         plain_import(&mut cursor, &mut statement, fuel)
     };
     let ending = cursor.peek(fuel);
+    if read.is_ok() && kept_on_purpose(source, tokens, index, statement.end, fuel) {
+        for binding in &mut statement.named {
+            binding.hold = binding.hold.or(Some(PY_NOQA));
+        }
+    }
     match (read, ending) {
         (Ok(()), None) => (statement, cursor.at, false),
         (Ok(()), Some(semicolon)) if cursor.text(semicolon) == ";" => {
@@ -252,15 +261,54 @@ fn plain_import(
     }
 }
 
+/// Whether a comment from the statement's keyword (token `index`) to the end of the line its
+/// last byte (`end`) is on marks it as kept on purpose.
+fn kept_on_purpose(
+    source: &str,
+    tokens: &[Token],
+    index: usize,
+    end: usize,
+    fuel: &mut Fuel,
+) -> bool {
+    let stop = source
+        .get(end..)
+        .and_then(|rest| rest.find('\n'))
+        .map_or(source.len(), |offset| end + offset);
+    let mut at = index;
+    while let Some(token) = tokens.get(at)
+        && token.start < stop
+        && fuel.step()
+    {
+        if token.kind == TokenKind::LineComment && marks_kept(token.text(source)) {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// `# noqa`, `# noqa: F401` (alone or among other codes), or a pylint `unused-import` disable.
+fn marks_kept(comment: &str) -> bool {
+    let lower = comment.to_ascii_lowercase();
+    if lower.contains("unused-import") || lower.contains("f401") {
+        return true;
+    }
+    lower
+        .find("noqa")
+        .is_some_and(|at| !lower[at + "noqa".len()..].trim_start().starts_with(':'))
+}
+
 /// `from [.]module import a [as b], c`, `... import (a, b,)` or `... import *`.
 fn from_import(cursor: &mut Cursor<'_>, statement: &mut Import, fuel: &mut Fuel) -> Result<(), ()> {
     let mut relative = false;
+    let mut dots = String::new();
     let mut module = String::new();
     loop {
         let next = cursor.next(fuel).ok_or(())?;
         let text = cursor.text(next);
         if !text.is_empty() && text.chars().all(|character| character == '.') {
             relative = true;
+            dots.push_str(text);
             continue;
         }
         if text == "import" && relative {
@@ -316,6 +364,7 @@ fn from_import(cursor: &mut Cursor<'_>, statement: &mut Import, fuel: &mut Fuel)
         // A compiler directive: never a candidate, never reported.
         statement.named.clear();
     }
+    statement.module = Some(format!("{dots}{module}"));
     Ok(())
 }
 

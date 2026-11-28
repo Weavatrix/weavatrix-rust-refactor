@@ -25,10 +25,18 @@ const JS_UNREAD: &str = "the import statement is not in a shape this reader unde
      was left in place";
 pub(super) const GO_SIDE: &str = "a blank or dot import is used for its side effects, so it was \
      not removed";
-const GO_PACKAGE: &str = "the package name can differ from the last segment of this path, so \
-     its occurrences prove nothing";
+const GO_PACKAGE: &str = "the package name can differ from the last segment of this path, and \
+     the package is not in this repository to read its name from, so its occurrences prove \
+     nothing";
 const GO_UNREAD: &str = "the import declaration is not in a shape this reader understands, so it \
      was left in place";
+const USING_ENUM: &str = "a using-enum declaration brings the enumerators into scope without \
+     the enum's name appearing, so it was not removed";
+const CPP_OPERATOR: &str = "a using-declaration of an operator is used by operator syntax, not \
+     by name, so it was not removed";
+const KOTLIN_OPERATOR: &str = "an operator-convention function (a `by` delegate's getValue or \
+     setValue, invoke, get, plus, componentN, ...) is used by syntax rather than by name, so it \
+     was not removed";
 
 /// Holds that are reported whether or not the name occurs: they never bind a usable name.
 pub(super) fn always_reported(reason: &str) -> bool {
@@ -334,8 +342,18 @@ fn go_spec(source: &str, code: &[&Token], at: usize) -> Option<(Binding, usize)>
         Some(side @ ("_" | ".")) => (side.to_owned(), Some(GO_SIDE)),
         Some(name) => (name.to_owned(), None),
         None => {
-            let segment = go_segment(path.text(source));
-            let plain = is_go_identifier(&segment) && !is_version(&segment);
+            // A standard-library package is named after its last segment. Any other package
+            // names itself in its package clause, which can differ: the usage pass reads it when
+            // the package is in this repository, and otherwise this hold stands.
+            let literal = path.text(source);
+            let segment = go_segment(literal);
+            let standard = !literal
+                .trim_matches(|character| matches!(character, '"' | '`'))
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .contains('.');
+            let plain = standard && is_go_identifier(&segment) && !is_version(&segment);
             (segment, (!plain).then_some(GO_PACKAGE))
         }
     };
@@ -533,7 +551,9 @@ fn cpp_using(
     let mut index = at + 1;
     let mut alias: Option<&Token> = None;
     let mut last: Option<&Token> = None;
+    let mut operator = false;
     let namespace = text_at(source, code, index) == Some("namespace");
+    let enumeration = text_at(source, code, index) == Some("enum");
     loop {
         if !fuel.step() {
             return None;
@@ -549,16 +569,24 @@ fn cpp_using(
         if text == "=" && alias.is_none() {
             alias = last;
         } else if token.kind == TokenKind::Identifier {
+            operator |= text == "operator";
             last = Some(token);
         }
         index += 1;
     }
     let end = code.get(index)?.end;
-    let hold = header.then_some(HEADER_USING);
     let import = if namespace {
         unnamed(start, end, "namespace", None, NAMESPACE)
+    } else if enumeration {
+        let name = last.map_or("enum", |token| token.text(source));
+        unnamed(start, end, name, None, USING_ENUM)
     } else {
         let name = alias.or(last)?;
+        let hold = if operator && alias.is_none() {
+            Some(CPP_OPERATOR)
+        } else {
+            header.then_some(HEADER_USING)
+        };
         named(start, end, name.text(source), hold)
     };
     Some((import, index + 1))
@@ -662,16 +690,64 @@ pub(super) fn kotlin_imports(source: &str, fuel: &mut Fuel) -> Vec<Import> {
             found.push(unnamed(start, end, "*", None, STAR));
             continue;
         }
-        let local = body.split_once(" as ").map_or_else(
-            || body.rsplit('.').next().unwrap_or(body),
-            |(_, alias)| alias.trim(),
-        );
+        let (imported, alias) = body
+            .split_once(" as ")
+            .map_or((body, None), |(path, alias)| (path, Some(alias.trim())));
+        let member = imported
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or(imported)
+            .trim();
+        let local = alias.unwrap_or(member);
         if local.is_empty() {
             continue;
         }
-        found.push(named(start, end, local, None));
+        // An operator convention is called by syntax, under its own name even when aliased.
+        let hold = kotlin_operator(member).then_some(KOTLIN_OPERATOR);
+        found.push(named(start, end, local, hold));
     }
     found
+}
+
+/// Whether a Kotlin name is an operator convention, which `by`, `()`, `[]`, `in`, `for`,
+/// destructuring, arithmetic and comparison operators call without naming it.
+fn kotlin_operator(name: &str) -> bool {
+    const OPERATORS: [&str; 29] = [
+        "getValue",
+        "setValue",
+        "provideDelegate",
+        "invoke",
+        "get",
+        "set",
+        "contains",
+        "iterator",
+        "next",
+        "hasNext",
+        "plus",
+        "minus",
+        "times",
+        "div",
+        "rem",
+        "mod",
+        "rangeTo",
+        "rangeUntil",
+        "compareTo",
+        "unaryPlus",
+        "unaryMinus",
+        "not",
+        "inc",
+        "dec",
+        "plusAssign",
+        "minusAssign",
+        "timesAssign",
+        "divAssign",
+        "remAssign",
+    ];
+    OPERATORS.contains(&name)
+        || name.strip_prefix("component").is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|digit| digit.is_ascii_digit())
+        })
 }
 
 /// A one-binding statement whose binding is the whole statement.

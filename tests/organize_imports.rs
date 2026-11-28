@@ -1109,9 +1109,13 @@ fn python_continuations_relative_imports_and_other_modules_are_read() {
             ("pkg/user.py", "from lib_mod import sep\n\nprint(sep)\n"),
         ],
     );
+    // `from . import sibling` can import a submodule, which runs it: it is held, not removed.
+    let planned = organize(&root, "pkg/cont.py");
+    let reason = uncertain_reason(&planned, "sibling").expect("sibling is uncertain");
+    assert!(reason.contains("submodule"), "{reason}");
     let after = apply(&root, "pkg/cont.py");
     assert_eq!(
-        after, "from os import getcwd\nfrom . import other\n\nprint(getcwd(), other)\n",
+        after, "from os import getcwd\nfrom . import sibling, other\n\nprint(getcwd(), other)\n",
         "got {after:?}"
     );
     let answer = organize(&root, "pkg/lib_mod.py");
