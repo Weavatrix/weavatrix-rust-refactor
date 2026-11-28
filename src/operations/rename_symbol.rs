@@ -179,6 +179,8 @@ pub(super) struct Scope {
     /// Declared directly in a module, so it is bound in its file's scope.
     pub module_level: bool,
     pub method: bool,
+    /// A function or method, whose name is never a path segment.
+    pub callable: bool,
 }
 
 /// Everything one rename resolved to, before any of it becomes an envelope.
@@ -373,10 +375,10 @@ pub(super) fn sites(
     new_name: &str,
 ) -> Result<Rename, Value> {
     let Some(index) = resolve_symbol(state.graph(), symbol) else {
-        return Err(super::not_found(state.graph(), symbol));
+        return Err(rename_checks::unresolved(state.graph(), symbol));
     };
     let Some(node) = state.graph().node_at(index) else {
-        return Err(super::not_found(state.graph(), symbol));
+        return Err(rename_checks::unresolved(state.graph(), symbol));
     };
     if let Some(refusal) = rename_checks::ambiguous(state.graph(), symbol, node) {
         return Err(refusal);
@@ -410,6 +412,7 @@ pub(super) fn sites(
     let target = Target {
         id: node.id.as_str().to_owned(),
         method: node.kind == NodeKind::Method,
+        callable: matches!(node.kind, NodeKind::Function | NodeKind::Method),
         file,
         line: span.start.line,
         column: span.start.column,
@@ -421,6 +424,8 @@ pub(super) fn sites(
 struct Target {
     id: String,
     method: bool,
+    /// A function or method: its name is never a path segment (`name::x`).
+    callable: bool,
     file: String,
     line: u32,
     column: u32,
@@ -436,6 +441,7 @@ fn symbol_sites(
     let Target {
         id,
         method,
+        callable,
         file,
         line,
         column,
@@ -457,6 +463,14 @@ fn symbol_sites(
             continue;
         };
         for (offset, role) in claimed(source, found, lines) {
+            // An edge can land on `name::x` (a module of the same name) or, for a method, on a
+            // bare word no method call is written as. Neither is this symbol, whatever the edge.
+            if role != Role::Declaration
+                && ((callable && rename_checks::path_segment(source, offset, old_name.len()))
+                    || (method && !rename_checks::qualified(source, offset)))
+            {
+                continue;
+            }
             planned
                 .entry(path.clone())
                 .or_default()
@@ -490,6 +504,7 @@ fn symbol_sites(
             owner,
             module_level,
             method,
+            callable,
         }),
     };
     for (path, roles) in planned {

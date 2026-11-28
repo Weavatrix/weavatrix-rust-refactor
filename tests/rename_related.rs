@@ -625,6 +625,40 @@ fn a_method_rename_lists_its_call_sites_and_leaves_module_imports_alone() {
     }
 }
 
+/// The module `edits` is used through `use crate::edits::{self}` and `edits::shift()`. Those
+/// paths name the module; whatever the graph links them to, the method `edits` is not renamed
+/// there.
+#[test]
+fn a_module_path_sharing_a_method_name_is_not_renamed_with_the_method() {
+    let root = repository_with(
+        "module-path",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod edits;\npub mod rename;\npub mod user;\n",
+            ),
+            ("src/edits.rs", "pub fn shift() -> usize {\n    1\n}\n"),
+            (
+                "src/rename.rs",
+                "pub struct Rename;\n\nimpl Rename {\n    pub fn edits(&self) -> usize {\n        2\n    }\n}\n",
+            ),
+            (
+                "src/user.rs",
+                "use crate::edits::{self};\nuse crate::rename::Rename;\n\npub fn total(found: &Rename) -> usize {\n    found.edits() + edits::shift()\n}\n\npub fn again() -> usize {\n    edits::shift() + edits::shift()\n}\n",
+            ),
+        ],
+    );
+    let answer = batch(&root, &[("edits", "src/rename.rs", "edit_count")]);
+    assert_eq!(status(&answer), "PREVIEW_OK", "{answer:?}");
+    let edits = planned_edits(&answer);
+    assert!(
+        !edits
+            .iter()
+            .any(|(path, line)| path == "src/user.rs" && *line != 5),
+        "only the method call may be touched in user.rs: {edits:?}"
+    );
+}
+
 /// `edits` is a module and a method. A bare name that a person would read either way is refused
 /// with both candidates rather than resolved to the method.
 #[test]

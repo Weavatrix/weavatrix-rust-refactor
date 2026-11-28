@@ -54,6 +54,7 @@ pub(super) fn ambiguous(graph: &Graph, query: &str, chosen: &Node) -> Option<Val
     (named.len() > 1).then(|| {
         json!({
             "status": "NOT_FOUND",
+            "ambiguous": true,
             "reason": "the name matches more than one symbol (a module and a method, say); \
                        pass one of the candidate ids",
             "symbol": query,
@@ -62,6 +63,74 @@ pub(super) fn ambiguous(graph: &Graph, query: &str, chosen: &Node) -> Option<Val
             "truncated": named.len() > MOST_CANDIDATES,
         })
     })
+}
+
+/// The refusal for a symbol that resolved to nothing.
+///
+/// The contract has no ambiguity status, so a name several symbols carry is a `NOT_FOUND` marked
+/// `ambiguous`. An id whose position names no node — a column convention another language's
+/// parser does not share, a line that moved — offers the same-named declarations of the file it
+/// names instead of an empty list.
+pub(super) fn unresolved(graph: &Graph, query: &str) -> Value {
+    let mut refusal = super::not_found(graph, query);
+    let count = refusal
+        .get("candidateCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let near = if count == 0 {
+        near_ids(graph, query)
+    } else {
+        Vec::new()
+    };
+    if let Some(object) = refusal.as_object_mut() {
+        if count > 1 {
+            object.insert("ambiguous".to_owned(), json!(true));
+        }
+        if !near.is_empty() {
+            object.insert(
+                "reason".to_owned(),
+                json!(
+                    "no symbol has exactly that id; the file it names declares the same name \
+                     at these ids — pass one of them"
+                ),
+            );
+            object.insert("candidateCount".to_owned(), json!(near.len()));
+            object.insert("truncated".to_owned(), json!(near.len() > MOST_CANDIDATES));
+            object.insert(
+                "candidates".to_owned(),
+                json!(near.into_iter().take(MOST_CANDIDATES).collect::<Vec<_>>()),
+            );
+        }
+    }
+    refusal
+}
+
+/// For `symbol:<file>#<kind>:<name>@<position>` or `<file>#<name>@<line>`: the ids of the nodes
+/// declared in `<file>` with that name, whatever their position.
+fn near_ids(graph: &Graph, query: &str) -> Vec<String> {
+    let body = query.strip_prefix("symbol:").unwrap_or(query);
+    let Some((file, rest)) = body.split_once('#') else {
+        return Vec::new();
+    };
+    let named = rest.split_once('@').map_or(rest, |(named, _)| named);
+    let name = named.rsplit_once(':').map_or(named, |(_, name)| name);
+    let file = file.replace('\\', "/");
+    if file.is_empty() || name.is_empty() {
+        return Vec::new();
+    }
+    graph
+        .nodes()
+        .iter()
+        .filter(|node| {
+            !matches!(node.kind, NodeKind::File | NodeKind::Repository)
+                && node.label.trim_end_matches("()") == name
+                && node
+                    .span
+                    .as_ref()
+                    .is_some_and(|span| span.file.replace('\\', "/") == file)
+        })
+        .map(|node| node.id.as_str().to_owned())
+        .collect()
 }
 
 /// The declaration's enclosing declaration, and whether that makes it a module-level item.
@@ -428,10 +497,17 @@ fn word_after(source: &str, at: usize) -> &str {
 }
 
 /// Whether the occurrence at `start` is qualified — `x.name`, `a::name` — so no local binding
-/// of the same name can capture it.
-fn qualified(source: &str, start: usize) -> bool {
+/// of the same name can capture it. A range `0..name` or a spread `...name` is a bare use.
+pub(super) fn qualified(source: &str, start: usize) -> bool {
     let head = source[..start].trim_end();
-    head.ends_with('.') || head.ends_with("::")
+    (head.ends_with('.') && !head.ends_with("..")) || head.ends_with("::")
+}
+
+/// Whether the `length` bytes at `start` are a path segment — `name::x`, a module or a type —
+/// which a function or method name never is (a turbofish `name::<T>` aside).
+pub(super) fn path_segment(source: &str, start: usize, length: usize) -> bool {
+    let tail = source.get(start + length..).map_or("", str::trim_start);
+    tail.starts_with("::") && !tail.starts_with("::<")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -862,10 +938,12 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
         let mut explained = Explained::new();
         let mut ids = BTreeSet::new();
         let mut method = false;
+        let mut callable = true;
         for rename in members.iter().filter_map(|index| renames.get(*index)) {
             if let Some(scope) = rename.scope.as_ref() {
                 ids.insert(scope.id.clone());
                 method |= scope.method;
+                callable &= scope.callable;
             }
             for (file, sites) in &rename.planned {
                 for (offset, _) in sites {
@@ -874,7 +952,8 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
             }
         }
         let (found, unreadable) = repository_occurrences(state, &name);
-        explain_others(state, &name, &ids, &found, method, &mut explained);
+        let kind = Kind { method, callable };
+        explain_others(state, &name, &ids, &found, kind, &mut explained);
         let mut net = NameNet {
             unreadable,
             ..NameNet::default()
@@ -900,8 +979,16 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
     }
 }
 
-/// Explains what belongs to *other* symbols named `name`: every declaration of that name, and
-/// each reference a graph edge resolves to one of them.
+/// What kind of symbols a group of renames with one old name is.
+#[derive(Clone, Copy)]
+struct Kind {
+    method: bool,
+    callable: bool,
+}
+
+/// Explains what belongs to *other* symbols named `name`: every declaration of that name, each
+/// reference a graph edge resolves to one of them, and — for a function or method — each
+/// `name::x` path segment, which names a module or a type, never a function.
 ///
 /// For a method, a same-named declaration elsewhere may be the trait or base declaration it
 /// implements, or an override of it — renaming one without the others breaks the trait or
@@ -911,7 +998,7 @@ fn explain_others(
     name: &str,
     ids: &BTreeSet<String>,
     found: &[RepoOccurrence],
-    method: bool,
+    kind: Kind,
     explained: &mut Explained,
 ) {
     let mut by_file: BTreeMap<&str, Vec<Occurrence>> = BTreeMap::new();
@@ -929,9 +1016,18 @@ fn explain_others(
         let Some(source) = read_source(state.root(), file) else {
             continue;
         };
-        if !method && let Some(facts) = weavatrix_parse::extract_path(file, &source) {
+        if !kind.method
+            && let Some(facts) = weavatrix_parse::extract_path(file, &source)
+        {
             for declaration in facts.declarations.iter().filter(|item| item.name == name) {
                 explained.range(file, declaration.span.start, declaration.span.end);
+            }
+        }
+        if kind.callable {
+            for occurrence in by_file.get(file).into_iter().flatten() {
+                if path_segment(&source, occurrence.start, name.len()) {
+                    explained.range(file, occurrence.start, occurrence.end);
+                }
             }
         }
         sources.insert(*file, source);
@@ -997,7 +1093,7 @@ pub(super) fn byte_column(source: &str, offset: usize) -> u32 {
 fn form(source: &str, start: usize, end: usize) -> &'static str {
     let head = source[..start].trim_end();
     let tail = source[end..].trim_start();
-    if head.ends_with('.') {
+    if head.ends_with('.') && !head.ends_with("..") {
         if tail.starts_with('(') || tail.starts_with("::<") {
             "METHOD_CALL"
         } else {
@@ -1107,7 +1203,7 @@ pub(super) fn merged_uncertain(renames: &[Rename]) -> (Vec<Value>, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{form, python_names, word_after, word_before};
+    use super::{form, python_names, qualified, word_after, word_before};
 
     #[test]
     fn a_python_module_path_names_one_file_or_none() {
@@ -1157,5 +1253,18 @@ mod tests {
         assert_eq!(form(source, second, second + 5), "MEMBER");
         let last = source.rfind("issue").expect("last");
         assert_eq!(form(source, last, last + 5), "BARE");
+    }
+
+    #[test]
+    fn a_range_or_a_spread_is_a_bare_use() {
+        let range = "(0..issue).count()";
+        let at = range.find("issue").expect("range");
+        assert_eq!(form(range, at, at + 5), "BARE");
+        assert!(!qualified(range, at));
+        let spread = "f(...issue)";
+        let at = spread.find("issue").expect("spread");
+        assert!(!qualified(spread, at));
+        let member = "x.issue";
+        assert!(qualified(member, 2));
     }
 }

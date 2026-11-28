@@ -55,6 +55,33 @@ struct Leaf {
     inside: Vec<String>,
     /// `true` for `name`, `false` for `name as other`.
     binds: bool,
+    /// The name the leaf brings into scope: `other` for `name as other`, else `name`.
+    local: String,
+}
+
+/// `prefix` with its first segment replaced by the path of the `use` that brought it into scope
+/// in module `inside` — `contract::f` after `use crate::contract;` is `crate::contract::f`.
+fn expand(parsed: &Parsed, inside: &[String], prefix: &[String]) -> Vec<String> {
+    let Some(first) = prefix.first() else {
+        return Vec::new();
+    };
+    if matches!(first.as_str(), "crate" | "self" | "super") {
+        return prefix.to_vec();
+    }
+    let mut imported = parsed
+        .leaves
+        .iter()
+        .filter(|leaf| leaf.local == *first && leaf.inside == inside);
+    match (imported.next(), imported.next()) {
+        (Some(leaf), None) => leaf
+            .prefix
+            .iter()
+            .cloned()
+            .chain((leaf.ident != "self").then(|| leaf.ident.clone()))
+            .chain(prefix.iter().skip(1).cloned())
+            .collect(),
+        _ => prefix.to_vec(),
+    }
 }
 
 /// Path-proven sites of the item `name` declared at byte `declared` of the Rust file
@@ -204,7 +231,7 @@ fn scope_sites(
             ident == scope.name && at == inside && Some(*offset) != scope.own
         });
         let rival_use = scope.parsed.leaves.iter().any(|leaf| {
-            leaf.ident == scope.name
+            leaf.local == scope.name
                 && leaf.inside == *inside
                 && !scope.resolved.contains(&leaf.offset)
         });
@@ -277,7 +304,8 @@ fn file_sites(
         leaf_offsets.insert(leaf.offset);
         let mut from = context.from.clone();
         from.segments.extend(leaf.inside.iter().cloned());
-        if resolve(&from, &leaf.prefix, context.library).as_ref() == Some(context.target) {
+        let prefix = expand(parsed, &leaf.inside, &leaf.prefix);
+        if resolve(&from, &prefix, context.library).as_ref() == Some(context.target) {
             found.push((
                 path.to_owned(),
                 leaf.offset,
@@ -297,9 +325,10 @@ fn file_sites(
         else {
             continue;
         };
+        let inside = module_at(parsed, occurrence.start);
         let mut from = context.from.clone();
-        from.segments
-            .extend(module_at(parsed, occurrence.start).iter().cloned());
+        from.segments.extend(inside.iter().cloned());
+        let prefix = expand(parsed, inside, &prefix);
         if resolve(&from, &prefix, context.library).as_ref() == Some(context.target) {
             found.push((path.to_owned(), occurrence.start, Proof::Path));
         }
@@ -536,13 +565,19 @@ fn item_ident(item: &syn::Item) -> Option<&syn::Ident> {
 }
 
 fn leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, inside: &[String], parsed: &mut Parsed) {
-    let mut push = |ident: &syn::Ident, binds: bool, prefix: &[String]| {
+    let mut push = |ident: &syn::Ident, alias: Option<&syn::Ident>, prefix: &[String]| {
         parsed.leaves.push(Leaf {
             offset: ident.span().byte_range().start,
             ident: ident.to_string(),
             prefix: prefix.to_vec(),
             inside: inside.to_vec(),
-            binds,
+            binds: alias.is_none(),
+            // `use a::b::{self}` brings `b` into scope.
+            local: match alias {
+                Some(alias) => alias.to_string(),
+                None if ident == "self" => prefix.last().cloned().unwrap_or_default(),
+                None => ident.to_string(),
+            },
         });
     };
     match tree {
@@ -551,8 +586,8 @@ fn leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, inside: &[String], pars
             leaves(&path.tree, prefix, inside, parsed);
             prefix.pop();
         }
-        syn::UseTree::Name(name) => push(&name.ident, true, prefix),
-        syn::UseTree::Rename(rename) => push(&rename.ident, false, prefix),
+        syn::UseTree::Name(name) => push(&name.ident, None, prefix),
+        syn::UseTree::Rename(rename) => push(&rename.ident, Some(&rename.rename), prefix),
         syn::UseTree::Group(group) => {
             for item in &group.items {
                 leaves(item, prefix, inside, parsed);

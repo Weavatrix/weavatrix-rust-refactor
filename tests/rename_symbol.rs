@@ -272,6 +272,69 @@ fn an_ambiguous_refusal_names_its_candidates() {
     );
 }
 
+/// The contract has no ambiguity status, so the `NOT_FOUND` for a name several symbols carry says
+/// so in a field an agent can branch on, apart from a name that matches nothing.
+#[test]
+fn an_ambiguous_refusal_is_marked_ambiguous() {
+    let root = repository("ambiguous-flag", &FILES);
+    let answer = call(
+        &root,
+        &json!({"symbol": "resolve_target", "new_name": "locate_target"}),
+    );
+    assert_eq!(status(&answer), "NOT_FOUND", "{answer:?}");
+    assert_eq!(
+        answer.get("ambiguous").and_then(Value::as_bool),
+        Some(true),
+        "{answer:?}"
+    );
+    let missing = call(
+        &root,
+        &json!({"symbol": "no_such_symbol", "new_name": "locate_target"}),
+    );
+    assert_eq!(status(&missing), "NOT_FOUND", "{missing:?}");
+    assert_ne!(
+        missing.get("ambiguous").and_then(Value::as_bool),
+        Some(true),
+        "{missing:?}"
+    );
+}
+
+/// An id whose position is off — another language's column convention, a stale line — names no
+/// node. The refusal offers the same-named declarations of that file instead of nothing.
+#[test]
+fn an_id_with_the_wrong_position_offers_the_same_named_declarations_of_its_file() {
+    let root = repository(
+        "near-id",
+        &[
+            ("package.json", "{\"name\":\"x\",\"type\":\"module\"}\n"),
+            (
+                "src/core.ts",
+                "// the symbol under rename\nexport function resolveTarget(value: string): string {\n  return value\n}\n",
+            ),
+        ],
+    );
+    let engine = Weavatrix::open(&root).expect("opens");
+    let real = id_in(engine.state(), "resolveTarget", "src/core.ts");
+    let (head, _) = real.rsplit_once('@').expect("positioned id");
+    let wrong = format!("{head}@2:17");
+    assert_ne!(wrong, real, "the probe needs an id that does not exist");
+    let answer = RefactorSession::read_only()
+        .call(
+            engine.state(),
+            "rename_symbol",
+            &json!({"symbol": wrong, "new_name": "locateTarget"}),
+        )
+        .expect("declared tool");
+    assert_eq!(status(&answer), "NOT_FOUND", "{answer:?}");
+    assert!(
+        answer
+            .get("candidates")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|id| id.as_str() == Some(real.as_str()))),
+        "{real} has to be offered: {answer:?}"
+    );
+}
+
 /// The rename previews its own plan and hands over the confirmation, so the whole flow is two
 /// calls and the agent never echoes plan bytes back: rename, then apply with `confirm_token`.
 #[test]
@@ -876,6 +939,41 @@ fn a_local_binding_with_the_new_name_in_a_calling_function_is_a_capture() {
     );
 }
 
+/// `0..limit()` is a range, not a member access: a local `width` in the same function captures
+/// the renamed `0..width()`, so it is a conflict like any other capture.
+#[test]
+fn a_local_binding_captures_a_reference_inside_a_range() {
+    let root = repository(
+        "collide-range",
+        &[
+            ("src/lib.rs", "pub mod core;\npub mod caller;\n"),
+            ("src/core.rs", "pub fn limit() -> usize {\n    3\n}\n"),
+            (
+                "src/caller.rs",
+                "use crate::core::limit;\n\npub fn run() -> usize {\n    let width = 2;\n    (0..limit()).count() + width\n}\n",
+            ),
+        ],
+    );
+    let answer = rename(&root, "limit", "src/core.rs", "width");
+    if status(&answer) == "PLANNED" {
+        assert!(
+            !edits_of(&answer)
+                .iter()
+                .any(|(path, line, ..)| path == "src/caller.rs" && *line == 5),
+            "the range would be captured by the local `width`: {answer:?}"
+        );
+        return;
+    }
+    assert_eq!(status(&answer), "CONFLICT", "{answer:?}");
+    assert!(
+        conflicts_of(&answer).iter().any(|conflict| {
+            conflict.get("file").and_then(Value::as_str) == Some("src/caller.rs")
+                && conflict.get("kind").and_then(Value::as_str) == Some("CAPTURE")
+        }),
+        "{answer:?}"
+    );
+}
+
 #[test]
 fn completeness_is_complete_only_when_the_repository_net_is_clear() {
     let clean = repository(
@@ -1051,6 +1149,51 @@ fn a_rust_full_path_reference_is_renamed_and_another_modules_import_is_not() {
     assert_eq!(
         in_c, 1,
         "only the path-qualified call names a::helper: {edits:?}"
+    );
+}
+
+/// `use crate::a;` brings the module into scope, so `a::helper()` is `crate::a::helper` and is
+/// renamed; `b::helper()` through `use crate::b as second;` names the other module and is not.
+#[test]
+fn a_rust_path_through_an_imported_module_is_renamed() {
+    let root = repository(
+        "rust-module-use",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
+            ("src/a.rs", "pub fn helper() -> u8 {\n    1\n}\n"),
+            ("src/b.rs", "pub fn helper() -> u8 {\n    2\n}\n"),
+            (
+                "src/c.rs",
+                "use crate::a;\nuse crate::b as second;\n\npub fn combined() -> u8 {\n    a::helper() + second::helper()\n}\n",
+            ),
+        ],
+    );
+    let answer = rename(&root, "helper", "src/a.rs", "helper_a");
+    assert_eq!(status(&answer), "PLANNED", "{answer:?}");
+    let in_c = answer
+        .get("plan")
+        .and_then(|plan| plan.get("files"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|file| file.get("path").and_then(Value::as_str) == Some("src/c.rs"))
+        .flat_map(|file| {
+            file.get("edits")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .map(|edit| {
+            (
+                edit.get("startLine").and_then(Value::as_u64),
+                edit.get("startChar").and_then(Value::as_u64),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        in_c,
+        vec![(Some(5), Some(7))],
+        "only `a::helper` names the renamed function: {answer:?}"
     );
 }
 
