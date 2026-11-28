@@ -69,9 +69,10 @@ pub(super) struct Source {
 
 /// Operators the tokenizer splits into single characters, longest first. `>>` and `<<` stay
 /// split, because a generic list closes on each `>` separately.
-const OPERATORS: [&str; 28] = [
+const OPERATORS: [&str; 31] = [
     "...", "===", "!==", "**=", "&&=", "||=", "??=", "<<=", ">>=", "::", "=>", "?.", "==", "!=",
-    "<=", ">=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "&&", "||", "??", "->",
+    "<=", ">=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "&&", "||", "??", "->", "++", "--",
+    ":=",
 ];
 
 /// The code tokens with adjacent operator characters glued back into one token (`::`, `=>`,
@@ -313,8 +314,36 @@ impl Source {
         None
     }
 
+    /// Whether the statement ends before code token `at`: a `;`, a closing `}`, the end of the
+    /// file, or (JavaScript) the next declarator after `,`; or a new line that does not continue
+    /// the expression (`.m()`, `(..)`, `[..]`, an operator on the next line continues it).
+    pub(super) fn ends_statement(&self, at: usize) -> bool {
+        let Some(token) = self.code.get(at) else {
+            return true;
+        };
+        let text = token.text(&self.text);
+        if text == ";" || text == "}" || (text == "," && self.family == Family::Script) {
+            return true;
+        }
+        let previous_end = at
+            .checked_sub(1)
+            .and_then(|previous| self.code.get(previous))
+            .map_or(0, |previous| {
+                previous.end.saturating_sub(1).max(previous.start)
+            });
+        if self.line_of(previous_end) == self.line_of(token.start) {
+            return false;
+        }
+        let first = text.chars().next().unwrap_or(' ');
+        (first.is_alphanumeric() || matches!(first, '_' | '$' | '@' | '#'))
+            && !matches!(
+                text,
+                "as" | "in" | "instanceof" | "and" | "or" | "if" | "else" | "is" | "not" | "of"
+            )
+    }
+
     /// Past a generic argument list starting at `at` (`<T, U>`, or Rust's `::<T>`), if any.
-    fn past_generics(&self, mut at: usize) -> Option<usize> {
+    pub(super) fn past_generics(&self, mut at: usize) -> Option<usize> {
         if self.family == Family::Rust && self.is(at, "::") && self.is(at + 1, "<") {
             at += 1;
         }

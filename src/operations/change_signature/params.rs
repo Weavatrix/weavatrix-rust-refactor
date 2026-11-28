@@ -38,6 +38,9 @@ pub(super) struct Owner {
     pub index: NodeIndex,
     pub label: String,
     pub file: String,
+    /// Where the graph places its declaration (1-based line and byte column).
+    pub line: u32,
+    pub column: u32,
 }
 
 /// The declaration, read from the graph and its file.
@@ -109,7 +112,7 @@ impl Declaration {
             return Err(crate::operations::stale_graph(&path));
         };
         fixed_signature(&source, &name, name_token)?;
-        let Some((list, arrow)) = parameter_list(&source, name_token) else {
+        let Some((list, arrow)) = parameter_list(&source, name_token)? else {
             return Err(json!({
                 "status": "NOT_A_SYMBOL",
                 "reason": format!(
@@ -180,29 +183,50 @@ fn declaring_token(source: &Source, name: &str, line: u32, column: u32) -> Optio
 }
 
 /// The declared parameter list, and whether it belongs to an arrow function or function
-/// expression bound to the name (`const f = (a) => ...`).
-fn parameter_list(source: &Source, name: usize) -> Option<(List, bool)> {
+/// expression bound to the name (`const f = (a) => ...`). A binding whose type annotation fixes
+/// the call signature (`const f: (a: A) => R = (a) => ...`) is refused: the annotation is what
+/// callers are checked against, and it is not rewritten.
+fn parameter_list(source: &Source, name: usize) -> Result<Option<(List, bool)>, Value> {
     if let Some(list) = source.list_after(name) {
-        return Some((list, false));
+        return Ok(Some((list, false)));
     }
     if source.family != Family::Script {
-        return None;
+        return Ok(None);
     }
     // `name = ...` or `name: Type = ...`, then `async`?, then `function`? or `(`.
     let mut at = name + 1;
-    if source.is(at, ":") {
+    let annotated = source.is(at, ":");
+    if annotated {
         let mut depth = 0_i32;
         while at < source.code.len() && at < name + 100 {
             match source.text_of(at) {
                 "(" | "[" | "{" | "<" => depth += 1,
                 ")" | "]" | "}" | ">" => depth -= 1,
                 "=" if depth == 0 => break,
-                ";" => return None,
+                ";" => return Ok(None),
                 _ => {}
             }
             at += 1;
         }
     }
+    let Some(found) = bound_function(source, at) else {
+        return Ok(None);
+    };
+    if annotated {
+        return Err(refuse(
+            "NOT_SUPPORTED",
+            format!(
+                "`{}` has a type annotation that fixes its call signature; the function and its \
+                 calls would change while the annotation callers are checked against would not",
+                source.text_of(name)
+            ),
+        ));
+    }
+    Ok(Some(found))
+}
+
+/// The list of the arrow function or function expression after the `=` at `at`.
+fn bound_function(source: &Source, mut at: usize) -> Option<(List, bool)> {
     if !source.is(at, "=") {
         return None;
     }
@@ -289,10 +313,13 @@ fn owner_of(state: &RepositoryState, index: NodeIndex) -> Option<Owner> {
         .find(|edge| edge.kind == EdgeKind::Method)?;
     let owner_index = graph.node_index(edge.source.as_str())?;
     let owner = graph.node_at(owner_index)?;
+    let span = owner.span.as_ref()?;
     Some(Owner {
         index: owner_index,
         label: bare_name(&owner.label).to_owned(),
-        file: owner.span.as_ref()?.file.replace('\\', "/"),
+        file: span.file.replace('\\', "/"),
+        line: span.start.line,
+        column: span.start.column,
     })
 }
 

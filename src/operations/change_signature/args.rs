@@ -50,7 +50,8 @@ fn keyword(item: &Item) -> Option<&str> {
 
 /// Why the argument list cannot be split reliably, if it cannot.
 fn unreadable(decl: &Declaration, items: &[Item]) -> Option<(&'static str, &'static str)> {
-    if items.iter().any(|item| item.spread) {
+    // Rust has no spread: a leading `*` there dereferences one argument.
+    if decl.family() != Family::Rust && items.iter().any(|item| item.spread) {
         return Some((
             "SPREAD_ARGUMENT",
             "the call spreads its arguments, so which one sits at this index is only known at \

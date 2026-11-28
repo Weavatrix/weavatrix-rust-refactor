@@ -1,31 +1,40 @@
 //! Which occurrences are calls proven to reach the declaration, and why every other one is not.
 //!
 //! Every whole-word code occurrence of the name in every indexed file is examined (through
-//! [`NameNet`]); the graph's own call edges add the aliased calls (`import { f as g }`) that do
-//! not spell the name. An occurrence is rewritten only on evidence:
+//! [`NameNet`]). An import or re-export specifier is not a call; one that renames the declaration
+//! (`f as g`, `{ f: g } = require(..)`) gives it a second spelling, whose occurrences in that
+//! file and the files importing it are listed. The graph's own call edges add the aliased calls
+//! (`import { f as g }`) it linked. An occurrence is rewritten only on evidence:
 //!
-//! * **a free function** — a bare call with a graph edge on the callee that the graph resolved
-//!   through scope or an exact import binding. A weaker edge (matched through "an import of the
-//!   defining module") counts only outside JavaScript and only when no import line binds the name
-//!   to some other module, because that resolution is exactly how `join` from `node:path` was
-//!   mistaken for a project method. `ns.f(...)` counts when `ns` is a namespace import of the
-//!   declaring module.
+//! * **a free function** — a bare call with a graph edge on the callee, where no local binding
+//!   (a parameter, a variable, a closure) of the spelled name may be what is called
+//!   ([`scope`]), and the edge resolved through scope or an exact import binding, or the file
+//!   imports exactly this name from the declaring module (`use m::f`, `{ f } = require(..)`, a
+//!   glob of it). An edge that only matched "an import of the defining module" is how `join` from
+//!   `node:path` and Python's built-in `format` were mistaken for project functions, so it proves
+//!   nothing alone. `ns.f(...)` counts when `ns` resolves to a namespace import of the declaring
+//!   module.
 //! * **a method** — the graph's method edges are name matches, so the receiver is what proves
-//!   the call: `this.m` / `self.m` inside a method of the owner, `Owner.m` / `Owner::m`,
-//!   `new Owner().m`, or a variable bound exactly once in the file to `new Owner(...)`,
-//!   `Owner(...)`, `Owner { .. }` or annotated `: Owner`. A bare `m(...)` never reaches a method.
+//!   the call: `this.m` / `self.m` inside a method of the owner, `Owner.m` / `Owner::m` where
+//!   `Owner` resolves to its import or declaration, a fresh instance, or a variable whose binding
+//!   in effect is `new Owner(...)`, `Owner(...)`, `Owner { .. }` or `: Owner`. A bare `m(...)`
+//!   never reaches a method.
 //!
-//! Everything else — a call with no edge (macro arguments), a receiver of unknown or other
-//! type, `f.call`, `f.apply`, a function passed as a value, a same-named declaration — is
-//! listed, never edited.
+//! Everything else — a call with no edge (macro arguments), a shadowed name, a receiver of
+//! unknown or other type, `f.call`, `f.apply`, a function passed as a value, a same-named
+//! declaration — is listed, never edited.
 
+use super::imports::{self, ImportLine};
 use super::params::{Declaration, Receiver as ReceiverParam};
+use super::scope::{self, Bindings, Context, Function, Kind, Resolution, innermost};
 use super::source::{Family, Source};
+use crate::lexical::RepoOccurrence;
 use crate::operations::name_net::{Explained, NameNet, bare_name};
 use crate::operations::signature::List;
 use blazingly_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
 
 /// A call proven to reach the declaration.
@@ -68,13 +77,6 @@ struct EdgeAt {
     alias: bool,
 }
 
-/// One import statement, by its lines, and the file it imports when that is a repository file.
-struct ImportLine {
-    first: u32,
-    last: u32,
-    target: Option<String>,
-}
-
 /// What an occurrence looks like at the token level.
 enum Shape {
     Call(List),
@@ -96,17 +98,24 @@ enum Receiver {
         chained: bool,
         colons: bool,
     },
-    /// `new T(...)`, `T { .. }`, `T::new(...)`: an instance of T.
-    Constructed(String),
+    /// `new T(...)`, `T { .. }`: an instance of T, named at code token `token`.
+    Constructed {
+        name: String,
+        token: usize,
+    },
     /// The result of calling `T(...)`: an instance of T only when T is the owner class.
-    CallOf(String),
+    CallOf {
+        name: String,
+        token: usize,
+    },
     Unknown,
 }
 
-/// The type a variable is bound to.
-enum Bound {
-    To(String),
-    Unknown,
+/// A second spelling of the declaration, introduced by `as` (or a renaming `require`).
+struct Alias {
+    file: String,
+    name: String,
+    offset: usize,
 }
 
 fn uncertain(file: &str, line: u32, kind: &str, reason: &str) -> Value {
@@ -124,15 +133,13 @@ struct Facts<'a> {
     owner_unique: bool,
     owner_methods: BTreeSet<String>,
     /// Per file, every function's proven range, read on first need.
-    functions: RefCell<BTreeMap<String, Vec<Function>>>,
-}
-
-/// A function or method declared in a file, by its proven byte range.
-#[derive(Clone)]
-struct Function {
-    start: usize,
-    end: usize,
-    id: String,
+    functions: RefCell<BTreeMap<String, Rc<Vec<Function>>>>,
+    /// Per file and name, every binding of the name, read on first need.
+    bindings: RefCell<BTreeMap<(String, String), Rc<Bindings>>>,
+    /// Whether the declaring `CommonJS` module exports the declaration under its own name.
+    exports_itself: OnceCell<bool>,
+    /// Whether the owner's file default-exports the owner.
+    owner_default: OnceCell<bool>,
 }
 
 /// An incoming use edge with its position, before it is mapped to byte offsets.
@@ -143,24 +150,11 @@ struct RawEdge {
     detail: Option<String>,
 }
 
-/// What a binding says about a variable's type.
-enum Binds {
-    Typed(String),
-    Untyped,
-}
-
 /// Finds and proves call sites.
 pub(super) fn discover(state: &RepositoryState, decl: &Declaration) -> Discovery {
     let imports = import_lines(state);
     let mut explained = Explained::new();
     explained.range(&decl.path, decl.ident.0, decl.list.close + 1);
-    for (file, lines) in &imports {
-        for line in lines {
-            for number in line.first..=line.last {
-                explained.line(file, number);
-            }
-        }
-    }
     let net = NameNet::scan(state, &decl.name, &explained);
     let raw_edges = raw_edges(state, decl);
 
@@ -172,14 +166,46 @@ pub(super) fn discover(state: &RepositoryState, decl: &Declaration) -> Discovery
         .into_iter()
         .filter_map(|path| Source::open(state.root(), &path).map(|source| (path, source)))
         .collect::<BTreeMap<_, _>>();
+    let edges = edges_at(raw_edges, &sources);
 
+    let facts = Facts::gather(state, decl, edges, imports, &sources);
+    let mut found = Discovery {
+        sites: Vec::new(),
+        uncertain: Vec::new(),
+        other: 0,
+        sources: BTreeMap::new(),
+    };
+    let mut aliases = Vec::new();
+    for occurrence in &net.unexplained {
+        facts.examine(occurrence, &sources, &mut found, &mut aliases);
+    }
+    let handled = facts.aliases(&sources, &mut found);
+    facts.follow(&aliases, &handled, &sources, &mut found);
+    string_lookups(state, &net, &mut found);
+    for file in &net.unreadable {
+        found.uncertain.push(json!({
+            "file": file,
+            "kind": "UNREADABLE_FILE",
+            "reason": "an indexed file could not be read, so a call in it cannot be ruled out",
+        }));
+    }
+    found.sources = sources;
+    found
+}
+
+/// The graph's use edges in byte offsets; an edge is strong when it resolved through scope or
+/// an exact import binding.
+fn edges_at(
+    raw: Vec<RawEdge>,
+    sources: &BTreeMap<String, Source>,
+) -> BTreeMap<String, Vec<EdgeAt>> {
     let mut edges: BTreeMap<String, Vec<EdgeAt>> = BTreeMap::new();
     for RawEdge {
         file,
         start: (line, column),
         end: (end_line, end_column),
         detail,
-    } in raw_edges
+    } in raw
     {
         let Some(source) = sources.get(&file) else {
             continue;
@@ -206,46 +232,7 @@ pub(super) fn discover(state: &RepositoryState, decl: &Declaration) -> Discovery
             alias,
         });
     }
-
-    let facts = Facts::gather(state, decl, edges, imports, &sources);
-    let mut found = Discovery {
-        sites: Vec::new(),
-        uncertain: Vec::new(),
-        other: 0,
-        sources: BTreeMap::new(),
-    };
-    for occurrence in &net.unexplained {
-        let file = occurrence.file.as_str();
-        let start = occurrence.occurrence.start;
-        let line = occurrence.occurrence.line;
-        let Some(source) = sources.get(file) else {
-            found.uncertain.push(uncertain(
-                file,
-                line,
-                "UNSUPPORTED_FILE",
-                "the name occurs in code this engine does not rewrite (another language, or an \
-                 unreadable file)",
-            ));
-            continue;
-        };
-        let in_code = occurrence.occurrence.context == crate::lexical::Context::Code;
-        match facts.classify(source, start, in_code) {
-            Ok(site) => found.sites.push(site),
-            Err(Some(entry)) => found.uncertain.push(entry),
-            Err(None) => found.other += 1,
-        }
-    }
-    facts.aliases(&sources, &mut found);
-    string_lookups(state, &net, &mut found);
-    for file in &net.unreadable {
-        found.uncertain.push(json!({
-            "file": file,
-            "kind": "UNREADABLE_FILE",
-            "reason": "an indexed file could not be read, so a call in it cannot be ruled out",
-        }));
-    }
-    found.sources = sources;
-    found
+    edges
 }
 
 /// String literals that hold exactly the name. A dynamic lookup — `getattr(x, "name")`,
@@ -329,6 +316,17 @@ fn import_lines(state: &RepositoryState) -> BTreeMap<String, Vec<ImportLine>> {
     lines
 }
 
+/// The byte offset of the identifier `label` the graph places at `line`:`column`.
+fn declaring_offset(source: &Source, label: &str, line: u32, column: u32) -> Option<usize> {
+    let from = source.offset(line, column)?;
+    let next_line = source.offset(line + 1, 1).unwrap_or(source.text.len());
+    let first = source.code.partition_point(|token| token.start < from);
+    (first..source.code.len())
+        .take_while(|index| source.code[*index].start < next_line)
+        .find(|index| source.is_identifier(*index) && source.text_of(*index) == label)
+        .map(|index| source.code[index].start)
+}
+
 impl<'a> Facts<'a> {
     fn gather(
         state: &'a RepositoryState,
@@ -351,15 +349,10 @@ impl<'a> Facts<'a> {
             };
             let file = span.file.replace('\\', "/");
             if let Some(source) = sources.get(&file)
-                && let Some(from) = source.offset(span.start.line, span.start.column)
-                && let Some(index) = (source.code.partition_point(|token| token.start < from)
-                    ..source.code.len())
-                    .take_while(|index| {
-                        source.line_of(source.code[*index].start) == span.start.line
-                    })
-                    .find(|index| source.text_of(*index) == decl.name)
+                && let Some(at) =
+                    declaring_offset(source, &decl.name, span.start.line, span.start.column)
             {
-                other_declarations.insert((file, source.code[index].start));
+                other_declarations.insert((file, at));
             }
         }
         let mut owner_files = BTreeSet::new();
@@ -396,6 +389,65 @@ impl<'a> Facts<'a> {
             owner_unique,
             owner_methods,
             functions: RefCell::new(BTreeMap::new()),
+            bindings: RefCell::new(BTreeMap::new()),
+            exports_itself: OnceCell::new(),
+            owner_default: OnceCell::new(),
+        }
+    }
+
+    /// One unexplained occurrence: an import specifier (an alias is remembered), or a candidate
+    /// call to prove or list.
+    fn examine(
+        &self,
+        occurrence: &RepoOccurrence,
+        sources: &BTreeMap<String, Source>,
+        found: &mut Discovery,
+        aliases: &mut Vec<Alias>,
+    ) {
+        let file = occurrence.file.as_str();
+        let start = occurrence.occurrence.start;
+        let line = occurrence.occurrence.line;
+        let Some(source) = sources.get(file) else {
+            found.uncertain.push(uncertain(
+                file,
+                line,
+                "UNSUPPORTED_FILE",
+                "the name occurs in code this engine does not rewrite (another language, or an \
+                 unreadable file)",
+            ));
+            return;
+        };
+        let in_code = occurrence.occurrence.context == crate::lexical::Context::Code;
+        if in_code
+            && source.family == self.decl.family()
+            && let Some(index) = source.at(start)
+            && let Some(specifier) = imports::specifier(source, index)
+        {
+            if let Some(alias) = specifier.alias {
+                let name = source.text_of(alias).to_owned();
+                if specifier.exported {
+                    found.uncertain.push(uncertain(
+                        file,
+                        line,
+                        "ALIASED_REFERENCE",
+                        &format!(
+                            "re-exported as `{name}`; a call through that name is listed where \
+                             it is found, never rewritten"
+                        ),
+                    ));
+                }
+                aliases.push(Alias {
+                    file: file.to_owned(),
+                    name,
+                    offset: source.code[alias].start,
+                });
+            }
+            return;
+        }
+        match self.classify(source, start, in_code) {
+            Ok(site) => found.sites.push(site),
+            Err(Some(entry)) => found.uncertain.push(entry),
+            Err(None) => found.other += 1,
         }
     }
 
@@ -461,6 +513,41 @@ impl<'a> Facts<'a> {
         }
     }
 
+    /// Every binding of `name` in the file, cached.
+    fn bindings_of(&self, source: &Source, name: &str) -> Rc<Bindings> {
+        let key = (source.path.clone(), name.to_owned());
+        if let Some(found) = self.bindings.borrow().get(&key) {
+            return Rc::clone(found);
+        }
+        let functions = self.functions_of(source);
+        let mut own = Vec::new();
+        if source.path == self.decl.path {
+            own.push(self.decl.ident.0);
+        }
+        if let Some(owner) = self
+            .decl
+            .owner
+            .as_ref()
+            .filter(|owner| owner.file == source.path)
+            && let Some(at) = declaring_offset(source, &owner.label, owner.line, owner.column)
+        {
+            own.push(at);
+        }
+        let lines = self
+            .imports
+            .get(&source.path)
+            .map_or(&[][..], Vec::as_slice);
+        let context = Context {
+            source,
+            functions: &functions,
+            imports: lines,
+            own: &own,
+        };
+        let found = Rc::new(scope::bindings(&context, name));
+        self.bindings.borrow_mut().insert(key, Rc::clone(&found));
+        found
+    }
+
     /// A free function call: graph edge or namespace import.
     fn prove_free(
         &self,
@@ -468,50 +555,14 @@ impl<'a> Facts<'a> {
         start: usize,
         receiver: &Receiver,
     ) -> Result<(bool, &'static str), Refusal> {
-        let file = source.path.as_str();
         // `x.name(...)` in Rust is method-call syntax, which never reaches a free function.
         if source.family == Family::Rust && source.text[..start].trim_end().ends_with('.') {
             return Err(Refusal::Other);
         }
         match receiver {
-            Receiver::Bare => {
-                let edge = self.edges.get(file).and_then(|edges| {
-                    edges.iter().find(|edge| {
-                        edge.start <= start
-                            && start < edge.end
-                            && source.text[edge.start..start].chars().all(|character| {
-                                character.is_alphanumeric()
-                                    || matches!(character, '_' | ':' | '.' | '$')
-                                    || character.is_whitespace()
-                            })
-                    })
-                });
-                let Some(edge) = edge else {
-                    return Err(unproven(
-                        "GRAPH_MISSED",
-                        "the graph records no call here (a macro argument, a conditional import, \
-                         or a dynamic scope), so it is not proven to reach this declaration",
-                    ));
-                };
-                if edge.strong {
-                    return Ok((false, "graph edge"));
-                }
-                if source.family == Family::Script {
-                    return Err(unproven(
-                        "NAME_ONLY_EDGE",
-                        "the graph matched this call by name through an import of the declaring \
-                         module, not through a binding of the name; it may be another module's \
-                         function",
-                    ));
-                }
-                if self.imported_elsewhere(source, file) {
-                    return Err(unproven(
-                        "IMPORTED_ELSEWHERE",
-                        "an import statement in this file binds the name to another module",
-                    ));
-                }
-                Ok((false, "graph edge"))
-            }
+            Receiver::Bare => self
+                .prove_bare(source, start, &self.decl.name)
+                .map(|evidence| (false, evidence)),
             Receiver::Name {
                 token,
                 text,
@@ -537,19 +588,117 @@ impl<'a> Facts<'a> {
         }
     }
 
-    /// Whether an import line of `file` names the declaration's identifier and imports some
-    /// other module.
-    fn imported_elsewhere(&self, source: &Source, file: &str) -> bool {
-        let Some(lines) = self.imports.get(file) else {
-            return false;
-        };
-        lines.iter().any(|line| {
-            line.target.as_deref() != Some(self.decl.path.as_str())
-                && (line.first..=line.last).any(|number| {
-                    line_text(source, number)
-                        .is_some_and(|text| contains_word(text, &self.decl.name))
+    /// The graph edge on the callee at `start`.
+    fn edge_at(&self, source: &Source, start: usize) -> Option<&EdgeAt> {
+        self.edges.get(source.path.as_str())?.iter().find(|edge| {
+            edge.start <= start
+                && start < edge.end
+                && source.text[edge.start..start].chars().all(|character| {
+                    character.is_alphanumeric()
+                        || matches!(character, '_' | ':' | '.' | '$')
+                        || character.is_whitespace()
                 })
         })
+    }
+
+    /// A bare call spelled `spelled` (the declaration's name, or an import alias of it).
+    fn prove_bare(
+        &self,
+        source: &Source,
+        start: usize,
+        spelled: &str,
+    ) -> Result<&'static str, Refusal> {
+        let Some(edge) = self.edge_at(source, start) else {
+            return Err(unproven(
+                "GRAPH_MISSED",
+                "the graph records no call here (a macro argument, a conditional import, or a \
+                 dynamic scope), so it is not proven to reach this declaration",
+            ));
+        };
+        if let Some(refusal) = self.shadowed(source, start, spelled) {
+            return Err(refusal);
+        }
+        if edge.strong {
+            return Ok("graph edge");
+        }
+        if self.imports_exactly(source, start, spelled) {
+            return Ok("graph edge and an exact import of the declaring module");
+        }
+        Err(unproven(
+            "NAME_ONLY_EDGE",
+            "the graph matched this call by name through an import of the declaring module, not \
+             through a binding of the name; it may be a built-in or another module's function",
+        ))
+    }
+
+    /// A binding other than the declaration or an import that may be what `spelled` names here:
+    /// a parameter, a variable, a closure or a pattern of the same name.
+    fn shadowed(&self, source: &Source, start: usize, spelled: &str) -> Option<Refusal> {
+        let bindings = self.bindings_of(source, spelled);
+        let local = bindings
+            .candidates(start)
+            .any(|binding| !matches!(binding.kind, Kind::Declared | Kind::Import(_)));
+        local.then(|| {
+            unproven(
+                "SHADOWED_NAME",
+                format!(
+                    "a local binding of `{spelled}` (a parameter, a variable, a closure or a \
+                     pattern) may be what this calls; it is not proven to be the declaration"
+                ),
+            )
+        })
+    }
+
+    /// Whether the binding of `spelled` at `start` imports exactly the declaration from its
+    /// module, or (with no binding in the file) a glob imports the declaring module.
+    fn imports_exactly(&self, source: &Source, start: usize, spelled: &str) -> bool {
+        let bindings = self.bindings_of(source, spelled);
+        match bindings.resolve(start) {
+            Resolution::To(binding) => match &binding.kind {
+                Kind::Import(imported) => {
+                    imported.target.as_deref() == Some(self.decl.path.as_str())
+                        && imported.name.as_deref() == Some(self.decl.name.as_str())
+                        && (!imported.required || self.exports_itself())
+                }
+                _ => false,
+            },
+            Resolution::Free => self.glob_import(source),
+            Resolution::Unknown => false,
+        }
+    }
+
+    /// `use declaring::*;` or `from declaring import *` in the file. A Python glob skips names
+    /// with a leading underscore and, when the module declares `__all__`, every name it does not
+    /// list.
+    fn glob_import(&self, source: &Source) -> bool {
+        let name = self.decl.name.as_str();
+        let exported = match source.family {
+            Family::Script => false,
+            Family::Rust => true,
+            Family::Python => {
+                let text = &self.decl.source.text;
+                !name.starts_with('_')
+                    && (!text.contains("__all__")
+                        || text.contains(&format!("\"{name}\""))
+                        || text.contains(&format!("'{name}'")))
+            }
+        };
+        exported
+            && self.imports.get(&source.path).is_some_and(|lines| {
+                lines
+                    .iter()
+                    .filter(|line| line.target.as_deref() == Some(self.decl.path.as_str()))
+                    .flat_map(|line| line.first..=line.last)
+                    .filter_map(|number| line_text(source, number))
+                    .any(|text| text.contains('*'))
+            })
+    }
+
+    /// Whether the declaring `CommonJS` module exports the declaration under its own name.
+    fn exports_itself(&self) -> bool {
+        *self
+            .exports_itself
+            .get_or_init(|| exports_itself(&self.decl.source, &self.decl.name))
     }
 
     /// Whether `receiver.name(...)` calls through a namespace import of the declaring module.
@@ -561,43 +710,99 @@ impl<'a> Facts<'a> {
         chained: bool,
         colons: bool,
     ) -> bool {
-        let file = source.path.as_str();
-        let declaring = self.decl.path.as_str();
-        if source.family == Family::Rust && colons {
-            // `self::name` / `super::name` from the declaring file (a `mod tests` inside it),
-            // unless an inline module of that file declares the name again and may be meant.
-            if !chained && matches!(text, "self" | "super") {
-                return file == declaring
-                    && !self
-                        .other_declarations
-                        .iter()
-                        .any(|(other, _)| other == file);
-            }
-            if chained
-                && rust_path(source, token).as_deref() == Some(module_path(declaring).as_str())
-            {
-                return true;
-            }
+        if source.family == Family::Rust {
+            return colons && self.rust_namespace(source, token, text, chained);
         }
-        if chained && source.family != Family::Python {
+        if colons {
             return false;
         }
-        let Some(lines) = self.imports.get(file) else {
+        if chained {
+            return source.family == Family::Python && self.python_dotted_namespace(source, token);
+        }
+        let at = source.code[token].start;
+        let bindings = self.bindings_of(source, text);
+        let Resolution::To(binding) = bindings.resolve(at) else {
             return false;
         };
-        lines
-            .iter()
-            .filter(|line| line.target.as_deref() == Some(declaring))
-            .flat_map(|line| line.first..=line.last)
-            .filter_map(|number| line_text(source, number))
-            .any(|line| match source.family {
-                Family::Script => {
-                    !colons && line.contains("* as") && contains_word(line, text) && !chained
-                }
-                Family::Python => {
-                    !colons && line.trim_start().starts_with("import ") && contains_word(line, text)
-                }
-                Family::Rust => colons && contains_word(line, text),
+        let Kind::Import(imported) = &binding.kind else {
+            return false;
+        };
+        let declaring = self.decl.path.as_str();
+        match (imported.name.as_deref(), source.family) {
+            (None, Family::Python) => {
+                let renamed = source
+                    .at(binding.at)
+                    .is_some_and(|index| index > 0 && source.is(index - 1, "as"));
+                let module = imported.module.as_deref().unwrap_or_default();
+                (renamed || module == text)
+                    && (imported.target.as_deref() == Some(declaring)
+                        || python_module_is(&source.path, module, declaring))
+            }
+            (None, _) => {
+                imported.target.as_deref() == Some(declaring)
+                    && (!imported.required || self.exports_itself())
+            }
+            (Some(name), Family::Python) => imported.module.as_deref().is_some_and(|module| {
+                imports::python_module_files(&source.path, module, name)
+                    .iter()
+                    .any(|file| file == declaring)
+            }),
+            (Some(_), _) => false,
+        }
+    }
+
+    /// Python `import pkg.mod` and `pkg.mod.name(...)`: the dotted receiver is exactly the
+    /// imported module, and that module is the declaring file.
+    fn python_dotted_namespace(&self, source: &Source, token: usize) -> bool {
+        let mut root = token;
+        while root >= 2 && source.is(root - 1, ".") && source.is_identifier(root - 2) {
+            root -= 2;
+        }
+        if root > 0 && matches!(source.text_of(root - 1), "." | "?.") {
+            return false;
+        }
+        let dotted = (root..=token)
+            .map(|at| source.text_of(at))
+            .collect::<String>();
+        let at = source.code[root].start;
+        let bindings = self.bindings_of(source, source.text_of(root));
+        let Resolution::To(binding) = bindings.resolve(at) else {
+            return false;
+        };
+        let Kind::Import(imported) = &binding.kind else {
+            return false;
+        };
+        imported.name.is_none()
+            && imported.module.as_deref() == Some(dotted.as_str())
+            && (imported.target.as_deref() == Some(self.decl.path.as_str())
+                || python_module_is(&source.path, &dotted, &self.decl.path))
+    }
+
+    /// `self::name` / `super::name` from the declaring file, `crate::a::b::name`, or `b::name`
+    /// with `use crate::a::b`.
+    fn rust_namespace(&self, source: &Source, token: usize, text: &str, chained: bool) -> bool {
+        let file = source.path.as_str();
+        let declaring = self.decl.path.as_str();
+        // `self::name` / `super::name` from the declaring file (a `mod tests` inside it),
+        // unless an inline module of that file declares the name again and may be meant.
+        if !chained && matches!(text, "self" | "super") {
+            return file == declaring
+                && !self
+                    .other_declarations
+                    .iter()
+                    .any(|(other, _)| other == file);
+        }
+        if chained && rust_path(source, token).as_deref() == Some(module_path(declaring).as_str()) {
+            return true;
+        }
+        !chained
+            && self.imports.get(file).is_some_and(|lines| {
+                lines
+                    .iter()
+                    .filter(|line| line.target.as_deref() == Some(declaring))
+                    .flat_map(|line| line.first..=line.last)
+                    .filter_map(|number| line_text(source, number))
+                    .any(|line| contains_word(line, text))
             })
     }
 
@@ -614,12 +819,15 @@ impl<'a> Facts<'a> {
                 "the method's owning type is not in the graph, so no receiver can be proven",
             ));
         };
-        let file = source.path.as_str();
-        let visible = file == owner.file
-            || self.owner_files.contains(file)
-            || (self.owner_unique && self.imports_file(file, &owner.file));
+        let visible = self.owner_visible(source);
         let instance = |evidence| Ok((true, evidence));
         let static_form = |evidence| Ok((self.decl.receiver == ReceiverParam::Class, evidence));
+        let unproven_receiver = |text: &str| {
+            Err(unproven(
+                "RECEIVER_UNPROVEN",
+                format!("`{text}` here is not proven to be the owning type"),
+            ))
+        };
         match receiver {
             // A Rust path call `name(...)` never reaches a method.
             Receiver::Bare if source.family == Family::Rust => Err(Refusal::Other),
@@ -633,18 +841,26 @@ impl<'a> Facts<'a> {
             Receiver::SelfType if self.inside_owner_method(source, start, false) => {
                 static_form("receiver is Self inside the owning type")
             }
-            Receiver::This | Receiver::SelfType => Err(unproven(
-                "RECEIVER_UNPROVEN",
-                "this/self/Self here is not proven to be the owning type",
-            )),
-            Receiver::Name { text, .. } if *text == owner.label => {
-                if visible {
+            Receiver::This | Receiver::SelfType => unproven_receiver("this/self/Self"),
+            Receiver::Name {
+                token,
+                text,
+                chained,
+                colons,
+            } if *text == owner.label => {
+                let named = if source.family == Family::Rust {
+                    // `a::b::Owner::m` names the owner only through the owner's own module.
+                    !chained
+                        || rust_path(source, *token).is_some_and(|path| {
+                            path == format!("{}::{}", module_path(&owner.file), owner.label)
+                        })
+                } else {
+                    !chained && !colons && self.names_owner(source, *token)
+                };
+                if visible && named {
                     static_form("receiver names the owning type")
                 } else {
-                    Err(unproven(
-                        "RECEIVER_UNPROVEN",
-                        format!("`{text}` here is not proven to be the owning type"),
-                    ))
+                    unproven_receiver(text)
                 }
             }
             Receiver::Name {
@@ -652,28 +868,19 @@ impl<'a> Facts<'a> {
                 text,
                 chained: false,
                 colons: false,
-            } => {
-                let functions = self.functions_of(source);
-                match bound_type(source, *token, self.imports.get(file), &functions) {
-                    Bound::To(bound) if bound == owner.label && visible => {
-                        instance("receiver variable is bound to the owning type")
-                    }
-                    Bound::To(bound) if bound != owner.label => Err(unproven(
-                        "OTHER_RECEIVER",
-                        format!("`{text}` is bound to `{bound}`, not to `{}`", owner.label),
-                    )),
-                    _ => Err(unproven(
-                        "RECEIVER_UNPROVEN",
-                        format!("the type of `{text}` is not proven"),
-                    )),
+            } => self.prove_variable(source, *token, text, visible),
+            Receiver::Constructed { name, token } | Receiver::CallOf { name, token }
+                if *name == owner.label =>
+            {
+                if visible && self.names_owner(source, *token) {
+                    instance("receiver is a new instance of the owning type")
+                } else {
+                    unproven_receiver(name)
                 }
             }
-            Receiver::Constructed(ty) | Receiver::CallOf(ty) if *ty == owner.label && visible => {
-                instance("receiver is a new instance of the owning type")
-            }
-            Receiver::Constructed(ty) => Err(unproven(
+            Receiver::Constructed { name, .. } => Err(unproven(
                 "OTHER_RECEIVER",
-                format!("the receiver is a `{ty}`, not a `{}`", owner.label),
+                format!("the receiver is a `{name}`, not a `{}`", owner.label),
             )),
             _ => Err(unproven(
                 "RECEIVER_UNPROVEN",
@@ -682,13 +889,109 @@ impl<'a> Facts<'a> {
         }
     }
 
+    /// Whether this file can see the owning type at all: it declares it, the graph links it, or
+    /// it imports the owner's file and no other type has the owner's name.
+    fn owner_visible(&self, source: &Source) -> bool {
+        let Some(owner) = self.decl.owner.as_ref() else {
+            return false;
+        };
+        let file = source.path.as_str();
+        file == owner.file
+            || self.owner_files.contains(file)
+            || (self.owner_unique && self.imports_file(file, &owner.file))
+    }
+
+    /// `variable.method(...)`: the binding of the variable in effect here must be typed as the
+    /// owner.
+    fn prove_variable(
+        &self,
+        source: &Source,
+        token: usize,
+        text: &str,
+        visible: bool,
+    ) -> Result<(bool, &'static str), Refusal> {
+        let owner_label = self
+            .decl
+            .owner
+            .as_ref()
+            .map_or("", |owner| owner.label.as_str());
+        let bindings = self.bindings_of(source, text);
+        if let Resolution::To(binding) = bindings.resolve(source.code[token].start)
+            && let Kind::Typed { ty, token: named } = &binding.kind
+        {
+            if ty != owner_label {
+                return Err(unproven(
+                    "OTHER_RECEIVER",
+                    format!("`{text}` is bound to `{ty}`, not to `{owner_label}`"),
+                ));
+            }
+            if visible && self.names_owner(source, *named) {
+                return Ok((true, "receiver variable is bound to the owning type"));
+            }
+        }
+        Err(unproven(
+            "RECEIVER_UNPROVEN",
+            format!(
+                "the type of `{text}` here is not proven: no single binding of it in effect is \
+                 typed as `{owner_label}`"
+            ),
+        ))
+    }
+
+    /// Whether the type name at code token `token` resolves to the owner: its declaration in
+    /// the owner's file, or an import of it from there. In Rust a type path is not shadowed by a
+    /// local, and [`Self::owner_visible`] decides.
+    fn names_owner(&self, source: &Source, token: usize) -> bool {
+        let Some(owner) = self.decl.owner.as_ref() else {
+            return false;
+        };
+        if source.family == Family::Rust {
+            return true;
+        }
+        let bindings = self.bindings_of(source, source.text_of(token));
+        let Resolution::To(binding) = bindings.resolve(source.code[token].start) else {
+            return false;
+        };
+        match &binding.kind {
+            Kind::Declared => source.path == owner.file,
+            Kind::Import(imported) => {
+                imported.target.as_deref() == Some(owner.file.as_str())
+                    && (imported.name.as_deref() == Some(owner.label.as_str())
+                        || (imported.name.as_deref() == Some("default")
+                            && source.text_of(token) == owner.label
+                            && self.owner_is_default_export()))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the owner's file default-exports the owner (`export default class Owner`,
+    /// `export default Owner`).
+    fn owner_is_default_export(&self) -> bool {
+        *self.owner_default.get_or_init(|| {
+            let Some(owner) = self.decl.owner.as_ref() else {
+                return false;
+            };
+            let Some(source) = Source::open(self.state.root(), &owner.file) else {
+                return false;
+            };
+            (0..source.code.len()).any(|at| {
+                source.is(at, "export")
+                    && source.is(at + 1, "default")
+                    && ((source.is(at + 2, "class") && source.is(at + 3, &owner.label))
+                        || (source.is(at + 2, &owner.label) && source.ends_statement(at + 3)))
+            })
+        })
+    }
+
     /// Every function in the file by its proven range, cached.
-    fn functions_of(&self, source: &Source) -> Vec<Function> {
-        self.functions
-            .borrow_mut()
-            .entry(source.path.clone())
-            .or_insert_with(|| functions_in(self.state, source))
-            .clone()
+    fn functions_of(&self, source: &Source) -> Rc<Vec<Function>> {
+        Rc::clone(
+            self.functions
+                .borrow_mut()
+                .entry(source.path.clone())
+                .or_insert_with(|| Rc::new(functions_in(self.state, source))),
+        )
     }
 
     fn imports_file(&self, file: &str, target: &str) -> bool {
@@ -721,8 +1024,14 @@ impl<'a> Facts<'a> {
         true
     }
 
-    /// Calls through the graph's edges that do not spell the name: `import { f as g }`.
-    fn aliases(&self, sources: &BTreeMap<String, Source>, found: &mut Discovery) {
+    /// Calls through the graph's edges that do not spell the name: `import { f as g }`. Returns
+    /// the positions it handled.
+    fn aliases(
+        &self,
+        sources: &BTreeMap<String, Source>,
+        found: &mut Discovery,
+    ) -> BTreeSet<(String, usize)> {
+        let mut handled = BTreeSet::new();
         for (file, edges) in &self.edges {
             let Some(source) = sources.get(file) else {
                 continue;
@@ -734,6 +1043,7 @@ impl<'a> Facts<'a> {
                 if !source.is_identifier(index) || source.text_of(index) == self.decl.name {
                     continue;
                 }
+                handled.insert((file.clone(), edge.start));
                 let line = source.line_of(edge.start);
                 if self.decl.is_method || !edge.alias || source.family != self.decl.family() {
                     found.uncertain.push(uncertain(
@@ -745,40 +1055,169 @@ impl<'a> Facts<'a> {
                     ));
                     continue;
                 }
-                match shape_at(source, index, 0) {
-                    Shape::Call(list) if matches!(receiver_at(source, index), Receiver::Bare) => {
-                        found.sites.push(Site {
-                            file: file.clone(),
-                            line,
-                            list,
-                            implicit_receiver: false,
-                            evidence: "graph edge through an import alias",
-                        });
-                    }
-                    Shape::Call(_) | Shape::Unparsed => found.uncertain.push(uncertain(
-                        file,
-                        line,
-                        "ALIASED_CALL",
-                        "an aliased call whose arguments could not be read",
-                    )),
-                    _ => found.uncertain.push(uncertain(
-                        file,
-                        line,
-                        "VALUE_USE",
-                        "an import alias used as a value; calls made through it are not rewritten",
-                    )),
-                }
+                self.alias_call(source, index, edge, found);
             }
+        }
+        handled
+    }
+
+    /// One call through an exact import alias.
+    fn alias_call(&self, source: &Source, index: usize, edge: &EdgeAt, found: &mut Discovery) {
+        let file = source.path.as_str();
+        let line = source.line_of(edge.start);
+        match shape_at(source, index, 0) {
+            Shape::Call(list) if matches!(receiver_at(source, index), Receiver::Bare) => {
+                if let Some(Refusal::Unproven(kind, reason)) =
+                    self.shadowed(source, edge.start, source.text_of(index))
+                {
+                    found.uncertain.push(uncertain(file, line, kind, &reason));
+                    return;
+                }
+                found.sites.push(Site {
+                    file: file.to_owned(),
+                    line,
+                    list,
+                    implicit_receiver: false,
+                    evidence: "graph edge through an import alias",
+                });
+            }
+            Shape::Call(_) | Shape::Unparsed => found.uncertain.push(uncertain(
+                file,
+                line,
+                "ALIASED_CALL",
+                "an aliased call whose arguments could not be read",
+            )),
+            _ => found.uncertain.push(uncertain(
+                file,
+                line,
+                "VALUE_USE",
+                "an import alias used as a value; calls made through it are not rewritten",
+            )),
+        }
+    }
+
+    /// Every occurrence of an alias the graph did not link, in its file and the files that
+    /// import that file: listed, never rewritten.
+    fn follow(
+        &self,
+        aliases: &[Alias],
+        handled: &BTreeSet<(String, usize)>,
+        sources: &BTreeMap<String, Source>,
+        found: &mut Discovery,
+    ) {
+        for alias in aliases {
+            let mut files = BTreeSet::from([alias.file.clone()]);
+            files.extend(
+                self.imports
+                    .iter()
+                    .filter(|(_, lines)| {
+                        lines
+                            .iter()
+                            .any(|line| line.target.as_deref() == Some(alias.file.as_str()))
+                    })
+                    .map(|(file, _)| file.clone()),
+            );
+            for file in files {
+                let opened;
+                let source = if let Some(source) = sources.get(&file) {
+                    source
+                } else if let Some(source) = Source::open(self.state.root(), &file) {
+                    opened = source;
+                    &opened
+                } else {
+                    continue;
+                };
+                if source.family != self.decl.family() {
+                    continue;
+                }
+                self.follow_in(alias, source, handled, found);
+            }
+        }
+    }
+
+    fn follow_in(
+        &self,
+        alias: &Alias,
+        source: &Source,
+        handled: &BTreeSet<(String, usize)>,
+        found: &mut Discovery,
+    ) {
+        let file = source.path.as_str();
+        for occurrence in crate::lexical::occurrences(file, &source.text, &alias.name) {
+            let start = occurrence.start;
+            if !occurrence.context.is_code()
+                || (file == alias.file && start == alias.offset)
+                || handled.contains(&(file.to_owned(), start))
+            {
+                continue;
+            }
+            // The alias imported again under the same name is not a call.
+            if let Some(index) = source.at(start)
+                && imports::specifier(source, index).is_some_and(|found| found.alias.is_none())
+            {
+                continue;
+            }
+            found.uncertain.push(uncertain(
+                file,
+                occurrence.line,
+                "ALIAS_REFERENCE",
+                &format!(
+                    "`{}` is another name for the declaration (`{} as {}`); a call through it is \
+                     listed, never rewritten",
+                    alias.name, self.decl.name, alias.name
+                ),
+            ));
         }
     }
 }
 
-/// The innermost function whose range holds `offset`.
-fn innermost(functions: &[Function], offset: usize) -> Option<&Function> {
-    functions
+/// Whether a `CommonJS` module exports `name` as itself (`module.exports = { name }`,
+/// `exports.name = name`, `module.exports.name = name`) and binds that export to nothing else.
+fn exports_itself(source: &Source, name: &str) -> bool {
+    let mut exported = false;
+    for at in 0..source.code.len() {
+        let member = at > 0 && source.is(at - 1, ".");
+        if !source.is(at, "exports") || (member && !source.is(at.wrapping_sub(2), "module")) {
+            continue;
+        }
+        if source.is(at + 1, "=") && source.is(at + 2, "{") {
+            let Some(close) = source.closing(at + 2) else {
+                return false;
+            };
+            for item in at + 3..close {
+                if source.enclosing(item) != Some(at + 2) || !source.is(item, name) {
+                    continue;
+                }
+                if !matches!(source.text_of(item - 1), "{" | ",") {
+                    continue;
+                }
+                if !matches!(source.text_of(item + 1), "," | "}") {
+                    return false;
+                }
+                exported = true;
+            }
+        } else if source.is(at + 1, ".") && source.is(at + 2, name) && source.is(at + 3, "=") {
+            if !(source.is(at + 4, name) && source.ends_statement(at + 5)) {
+                return false;
+            }
+            exported = true;
+        }
+    }
+    exported
+}
+
+/// Whether the Python module `module` (dotted, maybe relative) imported from `importing` is the
+/// file `declaring`.
+fn python_module_is(importing: &str, module: &str, declaring: &str) -> bool {
+    let (parent, last) = module.rsplit_once('.').unwrap_or(("", module));
+    let parent = if parent.is_empty() && module.starts_with('.') {
+        "."
+    } else {
+        parent
+    };
+    imports::python_module_files(importing, parent, last)
         .iter()
-        .filter(|function| function.start <= offset && offset < function.end)
-        .min_by_key(|function| function.end - function.start)
+        .any(|file| file == declaring)
 }
 
 /// The uncertain entry for an occurrence that is not a call.
@@ -956,7 +1395,12 @@ fn member(source: &Source, separator: usize, colons: bool) -> Receiver {
         let chained = at
             .checked_sub(1)
             .is_some_and(|before| matches!(source.text_of(before), "." | "?." | "::"));
-        if !chained && !colons && matches!(text, "this" | "self" | "cls") {
+        let this = match source.family {
+            Family::Script => text == "this",
+            Family::Python => matches!(text, "self" | "cls"),
+            Family::Rust => text == "self",
+        };
+        if !chained && !colons && this {
             return Receiver::This;
         }
         if !chained && colons && text == "Self" {
@@ -976,9 +1420,10 @@ fn member(source: &Source, separator: usize, colons: bool) -> Receiver {
                 return Receiver::Unknown;
             };
             match open.checked_sub(1) {
-                Some(name) if source.is_identifier(name) => {
-                    Receiver::Constructed(source.text_of(name).to_owned())
-                }
+                Some(name) if source.is_identifier(name) => Receiver::Constructed {
+                    name: source.text_of(name).to_owned(),
+                    token: name,
+                },
                 _ => Receiver::Unknown,
             }
         }
@@ -997,18 +1442,25 @@ fn constructed(source: &Source, close: usize) -> Receiver {
     let name = source.text_of(callee).to_owned();
     let before = callee.checked_sub(1).map_or("", |at| source.text_of(at));
     match source.family {
-        Family::Script if before == "new" => Receiver::Constructed(name),
+        Family::Script if before == "new" => Receiver::Constructed {
+            name,
+            token: callee,
+        },
         Family::Rust
             if before == "::"
                 && matches!(name.as_str(), "new" | "default")
                 && callee >= 2
                 && source.is_identifier(callee - 2) =>
         {
-            Receiver::CallOf(source.text_of(callee - 2).to_owned())
+            Receiver::CallOf {
+                name: source.text_of(callee - 2).to_owned(),
+                token: callee - 2,
+            }
         }
-        Family::Python | Family::Rust if !matches!(before, "." | "::" | "?.") => {
-            Receiver::CallOf(name)
-        }
+        Family::Python | Family::Rust if !matches!(before, "." | "::" | "?.") => Receiver::CallOf {
+            name,
+            token: callee,
+        },
         _ => Receiver::Unknown,
     }
 }
@@ -1022,195 +1474,4 @@ fn receiver_in_text(source: &Source, start: usize) -> Receiver {
     } else {
         Receiver::Bare
     }
-}
-
-/// The type a variable is bound to: the one binding of it in the innermost function around
-/// `use_at` (parameters included), or, when that function binds it nowhere, the one binding of
-/// it at module level. Two bindings, a binding after the use, or a binding of no known type
-/// prove nothing.
-fn bound_type(
-    source: &Source,
-    use_at: usize,
-    imports: Option<&Vec<ImportLine>>,
-    functions: &[Function],
-) -> Bound {
-    let name = source.text_of(use_at);
-    let use_offset = source.code.get(use_at).map_or(0, |token| token.start);
-    let mut bindings: Vec<(usize, Binds)> = Vec::new();
-    for index in 0..source.code.len() {
-        if !source.is_identifier(index) || source.text_of(index) != name {
-            continue;
-        }
-        if index > 0 && matches!(source.text_of(index - 1), "." | "?." | "::") {
-            continue;
-        }
-        let line = source.line_of(source.code[index].start);
-        if imports.is_some_and(|lines| {
-            lines
-                .iter()
-                .any(|import| (import.first..=import.last).contains(&line))
-        }) {
-            bindings.push((index, Binds::Untyped));
-            continue;
-        }
-        if let Some(binding) = binding_at(source, index) {
-            bindings.push((index, binding));
-        }
-    }
-    let offset_of = |index: usize| source.code[index].start;
-    let scoped = innermost(functions, use_offset).map(|function| {
-        bindings
-            .iter()
-            .filter(|(index, _)| (function.start..function.end).contains(&offset_of(*index)))
-            .collect::<Vec<_>>()
-    });
-    let chosen = match scoped {
-        Some(local) if !local.is_empty() => local,
-        _ => bindings
-            .iter()
-            .filter(|(index, _)| innermost(functions, offset_of(*index)).is_none())
-            .collect(),
-    };
-    match chosen.as_slice() {
-        [(index, Binds::Typed(ty))] if *index < use_at => Bound::To(ty.clone()),
-        _ => Bound::Unknown,
-    }
-}
-
-fn typed(found: Option<String>) -> Binds {
-    found.map_or(Binds::Untyped, Binds::Typed)
-}
-
-/// What the occurrence at code token `index` binds, or `None` when it binds nothing (a use).
-fn binding_at(source: &Source, index: usize) -> Option<Binds> {
-    let previous = index.checked_sub(1).map_or("", |at| source.text_of(at));
-    let before = index.checked_sub(2).map_or("", |at| source.text_of(at));
-    let next = source.text_of(index + 1);
-    if matches!(next, "." | "?.") || (next == "?" && source.is(index + 2, ".")) {
-        return None;
-    }
-    let declared =
-        matches!(previous, "const" | "let" | "var") || (previous == "mut" && before == "let");
-    if declared {
-        return Some(match next {
-            "=" => typed(typed_value(source, index + 2)),
-            ":" => typed(typed_annotation(source, index + 2)),
-            _ => Binds::Untyped,
-        });
-    }
-    if matches!(
-        previous,
-        "for"
-            | "as"
-            | "lambda"
-            | "def"
-            | "class"
-            | "function"
-            | "fn"
-            | "import"
-            | "static"
-            | "global"
-            | "nonlocal"
-            | "catch"
-            | "except"
-    ) || (previous == "mut" && before != "&")
-        || (previous == "|" && matches!(next, "|" | "," | ":"))
-    {
-        return Some(Binds::Untyped);
-    }
-    let enclosing = source.enclosing(index);
-    let opener = enclosing.map_or("", |at| source.text_of(at));
-    if next == ":" && previous != "?" {
-        if opener == "(" || (opener.is_empty() && source.family == Family::Python) {
-            return Some(typed(typed_annotation(source, index + 2)));
-        }
-        return None;
-    }
-    if next == "=" || is_compound_assignment(next) {
-        if opener == "(" && matches!(previous, "(" | ",") {
-            return Some(Binds::Untyped);
-        }
-        return Some(if next == "=" {
-            typed(typed_value(source, index + 2))
-        } else {
-            Binds::Untyped
-        });
-    }
-    if opener == "(" && matches!(previous, "(" | ",") && matches!(next, "," | ")") {
-        return enclosing
-            .filter(|open| is_parameter_list(source, *open))
-            .map(|_| Binds::Untyped);
-    }
-    None
-}
-
-fn is_compound_assignment(text: &str) -> bool {
-    text.len() >= 2
-        && text.ends_with('=')
-        && !matches!(text, "==" | "!=" | "<=" | ">=" | "===" | "!==" | "=>")
-}
-
-/// Whether the `(` at `open` starts a parameter list rather than call arguments.
-fn is_parameter_list(source: &Source, open: usize) -> bool {
-    let before = open.checked_sub(1).map_or("", |at| source.text_of(at));
-    let two_before = open.checked_sub(2).map_or("", |at| source.text_of(at));
-    if matches!(before, "function" | "fn" | "def" | "lambda")
-        || matches!(two_before, "function" | "fn" | "def")
-    {
-        return true;
-    }
-    source
-        .closing(open)
-        .is_some_and(|close| matches!(source.text_of(close + 1), "=>" | "{"))
-}
-
-/// `T` in `= new T(...)`, `= T(...)`, `= T { .. }`, `= T::new(...)`.
-fn typed_value(source: &Source, at: usize) -> Option<String> {
-    match source.family {
-        Family::Script => (source.is(at, "new")
-            && source.is_identifier(at + 1)
-            && matches!(source.text_of(at + 2), "(" | "<"))
-        .then(|| source.text_of(at + 1).to_owned()),
-        Family::Python => (source.is_identifier(at) && source.is(at + 1, "("))
-            .then(|| source.text_of(at).to_owned()),
-        Family::Rust => {
-            if !source.is_identifier(at) {
-                return None;
-            }
-            let name = source.text_of(at).to_owned();
-            if matches!(source.text_of(at + 1), "{" | "(") {
-                return Some(name);
-            }
-            (source.is(at + 1, "::")
-                && matches!(source.text_of(at + 2), "new" | "default")
-                && source.is(at + 3, "("))
-            .then_some(name)
-        }
-    }
-}
-
-/// `T` in `: T`, `: &T`, `: &mut T`, `: &'a T`.
-fn typed_annotation(source: &Source, mut at: usize) -> Option<String> {
-    while matches!(source.text_of(at), "&" | "&&" | "mut" | "dyn" | "impl")
-        || source.text_of(at).starts_with('\'')
-    {
-        at += 1;
-    }
-    // A path names its last segment: `crate::token::TokenStore`, `models.Box`.
-    while source.is_identifier(at)
-        && matches!(source.text_of(at + 1), "::" | ".")
-        && source.is_identifier(at + 2)
-    {
-        at += 2;
-    }
-    if !source.is_identifier(at) {
-        return None;
-    }
-    let after = source.text_of(at + 1);
-    let next_line = source
-        .code
-        .get(at + 1)
-        .is_none_or(|token| source.line_of(token.start) != source.line_of(source.code[at].start));
-    (next_line || matches!(after, "," | ")" | "=" | ";" | "<" | "{"))
-        .then(|| source.text_of(at).to_owned())
 }

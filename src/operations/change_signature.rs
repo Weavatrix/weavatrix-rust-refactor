@@ -5,20 +5,25 @@
 //! keeps an old name: it keeps an argument the function no longer takes, or binds an argument
 //! to the wrong parameter, and in JavaScript or Python nothing complains until it runs.
 //!
-//! So a call is rewritten only on evidence ([`sites`] says which), and the argument is chosen
-//! the way the call actually binds it ([`args`]): `self` counted by call syntax, Python keyword
-//! arguments by name. Every other occurrence of the name in an indexed file — a call the graph
-//! did not record, a receiver of another or unknown type, `f.call(...)`, a function passed as a
-//! value, a same-named declaration — lands in `uncertainReferences`.
+//! So a call is rewritten only on evidence ([`sites`] says which, through the binding in effect
+//! at the call that [`scope`] finds), and the argument is chosen the way the call actually binds
+//! it ([`args`]): `self` counted by call syntax, Python keyword arguments by name. Every other
+//! occurrence of the name in an indexed file — a call the graph did not record, a name a local
+//! binding shadows, a receiver of another or unknown type, `f.call(...)`, a function passed as a
+//! value, a same-named declaration, a call through an `as` alias ([`imports`]) — lands in
+//! `uncertainReferences`.
 //!
 //! What cannot be made safe is refused rather than planned: a language whose call surgery is not
-//! implemented (`NOT_SUPPORTED`), a parameter the body still reads (`BLOCKED`), a new parameter
-//! whose name the body already uses (`CONFLICT`), a Rust parameter without an explicit type
-//! (`INVALID_ARGS`). In Rust a `default` is the value each existing call passes, since Rust has
-//! no default parameters.
+//! implemented, or a `const` whose type annotation fixes the signature (`NOT_SUPPORTED`); a
+//! parameter the body or another parameter's default still reads, or a body that reads
+//! `arguments` (`BLOCKED`); a new parameter whose name the body already uses (`CONFLICT`); a Rust
+//! parameter without an explicit type (`INVALID_ARGS`). In Rust a `default` is the value each
+//! existing call passes, since Rust has no default parameters.
 
 mod args;
+mod imports;
 mod params;
+mod scope;
 mod sites;
 mod source;
 
@@ -116,9 +121,33 @@ fn refusal(status: &str, reason: impl Into<String>) -> Value {
 /// The 1-based lines of the body where `name` is read as a variable: not as a property
 /// (`x.name`), an object or struct key (`{ name: 1 }`), or a Python keyword (`f(name=1)`).
 fn body_uses(decl: &Declaration, name: &str) -> Vec<u32> {
-    let Some((start, end)) = decl.body else {
+    decl.body
+        .map(|(start, end)| reads_in(decl, start, end, name))
+        .unwrap_or_default()
+}
+
+/// The lines of the other parameters (their defaults and types) that read `name`. In
+/// JavaScript/TypeScript a parameter's default (`factor = legacy`) or type (`typeof legacy`)
+/// sees the parameters before it; Python defaults are evaluated outside the function and Rust
+/// has none.
+fn parameter_uses(decl: &Declaration, index: usize, name: &str) -> Vec<u32> {
+    if decl.family() != Family::Script {
         return Vec::new();
-    };
+    }
+    let mut lines = decl
+        .list
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at != index)
+        .flat_map(|(_, item)| reads_in(decl, item.start, item.end, name))
+        .collect::<Vec<_>>();
+    lines.dedup();
+    lines
+}
+
+/// The lines in `start..end` of the declaration's file where `name` is read as a variable.
+fn reads_in(decl: &Declaration, start: usize, end: usize, name: &str) -> Vec<u32> {
     let body = &decl.source.text[start..end];
     let python = decl.family() == Family::Python;
     let mut lines = crate::lexical::occurrences(&decl.path, body, name)
@@ -184,8 +213,18 @@ fn check(decl: &Declaration, change: &Change) -> Result<(), Value> {
     match change {
         Change::Remove { index } => check_remove(decl, *index),
         Change::Add {
-            name, default, ty, ..
-        } => check_add(decl, name, default.as_deref(), ty.as_deref()),
+            name,
+            default,
+            ty,
+            value,
+        } => {
+            check_add(decl, name, default.as_deref(), ty.as_deref())?;
+            // Passing a value at each call changes what `arguments` sees.
+            if value.is_some() {
+                reads_arguments(decl)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -225,7 +264,9 @@ fn check_remove(decl: &Declaration, index: usize) -> Result<(), Value> {
         .names
         .iter()
         .flat_map(|name| {
-            body_uses(decl, name).into_iter().map(move |line| {
+            let mut lines = body_uses(decl, name);
+            lines.extend(parameter_uses(decl, index, name));
+            lines.into_iter().map(move |line| {
                 json!({
                     "kind": "PARAMETER_STILL_USED",
                     "file": decl.path,
@@ -236,16 +277,39 @@ fn check_remove(decl: &Declaration, index: usize) -> Result<(), Value> {
         })
         .collect::<Vec<_>>();
     if uses.is_empty() {
-        return Ok(());
+        return reads_arguments(decl);
     }
     Err(json!({
         "status": "BLOCKED",
         "reason": format!(
-            "the body still reads `{}`; removing the parameter would leave an unresolved name \
-             (or silently bind an outer one). Remove those uses first.",
+            "the body or another parameter's default still reads `{}`; removing the parameter \
+             would leave an unresolved name (or silently bind an outer one). Remove those uses \
+             first.",
             param.names.join("`, `")
         ),
         "uses": uses,
+    }))
+}
+
+/// JavaScript's `arguments` reads the arguments by position, so a call that passes one fewer
+/// (or one more) changes what `arguments[i]` and `arguments.length` see.
+fn reads_arguments(decl: &Declaration) -> Result<(), Value> {
+    let lines = if decl.family() == Family::Script {
+        body_uses(decl, "arguments")
+    } else {
+        Vec::new()
+    };
+    if lines.is_empty() {
+        return Ok(());
+    }
+    Err(json!({
+        "status": "BLOCKED",
+        "reason": "the body reads the `arguments` object, which sees arguments by position; \
+                   changing how many each call passes changes what it reads",
+        "uses": lines
+            .into_iter()
+            .map(|line| json!({"kind": "ARGUMENTS_OBJECT", "file": decl.path, "line": line}))
+            .collect::<Vec<_>>(),
     }))
 }
 
