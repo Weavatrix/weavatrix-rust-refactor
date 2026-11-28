@@ -167,39 +167,353 @@ pub(crate) fn bare_name(label: &str) -> &str {
 /// What calls a declaration without naming it in code: an entry point or a framework binding.
 ///
 /// `main`, a `#[test]` or `#[no_mangle]` function, a `#[tokio::main]` entry, a Flask
-/// `@app.route` handler, a pytest fixture, a Java `@Test` — nothing in the repository calls
-/// them, and deleting them still breaks the build, the test suite or the service. `leading` is
-/// the declaration's attached trivia (`source[range.leading..range.start]`). Attributes that only
-/// tune compilation or lints (`#[inline]`, `#[must_use]`, `#[allow(...)]`, `#[cfg(...)]`,
-/// `#[derive(...)]`, `@staticmethod`, `@property`, `@Override`) are not bindings.
+/// `@app.route` handler, a pytest fixture, a Java `@Test`, a Python special method (`__str__`,
+/// `__enter__`) — nothing in the repository calls them, and deleting them still breaks the
+/// build, the test suite or the service. `leading` is the declaration's attached trivia
+/// (`source[range.leading..range.start]`). Attributes that only tune compilation or lints
+/// (`#[inline]`, `#[must_use]`, `#[allow(...)]`, `#[cfg(...)]`, `#[derive(...)]`,
+/// `@staticmethod`, `@property`, `@Override`, `@Deprecated`) are not bindings. `#[cfg_attr(p,
+/// a, b)]` binds when `a` or `b` does, and `#[unsafe(no_mangle)]` when `no_mangle` does, however
+/// many lines the attribute spans. An annotation inside a comment binds nothing.
+///
+/// An override is not a binding but dispatch, which [`dispatch`] reports.
+///
+/// Any attribute or decorator outside the inert lists gives `Some`, including one this module
+/// does not recognise; [`certain_binding`] tells the two apart.
 pub(crate) fn binding(name: &str, leading: &str) -> Option<String> {
-    if name == "main" || name == "__main__" {
-        return Some(format!("`{name}` is a program entry point"));
+    classify_binding(name, leading).map(|found| match found {
+        Binding::Certain(reason) | Binding::Unrecognised(reason) => reason,
+    })
+}
+
+/// [`binding`], but only when something is known to call the declaration through it: `main`, a
+/// special method, `#[test]`, `#[no_mangle]`, a route, a fixture, a Java `@Test`, a C# `[Fact]`.
+///
+/// An attribute or decorator this module does not recognise — `#[tracing::instrument]`, a
+/// logging wrapper defined two lines above — gives `None` here and `Some` from [`binding`]: it
+/// may register the declaration where no repository text names it, or only wrap it, and nothing
+/// says which. Deleting such a declaration is unproven, not known to break.
+pub(crate) fn certain_binding(name: &str, leading: &str) -> Option<String> {
+    match classify_binding(name, leading)? {
+        Binding::Certain(reason) => Some(reason),
+        Binding::Unrecognised(_) => None,
     }
-    for line in leading.lines().map(str::trim) {
-        if let Some(attribute) = line.strip_prefix("#[") {
-            let path = attribute
-                .split(['(', ']', '=', ' '])
-                .next()
-                .unwrap_or_default();
-            let head = path.split("::").next().unwrap_or_default();
-            if !RUST_INERT.contains(&head) {
-                return Some(format!("bound by the attribute `#[{path}]`"));
+}
+
+/// What a runtime calls by its name alone, by the declaring file's language: a C# `Main`, a Go
+/// `init` or `TestXxx` in a `_test.go` file, a Windows `WinMain` or `DllMain`, a Python test
+/// function in a `test_*.py` module or a `pytest_*` hook.
+///
+/// [`binding`] knows `main` in every language. These names are entry points only in their own
+/// language — a JavaScript function called `Main` or `init` is an ordinary function — so they
+/// need the path.
+pub(crate) fn runtime_entry(path: &str, name: &str) -> Option<String> {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let python_test_module = stem.starts_with("test_") || stem.ends_with("_test");
+    let reason = match extension(path) {
+        "cs" | "vb" | "fs" if name == "Main" => "the program entry point the .NET runtime calls",
+        "go" if name == "init" => "a package initialiser the Go runtime runs before `main`",
+        "go" if stem.ends_with("_test") && go_test_function(name) => {
+            "a test, benchmark, example or fuzz target `go test` finds by its name"
+        }
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" if WINDOWS_ENTRIES.contains(&name) => {
+            "an entry point the Windows loader calls"
+        }
+        "py" if name.starts_with("pytest_") => "a pytest hook the plugin manager calls by name",
+        "py" if python_test_module && name.starts_with("test") => {
+            "a test pytest or unittest collects by its name"
+        }
+        "py" if python_test_module && PYTHON_TEST_HOOKS.contains(&name) => {
+            "a setup or teardown hook the test runner calls by its name"
+        }
+        _ => return None,
+    };
+    Some(format!("`{name}` is {reason}"))
+}
+
+/// Windows entry points besides `main`.
+const WINDOWS_ENTRIES: [&str; 6] = [
+    "WinMain",
+    "wWinMain",
+    "wmain",
+    "DllMain",
+    "_tmain",
+    "_tWinMain",
+];
+
+/// Module- and class-level hooks pytest and unittest call in a test module.
+const PYTHON_TEST_HOOKS: [&str; 10] = [
+    "setup_module",
+    "teardown_module",
+    "setup_function",
+    "teardown_function",
+    "setup_method",
+    "teardown_method",
+    "setup_class",
+    "teardown_class",
+    "setUpModule",
+    "tearDownModule",
+];
+
+/// `TestXxx`, `BenchmarkXxx`, `ExampleXxx`, `FuzzXxx`: the prefix, then nothing or a character
+/// that is not a lower-case letter (`Testing` is not a test).
+fn go_test_function(name: &str) -> bool {
+    ["Test", "Benchmark", "Example", "Fuzz"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.starts_with(|character: char| character.is_lowercase()))
+        })
+}
+
+/// How an attribute, a decorator or a name ties a declaration to something that calls it.
+enum Binding {
+    /// Known to be called without being named.
+    Certain(String),
+    /// Not inert, but not recognised either.
+    Unrecognised(String),
+}
+
+fn classify_binding(name: &str, leading: &str) -> Option<Binding> {
+    if name == "main" || name == "__main__" {
+        return Some(Binding::Certain(format!(
+            "`{name}` is a program entry point"
+        )));
+    }
+    if name.len() > 4 && name.starts_with("__") && name.ends_with("__") {
+        return Some(Binding::Certain(format!(
+            "`{name}` is a special method the runtime calls without naming it"
+        )));
+    }
+    let mut unrecognised = None;
+    let mut lines = leading.lines().map(str::trim);
+    let mut in_comment = false;
+    while let Some(line) = lines.next() {
+        if in_comment {
+            in_comment = !line.contains("*/");
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix("/*") {
+            in_comment = !comment.contains("*/");
+            continue;
+        }
+        let found = if let Some(attribute) = line.strip_prefix("#[") {
+            let mut text = attribute.to_owned();
+            let mut end = attribute_end(&text);
+            while end.is_none() {
+                let Some(next) = lines.next() else {
+                    break;
+                };
+                text.push('\n');
+                text.push_str(next);
+                end = attribute_end(&text);
             }
+            rust_attribute(&text[..end.unwrap_or(text.len())])
         } else if let Some(decorator) = line.strip_prefix('@') {
-            let path = decorator.split(['(', ' ']).next().unwrap_or_default();
-            let head = path.split('.').next().unwrap_or_default();
-            let tail = path.rsplit('.').next().unwrap_or_default();
-            if !DECORATOR_INERT.contains(&head) && !DECORATOR_INERT.contains(&tail) {
-                return Some(format!("bound by the decorator `@{path}`"));
+            decorator_binding(decorator)
+        } else if let Some(attribute) = line.strip_prefix('[').filter(|_| !line.starts_with("[[")) {
+            csharp_attribute(attribute)
+        } else {
+            None
+        };
+        match found {
+            Some(Binding::Certain(reason)) => return Some(Binding::Certain(reason)),
+            Some(other) => unrecognised = unrecognised.or(Some(other)),
+            None => {}
+        }
+    }
+    unrecognised
+}
+
+fn unrecognised(what: &str) -> Binding {
+    Binding::Unrecognised(format!(
+        "it carries {what}, which this tool does not recognise: it may register the declaration \
+         where no repository text names it, or only wrap it"
+    ))
+}
+
+/// A Rust attribute's binding, given the text inside `#[...]`.
+fn rust_attribute(content: &str) -> Option<Binding> {
+    let mut paths = Vec::new();
+    rust_paths(content, &mut paths);
+    let certain = paths.iter().find(|path| {
+        let tail = path.rsplit("::").next().unwrap_or_default();
+        RUST_CERTAIN.contains(&tail)
+    });
+    match (certain, paths.first()) {
+        (Some(path), _) => Some(Binding::Certain(format!(
+            "bound by the attribute `#[{path}]`"
+        ))),
+        (None, Some(path)) => Some(unrecognised(&format!("the attribute `#[{path}]`"))),
+        (None, None) => None,
+    }
+}
+
+/// A decorator or annotation's binding, given the text after `@`.
+fn decorator_binding(decorator: &str) -> Option<Binding> {
+    let path = decorator.split(['(', ' ']).next().unwrap_or_default();
+    let head = path.split('.').next().unwrap_or_default();
+    let tail = path.rsplit('.').next().unwrap_or_default();
+    if path.is_empty() || DECORATOR_INERT.contains(&head) || DECORATOR_INERT.contains(&tail) {
+        return None;
+    }
+    Some(if head == "pytest" || DECORATOR_CERTAIN.contains(&tail) {
+        Binding::Certain(format!("bound by the decorator `@{path}`"))
+    } else {
+        unrecognised(&format!("the decorator `@{path}`"))
+    })
+}
+
+/// A C# attribute's binding — `[Fact]`, `[TestMethod]`, `[HttpGet("x")]` — given the text after
+/// `[`.
+fn csharp_attribute(attribute: &str) -> Option<Binding> {
+    let path = attribute
+        .split(['(', ']', ',', ' '])
+        .next()
+        .unwrap_or_default();
+    let path = path.strip_suffix("Attribute").unwrap_or(path);
+    let named = path.starts_with(char::is_alphabetic)
+        && path
+            .chars()
+            .all(|character| character.is_alphanumeric() || matches!(character, '_' | '.'));
+    if !named || CSHARP_INERT.contains(&path) {
+        return None;
+    }
+    let tail = path.rsplit('.').next().unwrap_or_default();
+    Some(if CSHARP_CERTAIN.contains(&tail) {
+        Binding::Certain(format!("bound by the attribute `[{path}]`"))
+    } else {
+        unrecognised(&format!("the attribute `[{path}]`"))
+    })
+}
+
+/// The byte where a Rust attribute's `#[` is closed, given the text after `#[`.
+fn attribute_end(text: &str) -> Option<usize> {
+    let mut depth = 1_u32;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if quoted {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
             }
+            continue;
+        }
+        match character {
+            '"' => quoted = true,
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (character == ']').then_some(index);
+                }
+            }
+            _ => {}
         }
     }
     None
 }
 
+/// Every attribute path in `content` (the text inside `#[...]`) that is not inert, looking
+/// through `cfg_attr(p, a, b)` and `unsafe(...)`.
+fn rust_paths(content: &str, paths: &mut Vec<String>) {
+    let content = content.trim();
+    let split = content
+        .find(|character: char| matches!(character, '(' | '=' | '[') || character.is_whitespace())
+        .unwrap_or(content.len());
+    let path = &content[..split];
+    let head = path.split("::").next().unwrap_or_default();
+    if matches!(head, "cfg_attr" | "unsafe") {
+        let Some(arguments) = parenthesized(&content[split..]) else {
+            // An attribute this cannot read is not proven inert.
+            paths.push(path.to_owned());
+            return;
+        };
+        let skip = usize::from(head == "cfg_attr");
+        for part in top_level_parts(arguments).into_iter().skip(skip) {
+            rust_paths(part, paths);
+        }
+        return;
+    }
+    if !path.is_empty() && !RUST_INERT.contains(&head) {
+        paths.push(path.to_owned());
+    }
+}
+
+/// The text inside the parentheses `text` opens with, or `None` when they do not close.
+fn parenthesized(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let inner = text.strip_prefix('(')?;
+    let mut depth = 1_u32;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, character) in inner.char_indices() {
+        if quoted {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match character {
+            '"' => quoted = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&inner[..index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `text` split at the commas outside every bracket and string, each part trimmed.
+fn top_level_parts(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_u32;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut from = 0_usize;
+    for (index, character) in text.char_indices() {
+        if quoted {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match character {
+            '"' => quoted = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(text[from..index].trim());
+                from = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[from..].trim());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
 /// Rust attributes that tune compilation or lints and bind nothing.
-const RUST_INERT: [&str; 18] = [
+const RUST_INERT: [&str; 20] = [
+    "path",
+    "serde",
+    "default",
     "inline",
     "must_use",
     "allow",
@@ -209,7 +523,6 @@ const RUST_INERT: [&str; 18] = [
     "forbid",
     "doc",
     "cfg",
-    "cfg_attr",
     "track_caller",
     "cold",
     "derive",
@@ -221,7 +534,7 @@ const RUST_INERT: [&str; 18] = [
 ];
 
 /// Decorators and annotations that change how a function is called, not whether it is.
-const DECORATOR_INERT: [&str; 14] = [
+const DECORATOR_INERT: [&str; 24] = [
     "staticmethod",
     "classmethod",
     "property",
@@ -236,7 +549,453 @@ const DECORATOR_INERT: [&str; 14] = [
     "typing",
     "Override",
     "dataclass",
+    "contextmanager",
+    "asynccontextmanager",
+    "contextlib",
+    "final",
+    "Deprecated",
+    "deprecated",
+    "SuppressWarnings",
+    "SafeVarargs",
+    "Nullable",
+    "NonNull",
 ];
+
+/// C# attributes that annotate a member without registering it anywhere.
+const CSHARP_INERT: [&str; 8] = [
+    "Obsolete",
+    "MethodImpl",
+    "DebuggerStepThrough",
+    "DebuggerHidden",
+    "DebuggerNonUserCode",
+    "Pure",
+    "SuppressMessage",
+    "ExcludeFromCodeCoverage",
+];
+
+/// Last segments of Rust attributes that make a harness, the linker or a framework call the
+/// item: tests and benches, async-runtime entries, exported symbols, proc macros, routes.
+const RUST_CERTAIN: [&str; 30] = [
+    "test",
+    "bench",
+    "main",
+    "rstest",
+    "fixture",
+    "test_case",
+    "quickcheck",
+    "proptest",
+    "no_mangle",
+    "export_name",
+    "link_section",
+    "used",
+    "proc_macro",
+    "proc_macro_derive",
+    "proc_macro_attribute",
+    "panic_handler",
+    "global_allocator",
+    "alloc_error_handler",
+    "wasm_bindgen",
+    "ctor",
+    "dtor",
+    "pyfunction",
+    "pymethods",
+    "napi",
+    "get",
+    "post",
+    "put",
+    "delete",
+    "patch",
+    "route",
+];
+
+/// Last segments of decorators and annotations that register the declaration with a test
+/// runner, a router, a scheduler, a dependency-injection container or an event source.
+const DECORATOR_CERTAIN: [&str; 63] = [
+    // Python: routes, CLIs, tasks, signals, registries, fixtures.
+    "route",
+    "get",
+    "post",
+    "put",
+    "delete",
+    "patch",
+    "head",
+    "options",
+    "websocket",
+    "api_view",
+    "command",
+    "group",
+    "task",
+    "shared_task",
+    "receiver",
+    "register",
+    "fixture",
+    "hookimpl",
+    "listens_for",
+    "on_event",
+    "on",
+    "event",
+    "callback",
+    "handler",
+    "subscribe",
+    // Java and Kotlin: tests, lifecycle, Spring.
+    "Test",
+    "ParameterizedTest",
+    "RepeatedTest",
+    "TestFactory",
+    "TestTemplate",
+    "BeforeEach",
+    "AfterEach",
+    "BeforeAll",
+    "AfterAll",
+    "Before",
+    "After",
+    "BeforeClass",
+    "AfterClass",
+    "Bean",
+    "GetMapping",
+    "PostMapping",
+    "PutMapping",
+    "DeleteMapping",
+    "PatchMapping",
+    "RequestMapping",
+    "EventListener",
+    "Scheduled",
+    "PostConstruct",
+    "PreDestroy",
+    "KafkaListener",
+    "Subscribe",
+    // TypeScript: Angular and NestJS.
+    "HostListener",
+    "Input",
+    "Output",
+    "Get",
+    "Post",
+    "Put",
+    "Delete",
+    "Patch",
+    "Cron",
+    "OnEvent",
+    "MessagePattern",
+    // Swift.
+    "main",
+];
+
+/// C# attributes that make a test runner, a router or the runtime call the member.
+const CSHARP_CERTAIN: [&str; 28] = [
+    "Fact",
+    "Theory",
+    "Test",
+    "TestCase",
+    "TestCaseSource",
+    "TestMethod",
+    "DataTestMethod",
+    "SetUp",
+    "TearDown",
+    "OneTimeSetUp",
+    "OneTimeTearDown",
+    "TestInitialize",
+    "TestCleanup",
+    "ClassInitialize",
+    "ClassCleanup",
+    "AssemblyInitialize",
+    "HttpGet",
+    "HttpPost",
+    "HttpPut",
+    "HttpDelete",
+    "HttpPatch",
+    "Route",
+    "UnmanagedCallersOnly",
+    "ModuleInitializer",
+    "Benchmark",
+    "GlobalSetup",
+    "FunctionName",
+    "JSInvokable",
+];
+
+/// How a declaration is reached by dispatch rather than by its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Dispatch {
+    /// It implements or overrides a supertype member: deleting it breaks the build or changes
+    /// which code runs. A method of a Rust `impl Trait for Type`, or one marked `override` /
+    /// `@Override` / `@override`.
+    Certain(String),
+    /// It is a member of a type that declares a supertype (`extends`, `implements`, Python base
+    /// classes, `class A : B`). A base class or a framework may call it by dispatch; nothing in
+    /// the repository can say whether one does.
+    Possible(String),
+}
+
+/// Whether the declaration at `range` is reached by dispatch, judged over its own source.
+///
+/// Neither the graph nor the name net can see this use: `impl Display for X { fn fmt }` is
+/// called by `format!`, a `@Override` by the supertype's callers, a React `render()` by the
+/// framework — and the method's name may occur nowhere else in the repository.
+pub(crate) fn dispatch(
+    path: &str,
+    source: &str,
+    name: &str,
+    range: &crate::declaration::DeclarationRange,
+) -> Option<Dispatch> {
+    if range.end > source.len() || range.leading > range.start || range.start > range.end {
+        return None;
+    }
+    let code = crate::lexical::code_only(path, source);
+    if let Some(marker) = override_marker(path, &code, name, range) {
+        return Some(Dispatch::Certain(format!(
+            "marked `{marker}`: the supertype's callers reach it by dispatch, never by its name"
+        )));
+    }
+    let python = matches!(extension(path), "py" | "pyi");
+    let header = if python {
+        python_enclosing_header(&code, range.start)
+    } else {
+        braced_enclosing_header(&code, range.leading)
+    }?;
+    if extension(path) == "rs" {
+        return rust_trait_impl(&header).map(|(trait_name, type_name)| {
+            Dispatch::Certain(format!(
+                "implements `{trait_name}` for `{type_name}`: trait dispatch calls it without \
+                 naming it"
+            ))
+        });
+    }
+    if python && name.starts_with("__") && !name.ends_with("__") {
+        // A name-mangled `__private` member is `_Class__private` to every other class: a base
+        // class cannot reach it by dispatch.
+        return None;
+    }
+    let supertype = if python {
+        python_bases(&header)
+    } else {
+        declared_supertype(&header)
+    }?;
+    Some(Dispatch::Possible(format!(
+        "a member of `{supertype}`: a base class or framework may call it by dispatch, which \
+         no repository text shows"
+    )))
+}
+
+fn extension(path: &str) -> &str {
+    path.rsplit_once('.').map_or("", |(_, extension)| extension)
+}
+
+/// `override`, `@Override` or `@override` among the declaration's annotations and modifiers,
+/// or after a C++ parameter list.
+fn override_marker(
+    path: &str,
+    code: &str,
+    name: &str,
+    range: &crate::declaration::DeclarationRange,
+) -> Option<&'static str> {
+    let declaration = &code[range.start..range.end];
+    let name_at = word_at(declaration, name).map_or(range.start, |offset| range.start + offset);
+    let before = &code[range.leading..name_at];
+    for marker in ["@Override", "@override", "override"] {
+        let bare = marker.trim_start_matches('@');
+        if word_at(before, bare)
+            .is_some_and(|offset| !marker.starts_with('@') || before[..offset].ends_with('@'))
+        {
+            return Some(marker);
+        }
+    }
+    let cpp = matches!(
+        extension(path),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "h"
+    );
+    let signature_end = declaration.find(['{', ';']).unwrap_or(declaration.len());
+    (cpp && word_at(&declaration[..signature_end], "override").is_some()).then_some("override")
+}
+
+/// The offset of the first whole-word `word` in `text`.
+fn word_at(text: &str, word: &str) -> Option<usize> {
+    let identifier = |character: char| character.is_alphanumeric() || character == '_';
+    let mut from = 0_usize;
+    while let Some(found) = text[from..].find(word) {
+        let start = from + found;
+        let end = start + word.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        if !before.is_some_and(identifier) && !after.is_some_and(identifier) {
+            return Some(start);
+        }
+        from = start + word.len().max(1);
+    }
+    None
+}
+
+/// The header of the innermost `{` block enclosing `at`: `impl Display for X`, `class A
+/// extends B`. Comments and strings are already blanked in `code`.
+fn braced_enclosing_header(code: &str, at: usize) -> Option<String> {
+    let mut depth = 0_u32;
+    for (index, character) in code[..at].char_indices().rev() {
+        match character {
+            '}' => depth += 1,
+            '{' if depth == 0 => {
+                let begin = code[..index]
+                    .rfind([';', '{', '}'])
+                    .map_or(0, |boundary| boundary + 1);
+                return Some(code[begin..index].trim().to_owned());
+            }
+            '{' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The `class` (or `def`) line a Python declaration at `at` is indented under.
+fn python_enclosing_header(code: &str, at: usize) -> Option<String> {
+    let line_start = code[..at].rfind('\n').map_or(0, |index| index + 1);
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let own = indent(&code[line_start..at]);
+    if own == 0 {
+        return None;
+    }
+    let above = &code[..line_start];
+    let mut lines = above.lines().rev().filter(|line| !line.trim().is_empty());
+    let last = lines.find(|line| indent(line) < own)?;
+    // `class A(\n    Base,\n):` — walk up to the line that opened the bracket.
+    let balance = |line: &str| {
+        let count = |set: &[char]| i64::try_from(line.matches(set).count()).unwrap_or(0);
+        count(&[')', ']']) - count(&['(', '['])
+    };
+    let mut open = balance(last);
+    let mut header = vec![last.trim()];
+    while open > 0 {
+        let line = lines.next()?;
+        open += balance(line);
+        header.push(line.trim());
+    }
+    header.reverse();
+    Some(header.join(" "))
+}
+
+/// `(trait, type)` when `header` is a Rust `impl Trait for Type` block.
+///
+/// The header must start with `impl` (after attributes and `unsafe`), so a nested function
+/// returning `impl for<'a> Fn(&'a str)` is not mistaken for one, and `for` counts only outside
+/// the impl's generics and before its `where` clause, so `for<'a>` bounds do not either.
+fn rust_trait_impl(header: &str) -> Option<(String, String)> {
+    let mut rest = header.trim_start();
+    while let Some(attribute) = rest.strip_prefix("#[") {
+        let end = attribute_end(attribute)?;
+        rest = attribute[end + 1..].trim_start();
+    }
+    if let Some(after) = rest.strip_prefix("unsafe") {
+        rest = after.trim_start();
+    }
+    let rest = rest.strip_prefix("impl")?;
+    if !rest.starts_with(|character: char| character == '<' || character.is_whitespace()) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = if rest.starts_with('<') {
+        after_angles(rest)?
+    } else {
+        rest
+    };
+    let rest = word_at(rest, "where").map_or(rest, |at| &rest[..at]);
+    let mut from = 0_usize;
+    while let Some(offset) = word_at(&rest[from..], "for") {
+        let at = from + offset;
+        if angle_depth(&rest[..at]) == 0 {
+            let trait_name = rest[..at].trim();
+            let type_name = rest[at + "for".len()..].trim();
+            return (!trait_name.is_empty() && !type_name.is_empty())
+                .then(|| (trait_name.to_owned(), type_name.to_owned()));
+        }
+        from = at + "for".len();
+    }
+    None
+}
+
+/// How many `<` are open at the end of `text`; `->` is an arrow, not a close.
+fn angle_depth(text: &str) -> i64 {
+    let mut depth = 0_i64;
+    let mut previous = '\0';
+    for character in text.chars() {
+        match character {
+            '<' => depth += 1,
+            '>' if previous != '-' => depth -= 1,
+            _ => {}
+        }
+        previous = character;
+    }
+    depth
+}
+
+/// `text` after the `<...>` it opens with.
+fn after_angles(text: &str) -> Option<&str> {
+    let mut depth = 0_i64;
+    let mut previous = '\0';
+    for (index, character) in text.char_indices() {
+        match character {
+            '<' => depth += 1,
+            '>' if previous != '-' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[index + 1..]);
+                }
+            }
+            _ => {}
+        }
+        previous = character;
+    }
+    None
+}
+
+/// The type header itself when a brace-language type declares a supertype.
+///
+/// A generic parameter list is not a supertype: `class Box<T extends object>` and Kotlin's
+/// `class Box<T : Any>` constrain `T` and extend nothing, so `<...>` is set aside first.
+fn declared_supertype(header: &str) -> Option<String> {
+    let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    let outer = without_generics(&header);
+    let typed = ["class", "struct", "interface", "object", "record", "enum"]
+        .iter()
+        .any(|word| word_at(&outer, word).is_some());
+    if !typed {
+        return None;
+    }
+    let inherits = word_at(&outer, "extends").is_some()
+        || word_at(&outer, "implements").is_some()
+        || outer.char_indices().any(|(index, character)| {
+            character == ':'
+                && !outer[..index].ends_with(':')
+                && !outer[index + 1..].starts_with(':')
+        });
+    inherits.then_some(header)
+}
+
+/// `text` without its `<...>` groups, nested ones included; `->` and `=>` are arrows, not closes.
+fn without_generics(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0_u32;
+    let mut previous = '\0';
+    for character in text.chars() {
+        match character {
+            '<' => depth += 1,
+            '>' if depth > 0 && !matches!(previous, '-' | '=') => depth -= 1,
+            _ if depth == 0 => out.push(character),
+            _ => {}
+        }
+        previous = character;
+    }
+    out
+}
+
+/// The class header when a Python class lists a base other than `object`.
+fn python_bases(header: &str) -> Option<String> {
+    let rest = header.strip_prefix("class ")?;
+    let bases =
+        parenthesized(rest.trim_start_matches(|character: char| {
+            character.is_alphanumeric() || character == '_'
+        }))?;
+    let real = top_level_parts(bases)
+        .into_iter()
+        .any(|base| base != "object" && !base.starts_with("metaclass"));
+    real.then(|| header.trim_end_matches(':').to_owned())
+}
 
 fn listed(found: &[RepoOccurrence]) -> Value {
     Value::Array(
@@ -345,6 +1104,268 @@ mod tests {
         assert!(super::binding("f", "#[allow(clippy::x)]\n#[cfg(test)]\n").is_none());
         assert!(super::binding("f", "@staticmethod\n").is_none());
         assert!(super::binding("f", "@functools.lru_cache(maxsize=1)\n").is_none());
+    }
+
+    #[test]
+    fn cfg_attr_binds_only_when_an_attribute_it_applies_binds() {
+        use super::binding;
+        assert!(binding("f", "#[cfg_attr(test, derive(Debug))]\n").is_none());
+        assert!(binding("f", "#[cfg_attr(docsrs, doc(cfg(feature = \"a,b\")))]\n").is_none());
+        let bound = binding("f", "#[cfg_attr(not(test), no_mangle)]\n");
+        assert!(
+            bound
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no_mangle")),
+            "{bound:?}"
+        );
+        assert!(binding("f", "#[cfg_attr(feature = \"rt\", tokio::main)]\n").is_some());
+        assert!(binding("f", "#[cfg_attr(test, test)]\n").is_some());
+        let multi = "#[cfg_attr(\n    feature = \"rt\",\n    inline,\n    tokio::main\n)]\n";
+        assert!(
+            binding("f", multi).is_some(),
+            "the binding is on a later line"
+        );
+        let inert = "#[cfg_attr(\n    test,\n    allow(dead_code)\n)]\n";
+        assert!(binding("f", inert).is_none());
+        let unsafe_attribute = binding("f", "#[unsafe(no_mangle)]\n");
+        assert!(
+            unsafe_attribute
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no_mangle")),
+            "{unsafe_attribute:?}"
+        );
+    }
+
+    #[test]
+    fn test_frameworks_bind_and_lint_annotations_do_not() {
+        use super::binding;
+        assert!(binding("case", "#[rstest]\n#[case(1)]\n").is_some());
+        assert!(binding("value", "#[rstest::fixture]\n").is_some());
+        assert!(binding("run", "#[tokio::test]\n").is_some());
+        assert!(binding("db", "@pytest.fixture\n").is_some());
+        assert!(binding("db", "@pytest.fixture(scope=\"module\")\n").is_some());
+        assert!(binding("one", "@Test\n").is_some());
+        assert!(binding("one", "@ParameterizedTest\n@ValueSource(ints = {1})\n").is_some());
+        assert!(binding("one", "@Override\n").is_none());
+        assert!(binding("one", "/** Docs. */\n@Override\n").is_none());
+        assert!(binding("one", "@Deprecated\n@SuppressWarnings(\"unchecked\")\n").is_none());
+    }
+
+    #[test]
+    fn annotations_inside_comments_bind_nothing() {
+        use super::binding;
+        assert!(binding("f", "/**\n@Test\n#[test]\n*/\n").is_none());
+        assert!(binding("f", "/* #[test] */\n").is_none());
+        assert!(binding("f", "// @app.route(\"/\")\n# @pytest.fixture\n").is_none());
+        assert!(binding("f", "/// #[test]\n").is_none());
+    }
+
+    #[test]
+    fn known_bindings_are_certain_and_unknown_attributes_only_unproven() {
+        use super::{binding, certain_binding};
+        for (name, leading) in [
+            ("t", "#[test]\n"),
+            ("run", "#[tokio::main]\n"),
+            ("f", "#[cfg_attr(test, test)]\n"),
+            ("f", "#[unsafe(no_mangle)]\n"),
+            ("case", "#[rstest]\n#[case(1)]\n"),
+            ("case", "#[case(1)]\n#[rstest]\n"),
+            ("h", "@app.route(\"/\")\n"),
+            ("h", "@router.get(\"/items\")\n"),
+            ("db", "@pytest.fixture\n"),
+            ("t", "@pytest.mark.parametrize(\"x\", [1])\n"),
+            ("one", "@Test\n"),
+            ("on", "@HostListener(\n"),
+            ("t", "[Fact]\n"),
+            ("t", "[TestMethod]\n"),
+            ("main", ""),
+            ("__str__", ""),
+        ] {
+            assert!(
+                certain_binding(name, leading).is_some(),
+                "{name} {leading:?} is a certain binding"
+            );
+        }
+        for (name, leading) in [
+            ("traced", "#[tracing::instrument]\n"),
+            (
+                "traced",
+                "#[cfg_attr(feature = \"t\", tracing::instrument)]\n",
+            ),
+            ("f", "#[async_trait]\n#[inline]\n"),
+            ("f", "@log_calls\n"),
+            ("f", "@decorate(a=1, b=2)\n"),
+            ("f", "@value.setter\n"),
+            ("f", "[MyCustom]\n"),
+        ] {
+            assert_eq!(certain_binding(name, leading), None, "{name} {leading:?}");
+            let reason = binding(name, leading);
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("does not recognise")),
+                "{name} {leading:?}: {reason:?}"
+            );
+        }
+        let mixed = "#[cfg_attr(feature = \"t\", tracing::instrument, test)]\n";
+        assert!(
+            certain_binding("f", mixed).is_some_and(|reason| reason.contains("#[test]")),
+            "a certain binding later in a cfg_attr wins"
+        );
+        assert!(certain_binding("f", "#[inline]\n@staticmethod\n").is_none());
+        assert!(binding("f", "#[inline]\n@staticmethod\n").is_none());
+    }
+
+    #[test]
+    fn entry_point_names_are_judged_by_language() {
+        use super::runtime_entry;
+        for (path, name) in [
+            ("Program.cs", "Main"),
+            ("src/App.vb", "Main"),
+            ("main.go", "init"),
+            ("pkg/x_test.go", "TestParse"),
+            ("pkg/x_test.go", "Test"),
+            ("pkg/x_test.go", "BenchmarkParse"),
+            ("pkg/x_test.go", "Example_parse"),
+            ("pkg/x_test.go", "FuzzParse"),
+            ("win/app.c", "WinMain"),
+            ("win/dll.cpp", "DllMain"),
+            ("tests/test_core.py", "test_parse"),
+            ("tests/core_test.py", "testParse"),
+            ("tests/test_core.py", "setup_module"),
+            ("conftest.py", "pytest_configure"),
+        ] {
+            assert!(
+                runtime_entry(path, name).is_some(),
+                "{path} {name} is an entry point"
+            );
+        }
+        for (path, name) in [
+            ("src/app.js", "Main"),
+            ("src/app.ts", "init"),
+            ("Program.cs", "main_helper"),
+            ("pkg/x.go", "TestParse"),
+            ("pkg/x_test.go", "Testing"),
+            ("pkg/x_test.go", "helper"),
+            ("src/core.py", "test_parse"),
+            ("tests/test_core.py", "helper"),
+            ("src/lib.rs", "init"),
+        ] {
+            assert_eq!(runtime_entry(path, name), None, "{path} {name}");
+        }
+    }
+
+    #[test]
+    fn a_generic_constraint_is_not_a_supertype() {
+        use super::declared_supertype;
+        assert_eq!(
+            declared_supertype("export class Box<T extends object>"),
+            None
+        );
+        assert_eq!(declared_supertype("class Box<T : Any>"), None);
+        assert_eq!(
+            declared_supertype("class Map<K, V extends Array<K>>"),
+            None,
+            "nested generics"
+        );
+        assert!(declared_supertype("class Box<T extends object> extends Base<T>").is_some());
+        assert!(declared_supertype("class A<T> implements I<T>").is_some());
+        assert!(declared_supertype("class A : B<int>").is_some());
+        assert!(declared_supertype("class Fn<T = () => void> extends Base").is_some());
+        let found = dispatched(
+            "src/box.ts",
+            "export class Box<T extends object> {\n  private unusedHelper(): number {\n    return 1\n  }\n}\n",
+            "unusedHelper",
+            2,
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn a_python_name_mangled_member_cannot_be_reached_by_its_base() {
+        let python = "class A(Base):\n    def __secret(self):\n        return 1\n\n    def _hook(self):\n        return 2\n";
+        assert_eq!(dispatched("pkg/a.py", python, "__secret", 2), None);
+        assert!(possible(
+            dispatched("pkg/a.py", python, "_hook", 5).as_ref()
+        ));
+    }
+
+    #[test]
+    fn special_methods_are_called_by_the_runtime() {
+        use super::binding;
+        assert!(binding("__str__", "").is_some());
+        assert!(binding("__init__", "").is_some());
+        assert!(binding("__getattr__", "").is_some());
+        assert!(binding("_private", "").is_none());
+        assert!(binding("__", "").is_none());
+    }
+
+    fn dispatched(path: &str, source: &str, name: &str, line: u32) -> Option<super::Dispatch> {
+        let range = crate::declaration::locate(source, path, name, line).expect("declaration");
+        super::dispatch(path, source, name, &range)
+    }
+
+    fn certain(found: Option<&super::Dispatch>, part: &str) -> bool {
+        matches!(found, Some(super::Dispatch::Certain(reason)) if reason.contains(part))
+    }
+
+    fn possible(found: Option<&super::Dispatch>) -> bool {
+        matches!(found, Some(super::Dispatch::Possible(_)))
+    }
+
+    #[test]
+    fn a_rust_trait_impl_method_is_reached_by_dispatch_and_an_inherent_one_is_not() {
+        let rust = "struct X;\n\nimpl std::fmt::Display for X {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        write!(f, \"{{}}\")\n    }\n}\n\nimpl X {\n    fn helper(&self) {}\n}\n";
+        let found = dispatched("src/lib.rs", rust, "fmt", 4);
+        assert!(certain(found.as_ref(), "Display"), "{found:?}");
+        assert_eq!(dispatched("src/lib.rs", rust, "helper", 10), None);
+        let generic = "#[async_trait]\nunsafe impl<T: Clone> Iterator for Wrap<T>\nwhere\n    T: for<'a> Fn(&'a str),\n{\n    fn next(&mut self) -> Option<u32> {\n        None\n    }\n}\n";
+        let found = dispatched("src/lib.rs", generic, "next", 6);
+        assert!(certain(found.as_ref(), "Iterator"), "{found:?}");
+        let bound = "impl<F: for<'a> Fn(&'a str)> Wrap<F> {\n    fn call(&self) {}\n}\n";
+        assert_eq!(dispatched("src/lib.rs", bound, "call", 2), None);
+        let nested = "fn outer() -> impl for<'a> Fn(&'a str) {\n    fn inner() {}\n    |_| {}\n}\n";
+        assert_eq!(dispatched("src/lib.rs", nested, "inner", 2), None);
+    }
+
+    #[test]
+    fn overrides_are_certain_and_members_of_subtypes_are_possible() {
+        let java = "class A extends B {\n  @Override\n  public String toString() { return \"a\"; }\n\n  private void helper() {}\n}\n";
+        let found = dispatched("src/A.java", java, "toString", 3);
+        assert!(certain(found.as_ref(), "@Override"), "{found:?}");
+        assert!(possible(
+            dispatched("src/A.java", java, "helper", 5).as_ref()
+        ));
+        let plain = "class A {\n  // @Override\n  private void helper() {}\n}\n";
+        assert_eq!(dispatched("src/A.java", plain, "helper", 3), None);
+        let csharp = "class A : B {\n  public override string ToString() { return \"a\"; }\n}\n";
+        let found = dispatched("src/A.cs", csharp, "ToString", 2);
+        assert!(certain(found.as_ref(), "override"), "{found:?}");
+        let view = "class View extends Component {\n  render() {\n    return 1\n  }\n}\n";
+        assert!(possible(
+            dispatched("src/view.ts", view, "render", 2).as_ref()
+        ));
+        let lone = "class View {\n  render() {\n    return 1\n  }\n}\n";
+        assert_eq!(dispatched("src/view.ts", lone, "render", 2), None);
+    }
+
+    #[test]
+    fn a_python_member_of_a_subclass_may_be_called_by_its_base() {
+        let python = "class Case(TestCase):\n    def setUp(self):\n        pass\n\n\nclass Plain:\n    def helper(self):\n        pass\n\n\nclass Old(object):\n    def helper(self):\n        pass\n";
+        assert!(possible(
+            dispatched("t/test_a.py", python, "setUp", 2).as_ref()
+        ));
+        assert_eq!(dispatched("t/test_a.py", python, "helper", 7), None);
+        assert_eq!(dispatched("t/test_a.py", python, "helper", 12), None);
+        let multi = "class Case(\n    TestCase,\n):\n    def setUp(self):\n        pass\n";
+        assert!(possible(
+            dispatched("t/test_a.py", multi, "setUp", 4).as_ref()
+        ));
+        let marked = "class A(Base):\n    @override\n    def run(self):\n        pass\n";
+        let found = dispatched("t/a.py", marked, "run", 3);
+        assert!(certain(found.as_ref(), "@override"), "{found:?}");
+        let module = "def helper():\n    pass\n";
+        assert_eq!(dispatched("t/a.py", module, "helper", 1), None);
     }
 
     #[test]

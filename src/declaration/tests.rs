@@ -45,6 +45,237 @@ fn removing_a_python_def_takes_its_whole_body_and_decorator() {
 }
 
 #[test]
+fn a_crlf_deletion_takes_whole_lines_and_leaves_no_stray_carriage_return() {
+    let source = "fn keep() {}\r\n\r\n/// Docs.\r\n#[test]\r\nfn gone() {\r\n    assert!(true);\r\n}\r\n\r\nfn after() {}\r\n";
+    assert_eq!(
+        removed(source, "src/lib.rs", "gone", 5),
+        "fn keep() {}\r\n\r\nfn after() {}\r\n"
+    );
+    let python = "def keep():\r\n    return 0\r\n\r\n\r\n@cache\r\ndef gone(x):\r\n    y = x\r\n    return y\r\n\r\n\r\ndef after():\r\n    return 2\r\n";
+    let after = removed(python, "pkg/m.py", "gone", 6);
+    assert!(
+        !after.contains("gone") && !after.contains("@cache") && !after.contains("y = x"),
+        "{after:?}"
+    );
+    assert!(
+        after.starts_with("def keep():\r\n    return 0\r\n"),
+        "{after:?}"
+    );
+    assert!(
+        after.ends_with("\r\ndef after():\r\n    return 2\r\n"),
+        "{after:?}"
+    );
+    assert_eq!(
+        after.matches('\r').count(),
+        after.matches('\n').count(),
+        "every line still ends in CRLF: {after:?}"
+    );
+}
+
+#[test]
+fn the_first_item_of_a_file_is_removed_with_its_attributes() {
+    let source = "/// Docs.\n#[inline]\nfn gone() {}\n\nfn after() {}\n";
+    assert_eq!(removed(source, "src/lib.rs", "gone", 3), "fn after() {}\n");
+    let python = "@dec\ndef gone():\n    pass\n\n\ndef after():\n    pass\n";
+    let after = removed(python, "pkg/m.py", "gone", 2);
+    assert_eq!(after.trim_start(), "def after():\n    pass\n", "{after:?}");
+}
+
+#[test]
+fn the_last_item_without_a_trailing_newline_is_removed_whole() {
+    // One trailing blank line may stay: a span never reaches above its own first line.
+    let source = "fn keep() {}\n\nfn gone() {\n    1;\n}";
+    assert_eq!(removed(source, "src/lib.rs", "gone", 3), "fn keep() {}\n\n");
+    let tight = "fn keep() {}\nfn gone() {}";
+    assert_eq!(removed(tight, "src/lib.rs", "gone", 2), "fn keep() {}\n");
+    let python = "def keep():\n    return 0\n\n\ndef gone():\n    return 1";
+    let after = removed(python, "pkg/m.py", "gone", 5);
+    assert_eq!(after.trim_end(), "def keep():\n    return 0", "{after:?}");
+    assert!(!after.contains("return 1"), "{after:?}");
+}
+
+#[test]
+fn the_spans_of_adjacent_declarations_never_overlap() {
+    for (path, source, names) in [
+        (
+            "src/lib.rs",
+            "fn keep() {}\n\nfn a() {}\n\nfn b() {}\n\nfn c() {}",
+            [("a", 3), ("b", 5), ("c", 7)],
+        ),
+        (
+            "pkg/m.py",
+            "def keep():\n    pass\n\n\ndef a():\n    pass\n\n\ndef b():\n    pass\n\n\ndef c():\n    pass\n",
+            [("a", 5), ("b", 9), ("c", 13)],
+        ),
+    ] {
+        let spans = names
+            .iter()
+            .map(|(name, line)| {
+                let range = located(source, path, name, *line);
+                removal_span(source, &range).expect("a proven span")
+            })
+            .collect::<Vec<_>>();
+        for pair in spans.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "{path}: {spans:?}");
+        }
+        let mut kept = source.to_owned();
+        for (start, end) in spans.iter().rev() {
+            kept.replace_range(*start..*end, "");
+        }
+        assert!(kept.starts_with("fn keep() {}\n") || kept.starts_with("def keep():\n    pass\n"));
+        assert!(
+            !kept.contains(" a(") && !kept.contains(" b(") && !kept.contains(" c("),
+            "{path}: {kept:?}"
+        );
+    }
+}
+
+#[test]
+fn a_nested_python_method_is_removed_and_the_class_keeps_its_other_members() {
+    let source = "class A:\n    def one(self):\n        return 1\n\n    @property\n    def two(self):\n        return 2\n\n    def three(self):\n        return 3\n\n\nx = 1\n";
+    let without_two = removed(source, "pkg/m.py", "two", 6);
+    assert_eq!(
+        without_two,
+        "class A:\n    def one(self):\n        return 1\n\n    def three(self):\n        return 3\n\n\nx = 1\n"
+    );
+    let without_three = removed(source, "pkg/m.py", "three", 9);
+    assert!(
+        without_three.ends_with("        return 2\n\n\nx = 1\n"),
+        "{without_three:?}"
+    );
+    let without_one = removed(source, "pkg/m.py", "one", 2);
+    assert!(
+        without_one.starts_with("class A:\n")
+            && without_one.contains("    @property\n    def two(self):\n        return 2\n")
+            && !without_one.contains("return 1"),
+        "{without_one:?}"
+    );
+    let nested = "def outer():\n    def inner():\n        return 1\n    return 2\n";
+    assert_eq!(
+        removed(nested, "pkg/m.py", "inner", 2),
+        "def outer():\n    return 2\n"
+    );
+}
+
+#[test]
+fn a_multi_line_decorator_is_removed_with_its_declaration() {
+    let python = "x = 1\n\n\n@app.route(\n    \"/a)\",\n    methods=[\"GET\"],\n)\n@other\ndef handler():\n    return 1\n\n\ndef after():\n    pass\n";
+    let after = removed(python, "pkg/m.py", "handler", 9);
+    assert!(
+        !after.contains("app.route")
+            && !after.contains("methods")
+            && !after.contains("@other")
+            && !after.contains("return 1"),
+        "{after:?}"
+    );
+    assert!(after.starts_with("x = 1\n") && after.contains("def after():"));
+    let typescript = "const a = 1\n\n@Component({\n  selector: 'x',\n  template: `<p>)</p>`,\n})\nexport class Gone {\n  run() {}\n}\n\nexport class After {}\n";
+    let after = removed(typescript, "src/a.ts", "Gone", 7);
+    assert_eq!(after, "const a = 1\n\nexport class After {}\n");
+    let rust =
+        "#[cfg_attr(\n    feature = \"x\",\n    derive(Debug)\n)]\nstruct Gone;\n\nstruct After;\n";
+    assert_eq!(removed(rust, "src/lib.rs", "Gone", 5), "struct After;\n");
+}
+
+#[test]
+fn the_line_selects_one_of_two_same_named_declarations_and_a_wrong_line_selects_none() {
+    let source = "struct A;\nstruct B;\n\nimpl A {\n    fn new() -> Self {\n        A\n    }\n}\n\nimpl B {\n    fn new() -> Self {\n        B\n    }\n}\n";
+    let first = located(source, "src/lib.rs", "new", 5);
+    let second = located(source, "src/lib.rs", "new", 11);
+    assert!(text(source, &first).contains("        A\n"), "{first:?}");
+    assert!(text(source, &second).contains("        B\n"), "{second:?}");
+    assert_eq!(
+        locate(source, "src/lib.rs", "new", 1),
+        None,
+        "two declarations share the name and neither is on line 1"
+    );
+}
+
+#[test]
+fn a_declaration_sharing_a_line_takes_only_itself_and_the_blanks_beside_it() {
+    let source = "fn a() -> u32 { 1 } fn b() -> u32 { 2 }\nfn c() {}\n";
+    assert_eq!(
+        removed(source, "src/lib.rs", "a", 1),
+        "fn b() -> u32 { 2 }\nfn c() {}\n"
+    );
+    assert_eq!(
+        removed(source, "src/lib.rs", "b", 1),
+        "fn a() -> u32 { 1 }\nfn c() {}\n"
+    );
+    let crlf = "fn a() {} fn b() {}  \r\nfn c() {}\r\n";
+    assert_eq!(
+        removed(crlf, "src/lib.rs", "b", 1),
+        "fn a() {}\r\nfn c() {}\r\n"
+    );
+    let javascript = "function helper() { return 1 } export function user() { return helper() }\n";
+    assert_eq!(
+        removed(javascript, "src/a.mjs", "helper", 1),
+        "export function user() { return helper() }\n"
+    );
+    let java = "class A {\n  private int a() { return 1; } int b() { return a(); }\n}\n";
+    assert_eq!(
+        removed(java, "src/A.java", "a", 2),
+        "class A {\n  int b() { return a(); }\n}\n"
+    );
+}
+
+#[test]
+fn a_rust_literal_the_tokenizer_misreads_leaves_the_end_unproven_not_stretched() {
+    // `b"\""` and `br"\"` open a phantom string in the tokenizer, which then matches the body's
+    // brace to the `}` inside `caller`'s string literal on line 8.
+    let escaped = "fn quote() -> u8 {\n    let _q = b\"\\\"\";\n    1\n}\n\npub fn caller() -> u8 {\n    let n = quote();\n    let s = \"}\";\n    n + s.len() as u8\n}\n";
+    let raw = "fn raw() -> usize {\n    br\"\\\".len()\n}\n\npub fn user() -> usize {\n    let n = raw();\n    let s = \"}\";\n    n + s.len()\n}\n";
+    for (source, name) in [(escaped, "quote"), (raw, "raw")] {
+        let range = located(source, "src/q.rs", name, 1);
+        let caller = source.find("pub fn").expect("caller");
+        assert!(
+            range.end <= caller,
+            "{name}: the range must not reach into the next function: {range:?}"
+        );
+        if range.end_proven {
+            assert!(text(source, &range).ends_with('}'), "{name}: {range:?}");
+        }
+        assert_eq!(removal_span(source, &range).is_some(), range.end_proven);
+    }
+    let control = "fn quote() -> u8 {\n    let _q = b\"x\";\n    1\n}\n\npub fn caller() -> u8 {\n    quote()\n}\n";
+    let range = located(control, "src/q.rs", "quote", 1);
+    assert!(range.end_proven, "{range:?}");
+    assert_eq!(&control[range.end - 1..=range.end], "}\n");
+}
+
+#[test]
+fn rust_lifetimes_char_literals_and_raw_strings_still_prove_their_end() {
+    let source = "fn pick<'a>(x: &'a str) -> char {\n    let _r = r#\"}\"#;\n    let _c = '{';\n    x.chars().next().unwrap_or('}')\n}\n\nfn after() {}\n";
+    let range = located(source, "src/lib.rs", "pick", 1);
+    assert!(range.end_proven, "{range:?}");
+    assert!(
+        text(source, &range).ends_with("unwrap_or('}')\n}"),
+        "{range:?}"
+    );
+}
+
+#[test]
+fn a_block_that_ends_past_its_newline_keeps_the_line_break_of_the_code_before_it() {
+    for (source, line_end) in [
+        ("code; def f(): return 1\nnext\n", "\n"),
+        ("code; def f(): return 1\r\nnext\r\n", "\r\n"),
+    ] {
+        let start = source.find("def").expect("def");
+        let range = DeclarationRange {
+            leading: start,
+            start,
+            end: source.find("next").expect("next"),
+            end_proven: true,
+        };
+        let (from, to) = removal_span(source, &range).expect("a proven span");
+        assert_eq!(
+            format!("{}{}", &source[..from], &source[to..]),
+            format!("code;{line_end}next{line_end}")
+        );
+    }
+}
+
+#[test]
 fn an_unproven_end_is_not_removable() {
     let range = DeclarationRange {
         leading: 0,
