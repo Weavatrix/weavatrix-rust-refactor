@@ -440,8 +440,12 @@ fn assemble(
     let context = shared_context(copies, members, modules)?;
     let uses = field_uses(&copies[members[0]].interior)?;
     let shape = shape(copies, members, modules, &uses.fields, &context)?;
+    let wrappers = wrapper_bodies(copies, members);
+    if !wrappers.is_empty() {
+        placement::helper_reachable(modules, &copies[members[0]].file, wrappers.keys())?;
+    }
     if uses.calls {
-        placement::imports_stay_used(modules, &wrapper_bodies(copies, members))?;
+        placement::imports_stay_used(modules, &wrappers)?;
     }
     build_family(modules.state, copies, members, &shape, reserved)
 }

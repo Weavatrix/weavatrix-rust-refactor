@@ -112,6 +112,9 @@ pub(super) struct RustModule {
     inner_cfgs: Vec<String>,
     /// `mod name;` declarations, with the `cfg` attributes on each.
     children: BTreeMap<String, Vec<String>>,
+    /// `mod name;` declarations visible only inside this module: private, `pub(super)`,
+    /// `pub(in ...)`.
+    closed_children: BTreeSet<String>,
     /// Generic parameter names of each struct.
     struct_generics: BTreeMap<String, Vec<String>>,
     /// The 1-based line ranges of the top-level `use` items.
@@ -135,6 +138,7 @@ impl RustModule {
             nested: BTreeSet::new(),
             inner_cfgs: cfgs(&parsed.attrs),
             children: BTreeMap::new(),
+            closed_children: BTreeSet::new(),
             struct_generics: BTreeMap::new(),
             use_lines: Vec::new(),
             opaque_imports: false,
@@ -153,6 +157,11 @@ impl RustModule {
     /// The `cfg` attributes on `mod name;` here, or `None` when this file declares no such module.
     pub(super) fn child_cfgs(&self, name: &str) -> Option<&[String]> {
         self.children.get(name).map(Vec::as_slice)
+    }
+
+    /// Whether `mod name;` here is `pub` or `pub(crate)`, so the whole crate can reach into it.
+    pub(super) fn child_is_open(&self, name: &str) -> bool {
+        self.children.contains_key(name) && !self.closed_children.contains(name)
     }
 
     /// The generic parameter names of struct `name`.
@@ -224,16 +233,30 @@ impl RustModule {
             syn::Item::Impl(item) => self.add_impl(item),
             syn::Item::Mod(item) => {
                 self.modules.insert(item.ident.to_string());
-                match &item.content {
-                    Some((_, items)) => self.add_nested(items),
-                    None => {
-                        self.children
-                            .insert(item.ident.to_string(), cfgs(&item.attrs));
-                    }
+                if let Some((_, items)) = &item.content {
+                    self.add_nested(items);
+                } else {
+                    self.add_child(item);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Records `mod name;`: the `cfg` it is compiled under and whether the crate can reach in.
+    fn add_child(&mut self, item: &syn::ItemMod) {
+        let name = item.ident.to_string();
+        let open = match &item.vis {
+            syn::Visibility::Public(_) => true,
+            syn::Visibility::Restricted(restricted) => {
+                restricted.in_token.is_none() && restricted.path.is_ident("crate")
+            }
+            syn::Visibility::Inherited => false,
+        };
+        if !open {
+            self.closed_children.insert(name.clone());
+        }
+        self.children.insert(name, cfgs(&item.attrs));
     }
 
     fn add_use(&mut self, tree: &syn::UseTree, prefix: &[String], cfgs: &[String]) {

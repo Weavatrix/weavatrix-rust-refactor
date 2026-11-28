@@ -634,6 +634,37 @@ fn modules_gated_alike_share_a_helper() {
     assert_compiles(&root, &[]);
 }
 
+/// A helper in a module private to another module cannot be called from outside it (E0603); a
+/// private module at the crate root can be called from anywhere in the crate.
+#[test]
+fn a_helper_module_a_wrapper_cannot_reach_is_refused() {
+    let (a, b) = two_area_files();
+    let root = repository(
+        "share-private-nested",
+        &[
+            ("src/lib.rs", "pub mod x;\npub mod y;\n"),
+            ("src/x.rs", "mod a;\n"),
+            ("src/x/a.rs", &a),
+            ("src/y.rs", "pub mod b;\n"),
+            ("src/y/b.rs", &b),
+        ],
+    );
+    refused(&root, "src/y/b.rs", "area", "private");
+
+    let root = repository(
+        "share-private-root",
+        &[
+            (
+                "src/lib.rs",
+                "mod a;\nmod b;\n\npub use a::A;\npub use b::B;\n",
+            ),
+            ("src/a.rs", &a),
+            ("src/b.rs", &b),
+        ],
+    );
+    planned_and_compiles(&root, "src/b.rs", "area", &[]);
+}
+
 /// When the body calls a trait method, a wrapper's file whose `use` of the trait would be left
 /// unused is refused (an unused import fails `-D warnings`).
 #[test]
