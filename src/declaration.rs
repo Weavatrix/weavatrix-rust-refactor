@@ -1038,5 +1038,16 @@ fn match_backward(
     None
 }
 
+/// The declaration that starts at byte `start`, measured as [`locate`] measures the one the
+/// parser reports: modifiers, attached leading trivia, and a matched end.
+///
+/// For a caller that knows the declaration begins before the parser's span — Rust's
+/// `pub const unsafe fn` or `extern "C" fn`, whose parser span starts at `fn` — and needs the
+/// trivia above that earlier start. `start` past the end of `source` gives an unproven range.
+#[must_use]
+pub fn range_from(source: &str, path: &str, start: usize) -> DeclarationRange {
+    range_at(source, path, start.min(source.len()))
+}
+
 #[cfg(test)]
 mod tests;
