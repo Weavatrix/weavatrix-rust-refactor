@@ -32,6 +32,50 @@ const REFLECTION_PATTERNS: [&str; 6] = [
     "Any>::downcast",
 ];
 
+/// Global lookups by a computed name: Python `globals()["_handle_" + kind]`, `vars(module)`,
+/// `locals()`, `__import__(name)`; JavaScript `globalThis[name]` and `window[name]`.
+///
+/// They are builtins, called bare: `std::env::vars()` or `obj.locals(` is a different function.
+const BUILTIN_LOOKUPS: [&str; 6] = [
+    "globals(",
+    "locals(",
+    "vars(",
+    "__import__(",
+    "globalThis[",
+    "window[",
+];
+
+/// Member lookups by a computed name: Python `importlib.import_module(name)` and
+/// `sys.modules[name]`; Java `Class.forName(...).getMethod(name)`; Go `MethodByName(name)`;
+/// C# `GetMethod(name)` and `InvokeMember(name)`.
+const MEMBER_LOOKUPS: [&str; 8] = [
+    "import_module(",
+    "sys.modules[",
+    "forName(",
+    "getMethod(",
+    "getDeclaredMethod(",
+    "MethodByName(",
+    "GetMethod(",
+    "InvokeMember(",
+];
+
+/// Whether `text` looks a declaration up by a computed name: one of [`MEMBER_LOOKUPS`] with no
+/// identifier character right before it (`targetMethod(` is not `getMethod(`), or one of
+/// [`BUILTIN_LOOKUPS`] not reached through a path or a receiver either.
+fn looks_up_by_name(text: &str) -> bool {
+    let found = |patterns: &[&str], excluded: &dyn Fn(char) -> bool| {
+        patterns.iter().any(|pattern| {
+            text.match_indices(pattern)
+                .any(|(at, _)| !text[..at].chars().next_back().is_some_and(excluded))
+        })
+    };
+    let identifier = |before: char| before.is_alphanumeric() || matches!(before, '_' | '$');
+    found(&MEMBER_LOOKUPS, &identifier)
+        || found(&BUILTIN_LOOKUPS, &|before| {
+            identifier(before) || matches!(before, '.' | ':')
+        })
+}
+
 /// One named signal and what the scan found.
 pub struct RiskSignal {
     pub signal: &'static str,
@@ -55,6 +99,7 @@ impl Risk {
         let contains = |patterns: &[&str]| {
             source.is_some_and(|text| patterns.iter().any(|pattern| text.contains(pattern)))
         };
+        let reflects = contains(&REFLECTION_PATTERNS) || source.is_some_and(looks_up_by_name);
         Self(vec![
             RiskSignal {
                 signal: "EXTERNAL_CONSUMERS",
@@ -72,8 +117,8 @@ impl Risk {
             },
             RiskSignal {
                 signal: "REFLECTION",
-                status: status_for(unread, contains(&REFLECTION_PATTERNS)),
-                blocking: unread || contains(&REFLECTION_PATTERNS),
+                status: status_for(unread, reflects),
+                blocking: unread || reflects,
             },
             RiskSignal {
                 // Incoming use edges are the exact reference check. A private symbol with none
@@ -174,6 +219,34 @@ mod tests {
             })
             .and_then(|signal| signal.get("status").and_then(|value| value.as_str()));
         assert_eq!(dynamic, Some("PRESENT"));
+    }
+
+    #[test]
+    fn a_lookup_by_computed_name_is_reflection() {
+        for source in [
+            "def run(kind):\n    return globals()[\"_handle_\" + kind]()\n",
+            "handler = vars(module).get(name)\n",
+            "x = locals()[name]\n",
+            "m = importlib.import_module(name)\n",
+            "m = __import__(name)\n",
+            "f = sys.modules[__name__]\n",
+            "globalThis[name]()\n",
+            "Class.forName(n).getMethod(m)\n",
+            "v.MethodByName(name)\n",
+        ] {
+            let risk = Risk::assess(&node(), Some(source));
+            assert!(risk.blocking().contains(&"REFLECTION"), "{source}");
+        }
+        for source in [
+            "let env = env_vars(path);\n",
+            "fn targetMethod() {}\n",
+            "const myglobals = 1\n",
+            "for (key, value) in std::env::vars() {}\n",
+            "let scope = frame.locals();\n",
+        ] {
+            let risk = Risk::assess(&node(), Some(source));
+            assert!(!risk.blocking().contains(&"REFLECTION"), "{source}");
+        }
     }
 
     #[test]

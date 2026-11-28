@@ -192,6 +192,90 @@ fn the_line_selects_one_of_two_same_named_declarations_and_a_wrong_line_selects_
 }
 
 #[test]
+fn a_declaration_sharing_a_line_takes_only_itself_and_the_blanks_beside_it() {
+    let source = "fn a() -> u32 { 1 } fn b() -> u32 { 2 }\nfn c() {}\n";
+    assert_eq!(
+        removed(source, "src/lib.rs", "a", 1),
+        "fn b() -> u32 { 2 }\nfn c() {}\n"
+    );
+    assert_eq!(
+        removed(source, "src/lib.rs", "b", 1),
+        "fn a() -> u32 { 1 }\nfn c() {}\n"
+    );
+    let crlf = "fn a() {} fn b() {}  \r\nfn c() {}\r\n";
+    assert_eq!(
+        removed(crlf, "src/lib.rs", "b", 1),
+        "fn a() {}\r\nfn c() {}\r\n"
+    );
+    let javascript = "function helper() { return 1 } export function user() { return helper() }\n";
+    assert_eq!(
+        removed(javascript, "src/a.mjs", "helper", 1),
+        "export function user() { return helper() }\n"
+    );
+    let java = "class A {\n  private int a() { return 1; } int b() { return a(); }\n}\n";
+    assert_eq!(
+        removed(java, "src/A.java", "a", 2),
+        "class A {\n  int b() { return a(); }\n}\n"
+    );
+}
+
+#[test]
+fn a_rust_literal_the_tokenizer_misreads_leaves_the_end_unproven_not_stretched() {
+    // `b"\""` and `br"\"` open a phantom string in the tokenizer, which then matches the body's
+    // brace to the `}` inside `caller`'s string literal on line 8.
+    let escaped = "fn quote() -> u8 {\n    let _q = b\"\\\"\";\n    1\n}\n\npub fn caller() -> u8 {\n    let n = quote();\n    let s = \"}\";\n    n + s.len() as u8\n}\n";
+    let raw = "fn raw() -> usize {\n    br\"\\\".len()\n}\n\npub fn user() -> usize {\n    let n = raw();\n    let s = \"}\";\n    n + s.len()\n}\n";
+    for (source, name) in [(escaped, "quote"), (raw, "raw")] {
+        let range = located(source, "src/q.rs", name, 1);
+        let caller = source.find("pub fn").expect("caller");
+        assert!(
+            range.end <= caller,
+            "{name}: the range must not reach into the next function: {range:?}"
+        );
+        if range.end_proven {
+            assert!(text(source, &range).ends_with('}'), "{name}: {range:?}");
+        }
+        assert_eq!(removal_span(source, &range).is_some(), range.end_proven);
+    }
+    let control = "fn quote() -> u8 {\n    let _q = b\"x\";\n    1\n}\n\npub fn caller() -> u8 {\n    quote()\n}\n";
+    let range = located(control, "src/q.rs", "quote", 1);
+    assert!(range.end_proven, "{range:?}");
+    assert_eq!(&control[range.end - 1..=range.end], "}\n");
+}
+
+#[test]
+fn rust_lifetimes_char_literals_and_raw_strings_still_prove_their_end() {
+    let source = "fn pick<'a>(x: &'a str) -> char {\n    let _r = r#\"}\"#;\n    let _c = '{';\n    x.chars().next().unwrap_or('}')\n}\n\nfn after() {}\n";
+    let range = located(source, "src/lib.rs", "pick", 1);
+    assert!(range.end_proven, "{range:?}");
+    assert!(
+        text(source, &range).ends_with("unwrap_or('}')\n}"),
+        "{range:?}"
+    );
+}
+
+#[test]
+fn a_block_that_ends_past_its_newline_keeps_the_line_break_of_the_code_before_it() {
+    for (source, line_end) in [
+        ("code; def f(): return 1\nnext\n", "\n"),
+        ("code; def f(): return 1\r\nnext\r\n", "\r\n"),
+    ] {
+        let start = source.find("def").expect("def");
+        let range = DeclarationRange {
+            leading: start,
+            start,
+            end: source.find("next").expect("next"),
+            end_proven: true,
+        };
+        let (from, to) = removal_span(source, &range).expect("a proven span");
+        assert_eq!(
+            format!("{}{}", &source[..from], &source[to..]),
+            format!("code;{line_end}next{line_end}")
+        );
+    }
+}
+
+#[test]
 fn an_unproven_end_is_not_removable() {
     let range = DeclarationRange {
         leading: 0,

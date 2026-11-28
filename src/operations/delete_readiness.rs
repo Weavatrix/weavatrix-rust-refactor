@@ -1,23 +1,31 @@
 //! Per-symbol deletion verdict.
 //!
 //! `safe: true` means a private symbol whose declaring file was read, whose file shows no
-//! dynamic or reflection load in its code, which no attribute or decorator binds to a runtime
-//! (`#[test]`, `@app.route`, `main`, `__str__`), which no dispatch reaches (a method of a Rust
-//! `impl Trait for Type`, an override, a member of a type with a supertype), which has no
-//! incoming use edge from outside its own body, whose name occurs nowhere else in any indexed
-//! file — not in a macro argument, a format string, a callback position or a `getattr` string —
-//! and whose full extent, attributes to closing brace, was proven. Any of those the graph cannot
-//! explain makes the answer `UNPROVEN`. An exported symbol caps at `UNPROVEN`, because consumers
-//! outside this repository are invisible. The verdict stays `REVIEW_REQUIRED`: this operation
-//! never writes.
+//! dynamic or reflection load in its code, which no attribute, decorator or naming convention
+//! binds to a runtime (`#[test]`, `@app.route`, `main`, a C# `Main`, a Go `init`, `__str__`),
+//! which carries no attribute or decorator this tool cannot read, which no dispatch reaches (a
+//! method of a Rust `impl Trait for Type`, an override, a member of a type with a supertype),
+//! which has no incoming use edge from outside its own extent, whose name occurs nowhere else in
+//! any indexed file — not in a macro argument, a format string, a callback position or a
+//! `getattr` string — and whose full extent, attributes to closing brace, was proven. Any of
+//! those the graph cannot explain makes the answer `UNPROVEN`. An exported symbol caps at
+//! `UNPROVEN`, because consumers outside this repository are invisible. The verdict stays
+//! `REVIEW_REQUIRED`: this operation never writes.
+//!
+//! "Inside its own extent" is decided by position, not by line: a call after the closing brace
+//! on the declaration's last line (`fn one() { 1 } fn two() { one() }`) is a use. When the
+//! declaration shares a line with other code, the deletion says so (`wholeLines: false`) and
+//! gives the character columns to cut between.
 
 use crate::declaration::{DeclarationRange, locate, removal_span};
 use crate::evidence::{Risk, declaring_file, read_source};
-use crate::operations::name_net::{Dispatch, Explained, NameNet, bare_name, binding, dispatch};
+use crate::operations::name_net::{
+    Dispatch, Explained, NameNet, bare_name, binding, certain_binding, dispatch, runtime_entry,
+};
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
 use weavatrix_graph::{Edge, Node, NodeIndex};
-use weavatrix_rust::{EdgeKind, RepositoryState};
+use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
 
 const MAX_REFERENCES: usize = 200;
 
@@ -58,13 +66,17 @@ struct Subject<'state> {
     node: &'state Node,
     file: Option<String>,
     source: Option<String>,
-    /// The declaration's proven range, only when it covers the graph's own line: a range the
-    /// parser found for a same-named declaration elsewhere in the file is not this symbol's.
+    /// The declaration's range, only when it covers the graph's own line: a range the parser
+    /// found for a same-named declaration elsewhere in the file is not this symbol's. Its end is
+    /// unproven when it crosses another graph declaration.
     declaration: Option<DeclarationRange>,
-    /// Incoming use edges from outside the declaration's own body.
+    /// Incoming use edges from outside the declaration's own extent.
     uses: Vec<&'state Edge>,
     signals: Risk,
+    /// Something known to call it without naming it: an entry point, a test, a route.
     bound: Option<String>,
+    /// An attribute or decorator this tool cannot read, which may bind it or only wrap it.
+    wrapped: Option<String>,
     dispatched: Option<Dispatch>,
     net: NameNet,
 }
@@ -76,31 +88,47 @@ impl<'state> Subject<'state> {
             .as_deref()
             .and_then(|path| read_source(state.root(), path));
         let name = bare_name(&node.label);
-        let declaration = declaration_of(node, file.as_deref(), source.as_deref(), name);
-        let body = declaration
+        let declaration = file
+            .as_deref()
             .zip(source.as_deref())
-            .map(|(range, source)| (line_of(source, range.leading), line_of(source, range.end)));
-        let edges = state
+            .and_then(|(file, source)| {
+                declaration_of(node, file, source, name)
+                    .map(|range| unless_crossed(state, node, file, source, range))
+            });
+        let uses = state
             .graph()
             .incoming_at(index)
             .filter(|edge| !matches!(edge.kind, EdgeKind::Contains | EdgeKind::Method))
+            .filter(|edge| {
+                !internal(
+                    node,
+                    file.as_deref(),
+                    source.as_deref(),
+                    declaration.as_ref(),
+                    edge,
+                )
+            })
             .collect::<Vec<_>>();
-        let explained = explained(node, file.as_deref(), declaration.as_ref(), &edges);
-        let uses = edges
-            .into_iter()
-            .filter(|edge| !internal(node, file.as_deref(), body, edge))
-            .collect();
+        let explained = explained(
+            node,
+            (file.as_deref(), source.as_deref()),
+            declaration.as_ref(),
+            name,
+            &uses,
+        );
         let code = file
             .as_deref()
             .zip(source.as_deref())
             .map(|(file, source)| crate::lexical::code_only(file, source));
-        let bound = binding(
-            name,
-            source
-                .as_deref()
-                .zip(declaration.as_ref())
-                .map_or("", |(source, range)| &source[range.leading..range.start]),
-        );
+        let leading = source
+            .as_deref()
+            .zip(declaration.as_ref())
+            .map_or("", |(source, range)| &source[range.leading..range.start]);
+        let bound = file
+            .as_deref()
+            .and_then(|file| runtime_entry(file, name))
+            .or_else(|| certain_binding(name, leading));
+        let wrapped = bound.is_none().then(|| binding(name, leading)).flatten();
         let dispatched = match (file.as_deref(), source.as_deref(), declaration.as_ref()) {
             (Some(file), Some(source), Some(range)) => dispatch(file, source, name, range),
             _ => None,
@@ -109,6 +137,7 @@ impl<'state> Subject<'state> {
             node,
             signals: Risk::assess(node, code.as_deref()),
             bound,
+            wrapped,
             dispatched,
             net: NameNet::scan(state, name, &explained),
             file,
@@ -127,8 +156,9 @@ impl<'state> Subject<'state> {
                 safe: Value::from(true),
                 confidence: "high",
                 reason: "private symbol, declaring file read, no dynamic or reflection pattern, \
-                         no binding attribute, no dispatch, no incoming use edge, the name occurs \
-                         nowhere else in any indexed file, and the deletion span is proven"
+                         no binding attribute or entry-point name, no dispatch, no incoming use \
+                         edge, the name occurs nowhere else in any indexed file, and the deletion \
+                         span is proven"
                     .to_owned(),
             })
     }
@@ -193,6 +223,12 @@ impl<'state> Subject<'state> {
         if let Some(Dispatch::Possible(how)) = &self.dispatched {
             return Some(Verdict::unproven("medium", format!("`{name}` is {how}")));
         }
+        if let Some(wrapped) = &self.wrapped {
+            return Some(Verdict::unproven(
+                "medium",
+                format!("no use found, but {wrapped}"),
+            ));
+        }
         if exported {
             return Some(Verdict::unproven(
                 "medium",
@@ -226,18 +262,38 @@ impl<'state> Subject<'state> {
             } else {
                 end
             };
+            let whole_lines = (start == 0 || source[..start].ends_with('\n'))
+                && (end == source.len() || source[..end].ends_with('\n'));
             let mut span = json!({
                 "file": self.file,
                 "startLine": line_of(source, start),
                 "endLine": line_of(source, last),
+                "wholeLines": whole_lines,
                 "includesAttachedTrivia": true,
                 "endProven": true,
             });
+            let Some(object) = span.as_object_mut() else {
+                return span;
+            };
+            if !whole_lines {
+                object.insert(
+                    "startColumn".to_owned(),
+                    Value::from(column_of(source, start)),
+                );
+                object.insert("endColumn".to_owned(), Value::from(column_of(source, end)));
+                object.insert(
+                    "note".to_owned(),
+                    Value::from(
+                        "the declaration shares a line with other code: remove only the text \
+                         from startLine:startColumn up to endLine:endColumn (1-based character \
+                         columns, end exclusive), never the whole lines",
+                    ),
+                );
+            }
             if let Some(filler) = self
                 .file
                 .as_deref()
                 .and_then(|file| empty_suite_filler(file, source, start, end))
-                && let Some(object) = span.as_object_mut()
             {
                 object.insert("replacement".to_owned(), Value::from(filler));
                 object.insert(
@@ -301,39 +357,83 @@ impl Verdict {
 }
 
 /// The declaration's range, when it was located and covers the graph's line.
-fn declaration_of(
-    node: &Node,
-    file: Option<&str>,
-    source: Option<&str>,
-    name: &str,
-) -> Option<DeclarationRange> {
-    let (file, source, span) = (file?, source?, node.span.as_ref()?);
-    let line = span.start.line;
+fn declaration_of(node: &Node, file: &str, source: &str, name: &str) -> Option<DeclarationRange> {
+    let line = node.span.as_ref()?.start.line;
     locate(source, file, name, line).filter(|range| {
         let line = usize::try_from(line).unwrap_or(usize::MAX);
         line_of(source, range.leading) <= line && line <= line_of(source, range.end)
     })
 }
 
-/// The sites the operation accounts for: its own declaration, and every line a graph edge
-/// already names.
+/// `range`, or its signature line with the end unproven when another graph declaration starts
+/// inside it and ends past it.
+///
+/// Two declarations cannot cross. When one does, the matched end over-ran — a literal the
+/// tokenizer misread let a `}` inside a later string close the body — and the range swallows
+/// the start of its neighbour: every edge from there would pass for an internal one, and the
+/// deletion would cut the neighbour in half.
+fn unless_crossed(
+    state: &RepositoryState,
+    node: &Node,
+    file: &str,
+    source: &str,
+    range: DeclarationRange,
+) -> DeclarationRange {
+    let crossed = state.graph().nodes().iter().any(|other| {
+        other.id.as_str() != node.id.as_str()
+            && other.kind != NodeKind::File
+            && other.span.as_ref().is_some_and(|span| {
+                same_file(&span.file, file)
+                    && offset_of(source, span.start.line, span.start.column)
+                        .is_some_and(|start| range.start < start && start < range.end)
+                    && offset_of(source, span.end.line, span.end.column)
+                        .is_some_and(|end| end > range.end)
+            })
+    });
+    if !crossed {
+        return range;
+    }
+    let line_end = source[range.start..]
+        .find('\n')
+        .map_or(source.len(), |offset| range.start + offset);
+    DeclarationRange {
+        end: line_end,
+        end_proven: false,
+        ..range
+    }
+}
+
+/// The sites the operation accounts for: its own declaration, and every line a use edge already
+/// names.
+///
+/// The declaration is explained by byte — through its proven end, or only through its name when
+/// the end is unproven — so another declaration sharing its line is not explained with it.
 fn explained(
     node: &Node,
-    file: Option<&str>,
+    (file, source): (Option<&str>, Option<&str>),
     declaration: Option<&DeclarationRange>,
-    edges: &[&Edge],
+    name: &str,
+    uses: &[&Edge],
 ) -> Explained {
     let mut explained = Explained::new();
-    match (file, declaration, node.span.as_ref()) {
-        (Some(file), Some(range), _) => {
-            explained.range(file, range.leading, range.end);
+    match (file, source, declaration, node.span.as_ref()) {
+        (Some(file), Some(source), Some(range), _) => {
+            let end = if range.end_proven {
+                range.end
+            } else {
+                crate::lexical::occurrences(file, source, name)
+                    .into_iter()
+                    .find(|found| found.start >= range.start && found.end <= range.end)
+                    .map_or(range.start, |found| found.end)
+            };
+            explained.range(file, range.leading, end);
         }
-        (Some(file), None, Some(span)) => {
+        (Some(file), _, None, Some(span)) => {
             explained.line(file, span.start.line);
         }
         _ => {}
     }
-    for edge in edges {
+    for edge in uses {
         if let Some(span) = edge.provenance.span.as_ref() {
             explained.line(&span.file, span.start.line);
         }
@@ -343,21 +443,66 @@ fn explained(
 
 /// Whether an incoming edge starts inside the declaration itself — a recursive call, a method
 /// naming its own class — and so goes away with it.
-fn internal(node: &Node, file: Option<&str>, body: Option<(usize, usize)>, edge: &Edge) -> bool {
+///
+/// Judged by the edge's position against `[leading, end)`, never by its line: a call after the
+/// closing brace on the declaration's last line is a use.
+fn internal(
+    node: &Node,
+    file: Option<&str>,
+    source: Option<&str>,
+    declaration: Option<&DeclarationRange>,
+    edge: &Edge,
+) -> bool {
     if edge.source.as_str() == node.id.as_str() {
         return true;
     }
-    let (Some(file), Some((first, last)), Some(span)) = (file, body, edge.provenance.span.as_ref())
+    let (Some(file), Some(source), Some(range), Some(span)) =
+        (file, source, declaration, edge.provenance.span.as_ref())
     else {
         return false;
     };
-    let line = usize::try_from(span.start.line).unwrap_or(usize::MAX);
-    span.file.replace('\\', "/") == file.replace('\\', "/") && first <= line && line <= last
+    same_file(&span.file, file)
+        && offset_of(source, span.start.line, span.start.column)
+            .is_some_and(|at| range.leading <= at && at < range.end)
+}
+
+fn same_file(left: &str, right: &str) -> bool {
+    left.replace('\\', "/") == right.replace('\\', "/")
+}
+
+/// The byte offset of a graph position, or `None` when the file has no such position.
+///
+/// Graph positions are 1-based lines and 1-based *character* columns: the tokenizer counts one
+/// per character and `proc_macro2` counts UTF-8 characters. Reading the column as a byte count
+/// would place a use after `"日本語"` several bytes early — inside the declaration it follows.
+/// One past the last character (an exclusive end) is a position too.
+fn offset_of(source: &str, line: u32, column: u32) -> Option<usize> {
+    let index = usize::try_from(line.checked_sub(1)?).ok()?;
+    let column = usize::try_from(column.checked_sub(1)?).ok()?;
+    let start = if index == 0 {
+        0
+    } else {
+        source.match_indices('\n').nth(index - 1)?.0 + 1
+    };
+    let row = source[start..].split('\n').next().unwrap_or("");
+    let row = row.strip_suffix('\r').unwrap_or(row);
+    row.char_indices()
+        .map(|(at, _)| at)
+        .chain(std::iter::once(row.len()))
+        .nth(column)
+        .map(|at| start + at)
 }
 
 /// The 1-based line `offset` is on.
 fn line_of(source: &str, offset: usize) -> usize {
     source[..offset.min(source.len())].matches('\n').count() + 1
+}
+
+/// The 1-based character column of `offset` on its line, as the graph counts columns.
+fn column_of(source: &str, offset: usize) -> usize {
+    let offset = offset.min(source.len());
+    let line_start = source[..offset].rfind('\n').map_or(0, |index| index + 1);
+    source[line_start..offset].chars().count() + 1
 }
 
 /// `pass` at the declaration's indentation when removing `start..end` of a Python file leaves
@@ -534,6 +679,28 @@ mod tests {
             assert!(reference.get("file").is_some());
             assert!(reference.get("line").is_some(), "{reference:?}");
         }
+    }
+
+    #[test]
+    fn graph_columns_count_characters_not_bytes() {
+        use super::{column_of, offset_of};
+        let source = "fn a() -> &'static str { \"日本語日本語\" } fn b() { a(); }\r\nx\n";
+        let call = source.rfind("a()").expect("call");
+        let column = u32::try_from(source[..call].chars().count() + 1).expect("column");
+        assert_eq!(offset_of(source, 1, column), Some(call));
+        assert_eq!(column_of(source, call), column as usize);
+        let row = "fn a() -> &'static str { \"日本語日本語\" } fn b() { a(); }";
+        let past = u32::try_from(row.chars().count() + 1).expect("column");
+        assert_eq!(
+            offset_of(source, 1, past),
+            Some(row.len()),
+            "an exclusive end"
+        );
+        assert_eq!(offset_of(source, 1, past + 1), None);
+        assert_eq!(offset_of(source, 2, 1), Some(source.find('x').expect("x")));
+        assert_eq!(offset_of(source, 4, 1), None);
+        assert_eq!(offset_of(source, 0, 1), None);
+        assert_eq!(offset_of(source, 1, 0), None);
     }
 
     #[test]

@@ -139,6 +139,10 @@ pub fn body_range(source: &str, path: &str, range: &DeclarationRange) -> Option<
 /// adjacent declarations never overlap and several deletions in one file compose. The price is
 /// that deleting the last item of a file can leave one trailing blank line.
 ///
+/// A declaration that shares a line with other code (`fn a() {} fn b() {}`) is not widened to
+/// whole lines, which would delete its neighbour: the span is the declaration plus the blanks
+/// separating it from that code, and the line break stays.
+///
 /// Deleting from `start` instead leaves `#[test]` or `@decorator` stranded on the next item,
 /// and deleting a declaration whose end is only the signature line leaves its body behind —
 /// both write code that does not parse, which is why an unproven end gives `None`.
@@ -156,21 +160,35 @@ pub fn removal_span(source: &str, range: &DeclarationRange) -> Option<(usize, us
     let line_start = source[..range.leading]
         .rfind('\n')
         .map_or(0, |index| index + 1);
-    let start = if source[line_start..range.leading].trim().is_empty() {
-        line_start
-    } else {
-        range.leading
-    };
+    let before = &source[line_start..range.leading];
     let rest = &source[range.end..];
-    let mut end = if source[..range.end].ends_with('\n') {
-        // A Python block already ends past its last newline.
+    let line_break = rest.find('\n');
+    let rest_of_line = &rest[..line_break.unwrap_or(rest.len())];
+    // A Python block already ends past its last newline.
+    let block_end = source[..range.end].ends_with('\n');
+    let shared_start = !before.trim().is_empty();
+    let shared_end = !block_end && !rest_of_line.trim().is_empty();
+    // Code before the declaration on its first line stays, with the line break; the blanks
+    // between that code and the declaration go. Code after it on its last line stays, with the
+    // indentation; the blanks before that code go.
+    let start = match (shared_start, shared_end) {
+        (true, _) => line_start + before.trim_end().len(),
+        (false, true) => range.leading,
+        (false, false) => line_start,
+    };
+    let mut end = if block_end && shared_start {
+        // The line break belongs to the code that stays before the declaration.
+        let kept = &source[..range.end];
+        let kept = kept.strip_suffix('\n').unwrap_or(kept);
+        kept.strip_suffix('\r').unwrap_or(kept).len()
+    } else if block_end || (shared_start && shared_end) {
         range.end
+    } else if shared_end {
+        range.end + (rest_of_line.len() - rest_of_line.trim_start().len())
+    } else if shared_start {
+        range.end + rest_of_line.trim_end_matches('\r').len()
     } else {
-        match rest.find('\n') {
-            Some(index) if rest[..index].trim().is_empty() => range.end + index + 1,
-            None if rest.trim().is_empty() => source.len(),
-            _ => range.end,
-        }
+        line_break.map_or(source.len(), |index| range.end + index + 1)
     };
     let whole_lines = start == line_start && (end == source.len() || source[..end].ends_with('\n'));
     if whole_lines {
@@ -225,7 +243,10 @@ fn range_at(source: &str, path: &str, parsed_start: usize) -> DeclarationRange {
         }
         _ => (parsed_start, parsed_start),
     };
-    if let Some(end) = matched_end(source, language, tokens.as_deref(), start) {
+    let matched = matched_end(source, language, tokens.as_deref(), start).filter(|end| {
+        language != Some(Language::Rust) || rust_lexer_agrees(source, path, start, *end)
+    });
+    if let Some(end) = matched {
         return DeclarationRange {
             leading,
             start,
@@ -334,6 +355,44 @@ struct Bounds {
     /// The body's opening `{`; `None` for a declaration ended by `;`.
     open: Option<usize>,
     end: usize,
+}
+
+/// Whether a second, independent lexer puts a Rust declaration's end where the tokenizer did.
+///
+/// The tokenizer mis-scans some literals — `b"\""` and `br"\"` open a phantom string that runs to
+/// the next quote — and a `}` inside a *later* string literal then closes the body: the range
+/// covers half of the next function while claiming a proven end. [`crate::lexical::code_only`]
+/// lexes Rust with `proc_macro2`, so matching the braces again over its text, with every literal
+/// and comment blanked, catches that. When the two disagree neither is trusted and the end stays
+/// unproven.
+fn rust_lexer_agrees(source: &str, path: &str, start: usize, end: usize) -> bool {
+    let code = crate::lexical::code_only(path, source);
+    code.len() == source.len() && blanked_brace_end(&code, start) == Some(end)
+}
+
+/// The end of the declaration starting at `start` in text whose literals and comments are
+/// blanked: the brace matching the first `{` outside every `(...)` and `[...]`, or a `;` outside
+/// them before any body opens.
+fn blanked_brace_end(code: &str, start: usize) -> Option<usize> {
+    let mut grouping = 0_u32;
+    let mut depth = 0_u32;
+    for (offset, character) in code.get(start..)?.char_indices() {
+        let at = start + offset;
+        match character {
+            '{' if depth > 0 || grouping == 0 => depth += 1,
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            '(' | '[' if depth == 0 => grouping += 1,
+            ')' | ']' if depth == 0 => grouping = grouping.saturating_sub(1),
+            ';' if depth == 0 && grouping == 0 => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Matches `{` `}` over the raw text, skipping strings and comments.
