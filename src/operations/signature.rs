@@ -9,6 +9,7 @@
 //! comparisons inside a default value do not satisfy that; contrived ones (`a < b, c > d`) would,
 //! and are accepted as the price of reading ordinary TypeScript.
 
+use std::borrow::Borrow;
 use weavatrix_parse::{Token, TokenKind};
 
 /// One item of a list, and the exact bytes it occupies.
@@ -46,13 +47,13 @@ pub fn is_code(token: &Token) -> bool {
 ///
 /// Bounded deliberately: an unclosed `<` in a long file would otherwise scan to the end and read
 /// a comparison as a type.
-fn generic_end(source: &str, code: &[&Token], at: usize) -> Option<usize> {
+fn generic_end<T: Borrow<Token>>(source: &str, code: &[T], at: usize) -> Option<usize> {
     const LOOKAHEAD: usize = 200;
     let mut angle = 0_i32;
     let mut nested = 0_i32;
     let end = code.len().min(at + LOOKAHEAD);
     for (offset, token) in code[at..end].iter().enumerate() {
-        match token.text(source) {
+        match token.borrow().text(source) {
             "<" => angle += 1,
             ">" => {
                 angle -= 1;
@@ -94,11 +95,11 @@ fn item(source: &str, start: usize, end: usize) -> Item {
 ///
 /// Returns `None` when the parentheses do not close, because every caller's next step is to
 /// delete or insert bytes and a guessed boundary would land them in the wrong place.
-pub fn split(source: &str, code: &[&Token], open_index: usize) -> Option<List> {
-    if code.get(open_index)?.text(source) != "(" {
+pub fn split<T: Borrow<Token>>(source: &str, code: &[T], open_index: usize) -> Option<List> {
+    if code.get(open_index)?.borrow().text(source) != "(" {
         return None;
     }
-    let open = code[open_index].start;
+    let open = code[open_index].borrow().start;
     let mut items: Vec<Item> = Vec::new();
     let mut depth = 0_i32;
     let mut start: Option<usize> = None;
@@ -106,7 +107,7 @@ pub fn split(source: &str, code: &[&Token], open_index: usize) -> Option<List> {
     let mut at = open_index + 1;
 
     while at < code.len() {
-        let token = code[at];
+        let token = code[at].borrow();
         let text = token.text(source);
         match text {
             "(" | "[" | "{" => depth += 1,
@@ -134,7 +135,7 @@ pub fn split(source: &str, code: &[&Token], open_index: usize) -> Option<List> {
                     if start.is_none() {
                         start = Some(token.start);
                     }
-                    end = code[close].end;
+                    end = code[close].borrow().end;
                     at = close + 1;
                     continue;
                 }

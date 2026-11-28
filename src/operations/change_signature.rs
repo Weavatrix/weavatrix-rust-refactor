@@ -1,25 +1,45 @@
 //! Adding and removing a parameter, with the call sites that pass it.
 //!
-//! This is always `PARTIAL`. Proven graph calls are edited. A call the graph missed is edited
-//! only when the name is declared once and its argument list can be read; anything else is
-//! listed and left unchanged. Unlike a rename, where a missed site merely keeps an old name, a
-//! missed site here keeps an argument the function no longer takes.
+//! The result is always `PARTIAL`: the plan edits the declaration and the calls it can prove,
+//! and lists everything else. A missed site here is worse than in a rename, where it merely
+//! keeps an old name: it keeps an argument the function no longer takes, or binds an argument
+//! to the wrong parameter, and in JavaScript or Python nothing complains until it runs.
 //!
-//! Two shapes are refused rather than guessed. A call that spreads (`f(...args)`) has no
-//! positional argument to remove, because the array decides at run time how many there are. And
-//! adding a parameter with no default leaves every existing call one argument short; the value
-//! to pass is a decision, not a derivation, so the declaration changes and the call sites are
-//! reported.
+//! So a call is rewritten only on evidence ([`sites`] says which, through the binding in effect
+//! at the call that [`scope`] finds), and the argument is chosen the way the call actually binds
+//! it ([`args`]): `self` counted by call syntax, Python keyword arguments by name. Every other
+//! occurrence of the name in an indexed file — a call the graph did not record, a name a local
+//! binding shadows, a receiver of another or unknown type, `f.call(...)`, a function passed as a
+//! value, a same-named declaration, a call through an `as` alias ([`imports`]) — lands in
+//! `uncertainReferences`.
+//!
+//! What cannot be made safe is refused rather than planned: a language whose call surgery is not
+//! implemented, or a `const` whose type annotation fixes the signature (`NOT_SUPPORTED`); a
+//! parameter the body or another parameter's default still reads, or a body that reads
+//! `arguments` (`BLOCKED`); a new parameter whose name the body already uses (`CONFLICT`); a Rust
+//! parameter without an explicit type (`INVALID_ARGS`). In Rust a `default` is the value each
+//! existing call passes, since Rust has no default parameters.
 
-use super::signature::{List, is_code, removal, split};
+mod args;
+mod imports;
+mod params;
+mod scope;
+mod sites;
+mod source;
+
 use crate::coordinates::utf16_offset;
-use crate::evidence::{declaring_file, read_source};
+use crate::operations::signature::removal;
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
+use args::Surgery;
 use blazingly_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use weavatrix_parse::{Language, Token, TokenKind, tokenize};
-use weavatrix_rust::{NodeKind, RepositoryState};
+use params::{Declaration, Receiver};
+use sites::Discovery;
+use source::Family;
+use std::collections::BTreeMap;
+
+/// How many uncertain references an answer lists before it only counts them.
+const MOST_UNCERTAIN: usize = 200;
 
 /// What the caller asked for.
 enum Change {
@@ -34,221 +54,11 @@ enum Change {
     },
 }
 
-#[derive(Clone, Copy)]
-enum Style {
-    Js,
-    Python,
-    TypedColon,
-    Go,
-    Java,
-    CSharp,
-    Cpp,
-}
-
-/// A file parsed once, so the tokens are not rebuilt for every lookup in it.
-struct Source {
-    text: String,
-    tokens: Vec<Token>,
-}
-
-impl Source {
-    fn open(root: &std::path::Path, path: &str) -> Option<Self> {
-        let text = read_source(root, path)?;
-        let language = language_of(path)?;
-        let tokens = tokenize(&text, language);
-        Some(Self { text, tokens })
-    }
-
-    fn code(&self) -> Vec<&Token> {
-        self.tokens.iter().filter(|token| is_code(token)).collect()
-    }
-}
-
-/// The parameter or argument list belonging to `name`, called or declared on `line`.
-///
-/// The identifier is matched as a whole word so `run` never matches inside `runAll`, and the
-/// list is the one opened by the very next token — a generic argument list in between is stepped
-/// over, since `f<T>(a)` declares the same parameters as `f(a)`.
-fn list_at(source: &Source, code: &[&Token], name: &str, line: u32) -> Option<List> {
-    let position = code.iter().position(|token| {
-        token.line == line
-            && token.kind == TokenKind::Identifier
-            && token.text(&source.text) == name
-    })?;
-    let mut at = position + 1;
-    if code
-        .get(at)
-        .is_some_and(|token| token.text(&source.text) == "<")
-        && let Some(list) = code[at..]
-            .iter()
-            .position(|token| token.text(&source.text) == ">")
-    {
-        at += list + 1;
-    }
-    split(&source.text, code, at)
-}
-
-/// Lines the graph proves call this symbol, by file.
-///
-/// Current graph edges carry the call expression's exact source line. The shared resolver keeps
-/// a proven-body fallback for older evidence that only identifies the calling symbol.
-fn call_lines(state: &RepositoryState, id: &str) -> BTreeMap<String, BTreeSet<u32>> {
-    super::rename_symbol::referencing_lines(state, id)
-}
-
-/// Kotlin is not a `Language` in weavatrix-parse 0.3.5. The Java tokenizer is lossless enough
-/// for identifiers and parentheses, which is all a signature edit reads.
-fn language_of(path: &str) -> Option<Language> {
-    let extension = path.rsplit_once('.')?.1;
-    if extension.eq_ignore_ascii_case("kt") || extension.eq_ignore_ascii_case("kts") {
-        return Some(Language::Java);
-    }
-    Language::from_extension(extension)
-}
-
-fn unique_name(state: &RepositoryState, name: &str) -> bool {
-    state
-        .graph()
-        .nodes()
-        .iter()
-        .filter(|node| node.label.trim_end_matches("()") == name)
-        .take(2)
-        .count()
-        == 1
-}
-
-fn indexed_paths(state: &RepositoryState) -> Vec<String> {
-    let mut files = state
-        .graph()
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == NodeKind::File)
-        .map(|node| node.label.clone())
-        .filter(|path| !path.is_empty())
-        .collect::<Vec<_>>();
-    files.sort_unstable();
-    files.dedup();
-    files
-}
-
-fn opens_call(source: &Source, code: &[&Token], mut at: usize) -> bool {
-    if code
-        .get(at)
-        .is_some_and(|token| token.text(&source.text) == "<")
-    {
-        let Some(end) = code[at..]
-            .iter()
-            .position(|token| token.text(&source.text) == ">")
-        else {
-            return false;
-        };
-        at += end + 1;
-    }
-    code.get(at)
-        .is_some_and(|token| token.text(&source.text) == "(")
-}
-
-/// Calls the graph did not record. A name declared more than once is never edited from this list.
-fn lexical_hits(target: &Target, uncertain: &mut Vec<Value>) -> Vec<(String, u32)> {
-    let unique = unique_name(target.state, target.name);
-    let known = call_lines(target.state, target.id);
-    let mut hits = Vec::new();
-    for path in indexed_paths(target.state) {
-        let Some(source) = Source::open(target.state.root(), &path) else {
-            continue;
-        };
-        let code = source.code();
-        let mut index = 0;
-        while index < code.len() {
-            let token = code[index];
-            index += 1;
-            if token.kind != TokenKind::Identifier || token.text(&source.text) != target.name {
-                continue;
-            }
-            if !opens_call(&source, &code, index) {
-                continue;
-            }
-            let line = token.line;
-            if path == target.file && line == target.line {
-                continue;
-            }
-            if known.get(&path).is_some_and(|lines| lines.contains(&line)) {
-                continue;
-            }
-            if !unique {
-                uncertain.push(json!({
-                    "file": path,
-                    "line": line,
-                    "kind": "CALL_AMBIGUOUS",
-                    "reason": "this name is declared more than once, so a call the graph did not \
-                               record was left unchanged",
-                }));
-                continue;
-            }
-            if list_at(&source, &code, target.name, line).is_none() {
-                uncertain.push(json!({
-                    "file": path,
-                    "line": line,
-                    "kind": "GRAPH_MISSED",
-                    "reason": "a call with this name is not a graph edge, and its argument list \
-                               could not be read",
-                }));
-                continue;
-            }
-            hits.push((path.clone(), line));
-        }
-    }
-    hits
-}
-
-fn call_sites_of(target: &Target, uncertain: &mut Vec<Value>) -> BTreeMap<String, BTreeSet<u32>> {
-    let mut lines = call_lines(target.state, target.id);
-    for (path, line) in lexical_hits(target, uncertain) {
-        lines.entry(path).or_default().insert(line);
-    }
-    lines
-}
-
-fn style_of(path: &str) -> Style {
-    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
-    match extension.to_ascii_lowercase().as_str() {
-        "py" => Style::Python,
-        "rs" | "kt" | "kts" => Style::TypedColon,
-        "go" => Style::Go,
-        "java" => Style::Java,
-        "cs" => Style::CSharp,
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" => Style::Cpp,
-        _ => Style::Js,
-    }
-}
-
-/// The (line, byte column) of a byte offset, both 1-based.
-fn position_of(text: &str, offset: usize) -> (u32, u32) {
-    let before = &text[..offset.min(text.len())];
-    let line = u32::try_from(before.matches('\n').count() + 1).unwrap_or(u32::MAX);
-    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
-    (
-        line,
-        u32::try_from(offset - line_start + 1).unwrap_or(u32::MAX),
-    )
-}
-
-/// Adds one replacement to the plan, or nothing when its position cannot be expressed exactly.
-fn replace(builder: PlanBuilder, text: &str, range: (usize, usize), after: &str) -> PlanBuilder {
-    let (start_line, start_column) = position_of(text, range.0);
-    let (end_line, end_column) = position_of(text, range.1);
-    let (Ok(start_char), Ok(end_char)) = (
-        utf16_offset(text, start_line, start_column),
-        utf16_offset(text, end_line, end_column),
-    ) else {
-        return builder;
-    };
-    let Some(before) = text.get(range.0..range.1) else {
-        return builder;
-    };
-    builder.edit(
-        start_line, start_char, end_line, end_char, before, after, "RESOLVED",
-    )
+/// One replacement waiting to be placed in the plan.
+struct Pending {
+    range: (usize, usize),
+    after: String,
+    note: Option<Value>,
 }
 
 /// Reads the `operation` object, which the contract leaves untyped.
@@ -256,25 +66,22 @@ fn change(arguments: &Value) -> Result<Change, Value> {
     let Some(operation) = arguments.get("operation") else {
         return Err(super::invalid_args("change_signature", &["operation"]));
     };
+    let text = |key: &str| {
+        operation
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     match operation.get("kind").and_then(Value::as_str) {
         Some("add_parameter") => {
-            let Some(name) = operation.get("name").and_then(Value::as_str) else {
+            let Some(name) = text("name").filter(|name| is_identifier(name)) else {
                 return Err(super::invalid_args("change_signature", &["operation.name"]));
             };
             Ok(Change::Add {
-                name: name.to_owned(),
-                default: operation
-                    .get("default")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                ty: operation
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                value: operation
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                name,
+                default: text("default"),
+                ty: text("type"),
+                value: text("value"),
             })
         }
         Some("remove_parameter") => {
@@ -298,297 +105,550 @@ fn change(arguments: &Value) -> Result<Change, Value> {
     }
 }
 
-fn copied_type(style: Style, last: &str) -> Option<String> {
-    let found = match style {
-        Style::TypedColon => last.split_once(':').map(|(_, ty)| ty.trim()),
-        Style::Go => last.split_whitespace().next_back(),
-        Style::Java | Style::CSharp | Style::Cpp => last.split_whitespace().next(),
-        Style::Js | Style::Python => None,
-    }?;
-    (!found.is_empty()).then(|| found.to_owned())
+fn is_identifier(name: &str) -> bool {
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_' || first == '$')
+        && characters
+            .all(|character| character.is_alphanumeric() || character == '_' || character == '$')
 }
 
-fn declared_text(
-    style: Style,
-    name: &str,
-    default: Option<&str>,
-    explicit: Option<&str>,
-    last: Option<&str>,
-) -> String {
-    match style {
-        Style::Js | Style::Python => {
-            default.map_or_else(|| name.to_owned(), |value| format!("{name} = {value}"))
-        }
-        Style::TypedColon => {
-            let ty = explicit
-                .map(str::to_owned)
-                .or_else(|| last.and_then(|text| copied_type(style, text)))
-                .unwrap_or_else(|| "()".to_owned());
-            format!("{name}: {ty}")
-        }
-        Style::Go => {
-            let ty = explicit
-                .map(str::to_owned)
-                .or_else(|| last.and_then(|text| copied_type(style, text)))
-                .unwrap_or_else(|| "any".to_owned());
-            format!("{name} {ty}")
-        }
-        Style::Java | Style::Cpp => {
-            let ty = explicit
-                .map(str::to_owned)
-                .or_else(|| last.and_then(|text| copied_type(style, text)))
-                .unwrap_or_else(|| "Object".to_owned());
-            format!("{ty} {name}")
-        }
-        Style::CSharp => {
-            let ty = explicit
-                .map(str::to_owned)
-                .or_else(|| last.and_then(|text| copied_type(style, text)))
-                .unwrap_or_else(|| "object".to_owned());
-            format!("{ty} {name}")
-        }
+fn refusal(status: &str, reason: impl Into<String>) -> Value {
+    json!({"status": status, "operation": "change_signature", "reason": reason.into()})
+}
+
+/// The 1-based lines of the body where `name` is read as a variable: not as a property
+/// (`x.name`), an object or struct key (`{ name: 1 }`), or a Python keyword (`f(name=1)`).
+fn body_uses(decl: &Declaration, name: &str) -> Vec<u32> {
+    decl.body
+        .map(|(start, end)| reads_in(decl, start, end, name))
+        .unwrap_or_default()
+}
+
+/// The lines of the other parameters (their defaults and types) that read `name`. In
+/// JavaScript/TypeScript a parameter's default (`factor = legacy`) or type (`typeof legacy`)
+/// sees the parameters before it; Python defaults are evaluated outside the function and Rust
+/// has none.
+fn parameter_uses(decl: &Declaration, index: usize, name: &str) -> Vec<u32> {
+    if decl.family() != Family::Script {
+        return Vec::new();
     }
-}
-
-/// The text that adds a parameter to a declaration, and where it goes.
-fn addition(
-    list: &List,
-    name: &str,
-    default: Option<&str>,
-    style: Style,
-    explicit: Option<&str>,
-) -> ((usize, usize), String) {
-    let previous = list.items.last().map(|item| item.text.as_str());
-    let declared = declared_text(style, name, default, explicit, previous);
-    list.items.last().map_or_else(
-        // An empty list has nothing to append to, so the parentheses themselves are rewritten.
-        || ((list.open, list.close + 1), format!("({declared})")),
-        |item| ((item.start, item.end), format!("{}, {declared}", item.text)),
-    )
-}
-
-/// The symbol a change is being planned against, so the planners take one argument, not six.
-struct Target<'a> {
-    state: &'a RepositoryState,
-    id: &'a str,
-    name: &'a str,
-    source: &'a Source,
-    parameters: &'a List,
-    file: &'a str,
-    line: u32,
-}
-
-/// What one change resolved to.
-struct Planned {
-    builder: PlanBuilder,
-    call_sites: Vec<Value>,
-    uncertain: Vec<Value>,
-}
-
-/// Appends a parameter to the declaration.
-///
-/// Only the declaration changes. With a default the existing calls stay correct; without one
-/// they are each short an argument, and the value to pass is a decision rather than something
-/// that can be derived, so every proven call site is reported instead of edited.
-fn plan_add(
-    target: &Target,
-    builder: PlanBuilder,
-    name: &str,
-    default: Option<&str>,
-    style: Style,
-    explicit: Option<&str>,
-    value: Option<&str>,
-) -> Planned {
-    let (range, text) = addition(target.parameters, name, default, style, explicit);
-    let builder = replace(builder, &target.source.text, range, &text);
-    let calls_stay = matches!(style, Style::Js | Style::Python) && default.is_some();
-    if calls_stay {
-        return Planned {
-            builder,
-            call_sites: Vec::new(),
-            uncertain: Vec::new(),
-        };
-    }
-    if let Some(value) = value {
-        let (builder, call_sites, uncertain) = append_calls(target, builder, value);
-        return Planned {
-            builder,
-            call_sites,
-            uncertain,
-        };
-    }
-    let mut uncertain = call_lines(target.state, target.id)
-        .into_iter()
-        .flat_map(|(file, lines)| {
-            lines
-                .into_iter()
-                .map(|line| {
-                    json!({
-                        "file": file,
-                        "line": line,
-                        "kind": "VALUE_REQUIRED",
-                        "reason": "the parameter has no default, so this call needs an \
-                                   argument that only you can choose",
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
+    let mut lines = decl
+        .list
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at != index)
+        .flat_map(|(_, item)| reads_in(decl, item.start, item.end, name))
         .collect::<Vec<_>>();
-    for (file, line) in lexical_hits(target, &mut uncertain) {
-        uncertain.push(json!({
-            "file": file,
-            "line": line,
-            "kind": "VALUE_REQUIRED",
-            "reason": "the parameter has no default, so this call needs an \
-                       argument that only you can choose",
-        }));
-    }
-    Planned {
-        builder,
-        call_sites: Vec::new(),
-        uncertain,
-    }
+    lines.dedup();
+    lines
 }
 
-fn append_calls(
-    target: &Target,
-    mut builder: PlanBuilder,
-    value: &str,
-) -> (PlanBuilder, Vec<Value>, Vec<Value>) {
-    let mut edited = Vec::new();
-    let mut uncertain = Vec::new();
-    let sites = call_sites_of(target, &mut uncertain);
-    for (path, lines) in sites {
-        let Some(source) = Source::open(target.state.root(), &path) else {
-            uncertain.push(json!({"file": path, "kind": "SOURCE_UNAVAILABLE"}));
-            continue;
-        };
-        let code = source.code();
-        let mut opened = false;
-        for line in lines {
-            let Some(list) = list_at(&source, &code, target.name, line) else {
-                uncertain.push(json!({
-                    "file": path,
-                    "line": line,
-                    "kind": "CALL_UNPARSED",
-                    "reason": "the graph records a call here, but no argument list could be read",
-                }));
-                continue;
-            };
-            if list.items.iter().any(|item| item.spread) {
-                uncertain.push(json!({
-                    "file": path,
-                    "line": line,
-                    "kind": "SPREAD_ARGUMENT",
-                }));
-                continue;
+/// The lines in `start..end` of the declaration's file where `name` is read as a variable.
+fn reads_in(decl: &Declaration, start: usize, end: usize, name: &str) -> Vec<u32> {
+    let body = &decl.source.text[start..end];
+    let python = decl.family() == Family::Python;
+    let mut lines = crate::lexical::occurrences(&decl.path, body, name)
+        .into_iter()
+        .filter(|found| found.context.is_code())
+        .filter(|found| {
+            let before = body[..found.start].trim_end();
+            let after = body[found.end..].trim_start();
+            let member =
+                (before.ends_with('.') && !before.ends_with("...")) || before.ends_with("::");
+            let opens = before.ends_with('{') || before.ends_with(',');
+            let key = !python && opens && after.starts_with(':') && !after.starts_with("::");
+            let keyword = python
+                && (before.ends_with('(') || before.ends_with(','))
+                && after.starts_with('=')
+                && !after.starts_with("==");
+            !member && !key && !keyword
+        })
+        .map(|found| decl.source.line_of(start + found.start))
+        .collect::<Vec<_>>();
+    lines.dedup();
+    lines
+}
+
+/// Refuses what this engine cannot change safely.
+fn check(decl: &Declaration, change: &Change) -> Result<(), Value> {
+    let family = decl.family();
+    if family == Family::Script
+        && decl
+            .params
+            .first()
+            .is_some_and(|param| param.text.starts_with("this"))
+    {
+        return Err(refusal(
+            "NOT_SUPPORTED",
+            "a TypeScript `this` parameter is never passed by position; this signature is not \
+             rewritten",
+        ));
+    }
+    if decl.body.is_none() {
+        return Err(refusal(
+            "NOT_SUPPORTED",
+            format!(
+                "{}:{}: the declaration has no body whose extent is proven (an abstract method, an \
+                 overload or interface signature, or an unreadable body). Whether the body reads a \
+                 parameter cannot be checked, and implementations elsewhere would not change.",
+                decl.path, decl.line
+            ),
+        ));
+    }
+    if family == Family::Python
+        && decl
+            .params
+            .iter()
+            .any(|param| param.variadic || param.text.contains("lambda"))
+    {
+        return Err(refusal(
+            "NOT_SUPPORTED",
+            "the Python signature has *args, **kwargs, a bare * or / marker, or a lambda default; \
+             which call argument binds to which parameter is not rewritten safely",
+        ));
+    }
+    match change {
+        Change::Remove { index } => check_remove(decl, *index),
+        Change::Add {
+            name,
+            default,
+            ty,
+            value,
+        } => {
+            check_add(decl, name, default.as_deref(), ty.as_deref())?;
+            // Passing a value at each call changes what `arguments` sees.
+            if value.is_some() {
+                reads_arguments(decl)?;
             }
-            let (range, text) = list.items.last().map_or_else(
-                || ((list.open, list.close + 1), format!("({value})")),
-                |item| ((item.start, item.end), format!("{}, {value}", item.text)),
-            );
-            if !opened {
-                builder = builder.file(&path, &sha256_of(&source.text));
-                opened = true;
-            }
-            builder = replace(builder, &source.text, range, &text);
-            edited.push(json!({"file": path, "line": line, "added": value}));
+            Ok(())
         }
     }
-    (builder, edited, uncertain)
 }
 
-/// Removes a parameter from the declaration and its argument from each proven call.
-fn plan_remove(target: &Target, builder: PlanBuilder, index: usize) -> Result<Planned, Value> {
-    let items = &target.parameters.items;
-    if index >= items.len() {
+fn check_remove(decl: &Declaration, index: usize) -> Result<(), Value> {
+    let Some(param) = decl.params.get(index) else {
         return Err(json!({
             "status": "NO_CHANGE",
             "reason": format!(
                 "{} declares {} parameter(s); index {index} is not one of them",
-                target.name,
-                items.len()
+                decl.name,
+                decl.params.len()
             ),
         }));
-    }
-    let Some(range) = removal(items, index) else {
-        return Err(json!({"status": "NO_CHANGE", "reason": "nothing to remove"}));
     };
-    let builder = replace(builder, &target.source.text, range, "");
-    let mut uncertain = vec![json!({
-        "kind": "REMOVED_PARAMETER",
-        "parameter": items[index].text.trim(),
-    })];
-    let (builder, call_sites) = edit_call_sites(target, builder, index, &mut uncertain);
-    Ok(Planned {
-        builder,
-        call_sites,
-        uncertain,
+    if index == 0 && decl.receiver != Receiver::None {
+        return Err(refusal(
+            "NOT_SUPPORTED",
+            "parameter 0 is the method's receiver (self/cls), which cannot be removed",
+        ));
+    }
+    if param.variadic {
+        return Err(refusal(
+            "NOT_SUPPORTED",
+            "a rest or variadic parameter collects any number of arguments; removing it is not \
+             a single-argument edit",
+        ));
+    }
+    if param.property {
+        return Err(json!({
+            "status": "BLOCKED",
+            "reason": "the parameter is a TypeScript parameter property, which also declares a \
+                       class field; removing it removes the field",
+            "uses": [{"kind": "PARAMETER_PROPERTY", "file": decl.path, "line": decl.line}],
+        }));
+    }
+    let uses = param
+        .names
+        .iter()
+        .flat_map(|name| {
+            let mut lines = body_uses(decl, name);
+            lines.extend(parameter_uses(decl, index, name));
+            lines.into_iter().map(move |line| {
+                json!({
+                    "kind": "PARAMETER_STILL_USED",
+                    "file": decl.path,
+                    "line": line,
+                    "name": name,
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    if uses.is_empty() {
+        return reads_arguments(decl);
+    }
+    Err(json!({
+        "status": "BLOCKED",
+        "reason": format!(
+            "the body or another parameter's default still reads `{}`; removing the parameter \
+             would leave an unresolved name (or silently bind an outer one). Remove those uses \
+             first.",
+            param.names.join("`, `")
+        ),
+        "uses": uses,
+    }))
+}
+
+/// JavaScript's `arguments` reads the arguments by position, so a call that passes one fewer
+/// (or one more) changes what `arguments[i]` and `arguments.length` see.
+fn reads_arguments(decl: &Declaration) -> Result<(), Value> {
+    let lines = if decl.family() == Family::Script {
+        body_uses(decl, "arguments")
+    } else {
+        Vec::new()
+    };
+    if lines.is_empty() {
+        return Ok(());
+    }
+    Err(json!({
+        "status": "BLOCKED",
+        "reason": "the body reads the `arguments` object, which sees arguments by position; \
+                   changing how many each call passes changes what it reads",
+        "uses": lines
+            .into_iter()
+            .map(|line| json!({"kind": "ARGUMENTS_OBJECT", "file": decl.path, "line": line}))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+fn check_add(
+    decl: &Declaration,
+    name: &str,
+    default: Option<&str>,
+    ty: Option<&str>,
+) -> Result<(), Value> {
+    match decl.family() {
+        Family::Rust if ty.is_none() => {
+            return Err(json!({
+                "status": "INVALID_ARGS",
+                "operation": "change_signature",
+                "invalid": ["operation.type"],
+                "reason": "a Rust parameter needs operation.type; the type is never invented. Pass \
+                           operation.default (or operation.value) for the argument each existing \
+                           call should pass.",
+            }));
+        }
+        Family::Script if decl.params.last().is_some_and(|param| param.variadic) => {
+            return Err(refusal(
+                "NOT_SUPPORTED",
+                "the last parameter is a rest parameter; nothing can follow it",
+            ));
+        }
+        Family::Python if default.is_none() && decl.params.iter().any(|param| param.optional) => {
+            return Err(refusal(
+                "NOT_SUPPORTED",
+                "a Python parameter without a default cannot follow one with a default; pass \
+                 operation.default",
+            ));
+        }
+        _ => {}
+    }
+    if decl
+        .params
+        .iter()
+        .any(|param| param.names.iter().any(|existing| existing == name))
+    {
+        return Err(json!({
+            "status": "CONFLICT",
+            "reason": format!("`{name}` is already a parameter of {}", decl.name),
+            "conflicts": [{"kind": "PARAMETER_EXISTS", "file": decl.path, "line": decl.line}],
+        }));
+    }
+    let captured = body_uses(decl, name);
+    if captured.is_empty() {
+        return Ok(());
+    }
+    Err(json!({
+        "status": "CONFLICT",
+        "reason": format!(
+            "the body already reads `{name}` from an outer scope; a parameter of that name would \
+             capture it and change what the body computes"
+        ),
+        "conflicts": captured
+            .into_iter()
+            .map(|line| json!({"kind": "NAME_CAPTURED", "file": decl.path, "line": line}))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// The declared text of a new parameter.
+fn declared(family: Family, name: &str, default: Option<&str>, ty: Option<&str>) -> String {
+    match (family, ty, default) {
+        (Family::Rust, ty, _) => format!("{name}: {}", ty.unwrap_or_default()),
+        (Family::Python, None, Some(value)) => format!("{name}={value}"),
+        (_, Some(ty), Some(value)) => format!("{name}: {ty} = {value}"),
+        (_, Some(ty), None) => format!("{name}: {ty}"),
+        (_, None, Some(value)) => format!("{name} = {value}"),
+        (_, None, None) => name.to_owned(),
+    }
+}
+
+/// The declaration's own edit.
+fn declaration_edit(decl: &Declaration, change: &Change) -> Option<Pending> {
+    let list = &decl.list;
+    match change {
+        Change::Remove { index } => Some(Pending {
+            range: removal(&list.items, *index)?,
+            after: String::new(),
+            note: None,
+        }),
+        Change::Add {
+            name, default, ty, ..
+        } => {
+            let text = declared(decl.family(), name, default.as_deref(), ty.as_deref());
+            let (range, after) = list.items.last().map_or_else(
+                || ((list.open, list.close + 1), format!("({text})")),
+                |item| ((item.start, item.end), format!("{}, {text}", item.text)),
+            );
+            Some(Pending {
+                range,
+                after,
+                note: None,
+            })
+        }
+    }
+}
+
+/// The edit (or the report) at every proven call site.
+fn call_edits(
+    decl: &Declaration,
+    change: &Change,
+    discovery: &Discovery,
+    edits: &mut BTreeMap<String, Vec<Pending>>,
+    uncertain: &mut Vec<Value>,
+) {
+    for site in &discovery.sites {
+        let surgery = match change {
+            Change::Remove { index } => args::remove(decl, site, *index),
+            Change::Add {
+                name,
+                default,
+                value,
+                ..
+            } => {
+                let passed = value.as_deref().or(if decl.family() == Family::Rust {
+                    default.as_deref()
+                } else {
+                    None
+                });
+                match (passed, default) {
+                    (Some(passed), _) => args::append(decl, site, name, passed),
+                    (None, Some(_)) => {
+                        if let Some(risk) = args::defaulted_addition_risk(decl, site) {
+                            uncertain.push(risk);
+                        }
+                        Surgery::Unchanged
+                    }
+                    (None, None) => Surgery::Refused(json!({
+                        "file": site.file,
+                        "line": site.line,
+                        "kind": "VALUE_REQUIRED",
+                        "reason": "the parameter has no default, so this call needs an argument \
+                                   that only you can choose (pass operation.value)",
+                    })),
+                }
+            }
+        };
+        match surgery {
+            Surgery::Edit { range, after, note } => {
+                edits.entry(site.file.clone()).or_default().push(Pending {
+                    range,
+                    after,
+                    note: Some(note),
+                });
+            }
+            Surgery::Unchanged => {}
+            Surgery::Refused(entry) => uncertain.push(entry),
+        }
+    }
+}
+
+/// Orders one file's edits and drops those another edit already deletes (an inner call inside
+/// an argument that goes). A partial overlap cannot be applied, so the later edit is reported.
+fn settle(
+    file: &str,
+    text: &str,
+    mut pending: Vec<Pending>,
+    uncertain: &mut Vec<Value>,
+) -> Vec<Pending> {
+    pending.sort_by_key(|edit| (edit.range.0, std::cmp::Reverse(edit.range.1)));
+    let mut kept: Vec<Pending> = Vec::new();
+    for edit in pending {
+        if let Some(last) = kept.last() {
+            let contained = edit.range.0 >= last.range.0 && edit.range.1 <= last.range.1;
+            if contained && last.after.is_empty() {
+                continue;
+            }
+            if edit.range.0 < last.range.1 {
+                let line = text[..edit.range.0.min(text.len())].matches('\n').count() + 1;
+                uncertain.push(json!({
+                    "file": file,
+                    "line": line,
+                    "kind": "OVERLAPPING_EDIT",
+                    "reason": "this call overlaps another rewritten call and was left unchanged",
+                }));
+                continue;
+            }
+        }
+        kept.push(edit);
+    }
+    kept
+}
+
+/// The (line, byte column) of a byte offset, both 1-based.
+fn position_of(text: &str, offset: usize) -> (u32, u32) {
+    let before = &text[..offset.min(text.len())];
+    let line = u32::try_from(before.matches('\n').count() + 1).unwrap_or(u32::MAX);
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    (
+        line,
+        u32::try_from(offset - line_start + 1).unwrap_or(u32::MAX),
+    )
+}
+
+/// The plan coordinates of a byte range, or `None` when it cannot be expressed exactly.
+fn coordinates(text: &str, range: (usize, usize)) -> Option<(u32, u32, u32, u32, &str)> {
+    let (start_line, start_column) = position_of(text, range.0);
+    let (end_line, end_column) = position_of(text, range.1);
+    let start_char = utf16_offset(text, start_line, start_column).ok()?;
+    let end_char = utf16_offset(text, end_line, end_column).ok()?;
+    Some((
+        start_line,
+        start_char,
+        end_line,
+        end_char,
+        text.get(range.0..range.1)?,
+    ))
+}
+
+/// Builds the plan and the answer.
+fn answer(decl: &Declaration, change: &Change, discovery: &Discovery) -> Value {
+    let mut uncertain = discovery.uncertain.clone();
+    let mut edits: BTreeMap<String, Vec<Pending>> = BTreeMap::new();
+    let Some(own) = declaration_edit(decl, change) else {
+        return refusal("NO_CHANGE", "nothing to remove");
+    };
+    if discovery
+        .sources
+        .get(&decl.path)
+        .is_some_and(|source| source.text != decl.source.text)
+    {
+        return super::stale_graph(&decl.path);
+    }
+    edits.entry(decl.path.clone()).or_default().push(own);
+    call_edits(decl, change, discovery, &mut edits, &mut uncertain);
+
+    let mut builder = PlanBuilder::new("change_signature");
+    let mut call_sites = Vec::new();
+    for (file, pending) in edits {
+        let text = if file == decl.path {
+            decl.source.text.as_str()
+        } else if let Some(source) = discovery.sources.get(&file) {
+            source.text.as_str()
+        } else {
+            continue;
+        };
+        builder = builder.file(&file, &sha256_of(text));
+        for edit in settle(&file, text, pending, &mut uncertain) {
+            let Some((start_line, start_char, end_line, end_char, before)) =
+                coordinates(text, edit.range)
+            else {
+                if edit.note.is_none() {
+                    return refusal(
+                        "NOT_SUPPORTED",
+                        "the declaration's edit cannot be expressed in plan coordinates",
+                    );
+                }
+                uncertain.push(json!({
+                    "file": file,
+                    "kind": "EDIT_UNEXPRESSIBLE",
+                    "reason": "this call's edit cannot be expressed in plan coordinates",
+                }));
+                continue;
+            };
+            builder = builder.edit(
+                start_line,
+                start_char,
+                end_line,
+                end_char,
+                before,
+                edit.after.as_str(),
+                "RESOLVED",
+            );
+            call_sites.extend(edit.note);
+        }
+    }
+    if builder.is_empty() {
+        return refusal("NO_CHANGE", "the requested change produced no edit");
+    }
+    let mut answer = report(decl, change, call_sites, uncertain, builder);
+    if let Some(object) = answer.as_object_mut() {
+        // In Rust, `x.name(...)` cannot reach a free function and `name(...)` cannot reach a
+        // method: those occurrences are other symbols, counted rather than listed.
+        object.insert("otherSymbolCount".to_owned(), Value::from(discovery.other));
+    }
+    answer
+}
+
+fn report(
+    decl: &Declaration,
+    change: &Change,
+    call_sites: Vec<Value>,
+    mut uncertain: Vec<Value>,
+    builder: PlanBuilder,
+) -> Value {
+    let key = |entry: &Value| {
+        (
+            entry
+                .get("file")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            entry
+                .get("line")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+        )
+    };
+    uncertain.sort_by_key(key);
+    uncertain.dedup();
+    let count = uncertain.len();
+    uncertain.truncate(MOST_UNCERTAIN);
+    let requested = match change {
+        Change::Remove { index } => json!({
+            "kind": "remove_parameter",
+            "index": index,
+            "parameter": decl.params.get(*index).map(|param| param.text.clone()),
+        }),
+        Change::Add { name, .. } => json!({"kind": "add_parameter", "parameter": name}),
+    };
+    json!({
+        "status": "PLANNED",
+        // Proven calls are edited; the absence of other calls is never proven.
+        "completeness": "PARTIAL",
+        "backend": "graph+lexical",
+        "symbol": decl.name,
+        "declaration": decl.path,
+        "language": decl.family().name(),
+        "change": requested,
+        "callSites": Value::Array(call_sites),
+        "uncertainReferences": uncertain,
+        "uncertainCount": count,
+        "truncated": count > MOST_UNCERTAIN,
+        "plan": builder.build(),
+        "warnings": ["GRAPH_PROVEN_CALL_SITES_ONLY"],
+        "next": "apply with apply_edit_plan (preview -> confirm). Review every uncertainReference \
+                 first: each is an occurrence this could not prove is, or is not, a call of this \
+                 declaration, and none of them was edited.",
     })
 }
 
-/// Removes one argument at each call site the graph proved, reporting the rest.
-fn edit_call_sites(
-    target: &Target,
-    mut builder: PlanBuilder,
-    index: usize,
-    uncertain: &mut Vec<Value>,
-) -> (PlanBuilder, Vec<Value>) {
-    let state = target.state;
-    let name = target.name;
-    let mut edited = Vec::new();
-    let sites = call_sites_of(target, uncertain);
-    for (path, lines) in sites {
-        let Some(source) = Source::open(state.root(), &path) else {
-            uncertain.push(json!({"file": path, "kind": "SOURCE_UNAVAILABLE"}));
-            continue;
-        };
-        let code = source.code();
-        let mut opened = false;
-        for line in lines {
-            let Some(list) = list_at(&source, &code, name, line) else {
-                uncertain.push(json!({
-                    "file": path,
-                    "line": line,
-                    "kind": "CALL_UNPARSED",
-                    "reason": "the graph records a call here, but no argument list could be read",
-                }));
-                continue;
-            };
-            if list.items.iter().any(|item| item.spread) {
-                uncertain.push(json!({
-                    "file": path,
-                    "line": line,
-                    "kind": "SPREAD_ARGUMENT",
-                    "reason": "the call spreads an array, so which argument sits at this index is \
-                               only known at run time",
-                }));
-                continue;
-            }
-            // A call that already passes fewer arguments than this index relies on the parameter
-            // being optional; removing the parameter leaves it correct and needs no edit.
-            if index >= list.items.len() {
-                continue;
-            }
-            let Some(range) = removal(&list.items, index) else {
-                continue;
-            };
-            if !opened {
-                builder = builder.file(&path, &sha256_of(&source.text));
-                opened = true;
-            }
-            builder = replace(builder, &source.text, range, "");
-            edited.push(json!({
-                "file": path,
-                "line": line,
-                "removed": list.items[index].text.trim(),
-            }));
-        }
-    }
-    (builder, edited)
-}
-
-pub(super) fn change_signature(state: &RepositoryState, arguments: &Value) -> Value {
+pub(super) fn change_signature(
+    state: &weavatrix_rust::RepositoryState,
+    arguments: &Value,
+) -> Value {
     let Some(symbol) = arguments.get("symbol").and_then(Value::as_str) else {
         return super::invalid_args("change_signature", &["symbol", "operation"]);
     };
@@ -602,161 +662,85 @@ pub(super) fn change_signature(state: &RepositoryState, arguments: &Value) -> Va
     let Some(node) = state.graph().node_at(index) else {
         return super::not_found(state.graph(), symbol);
     };
-    let name = node.label.trim_end_matches("()").to_owned();
-    let (Some(path), Some(span)) = (declaring_file(node), node.span.as_ref()) else {
-        return super::not_found(state.graph(), symbol);
-    };
-    let Some(source) = Source::open(state.root(), &path) else {
-        return json!({
-            "status": "SOURCE_UNAVAILABLE",
-            "reason": format!("{path} could not be read, or its language is not recognised"),
-        });
-    };
-    let code = source.code();
-    let Some(parameters) = list_at(&source, &code, &name, span.start.line) else {
-        return json!({
-            "status": "NOT_A_SYMBOL",
-            "reason": format!(
-                "no parameter list was found for {name} at {path}:{}; a signature can only be \
-                 changed on something that declares one",
-                span.start.line
-            ),
-        });
-    };
-
-    let id = node.id.as_str().to_owned();
-    let builder = PlanBuilder::new("change_signature").file(&path, &sha256_of(&source.text));
-    let target = Target {
-        state,
-        id: &id,
-        name: &name,
-        source: &source,
-        parameters: &parameters,
-        file: &path,
-        line: span.start.line,
-    };
-    let Planned {
-        builder: plan,
-        call_sites,
-        uncertain,
-    } = match match &change {
-        Change::Add {
-            name: added,
-            default,
-            ty,
-            value,
-        } => Ok(plan_add(
-            &target,
-            builder,
-            added,
-            default.as_deref(),
-            style_of(&path),
-            ty.as_deref(),
-            value.as_deref(),
-        )),
-        Change::Remove { index } => plan_remove(&target, builder, *index),
-    } {
-        Ok(planned) => planned,
+    let decl = match Declaration::read(state, index, node) {
+        Ok(decl) => decl,
         Err(refusal) => return refusal,
     };
-
-    if plan.is_empty() {
-        return json!({
-            "status": "NO_CHANGE",
-            "reason": "the requested change produced no edit",
-        });
+    if let Err(refusal) = check(&decl, &change) {
+        return refusal;
     }
-    json!({
-        "status": "PLANNED",
-        // The call sites come from graph edges, so this proves what it edits and not what it missed.
-        "completeness": "PARTIAL",
-        "backend": "graph+lexical",
-        "symbol": name,
-        "declaration": path,
-        "callSites": call_sites,
-        "uncertain": uncertain,
-        "plan": plan.build(),
-        "warnings": ["GRAPH_PROVEN_CALL_SITES_ONLY"],
-        "next": "apply with apply_edit_plan (preview -> confirm). Check every uncertain entry \
-                 first: those are the calls this could not settle on its own.",
-    })
-}
-
-/// Exposed so the declaration parser can be exercised without a repository.
-#[cfg(test)]
-pub(crate) fn parameters_of(
-    source: &str,
-    language: Language,
-    name: &str,
-    line: u32,
-) -> Vec<super::signature::Item> {
-    let parsed = Source {
-        text: source.to_owned(),
-        tokens: tokenize(source, language),
-    };
-    let code = parsed.code();
-    list_at(&parsed, &code, name, line)
-        .map(|list| list.items)
-        .unwrap_or_default()
+    let discovery = sites::discover(state, &decl);
+    answer(&decl, &change, &discovery)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parameters_of;
-    use weavatrix_parse::Language;
+    use super::source::{Family, Source};
 
-    #[test]
-    fn a_kotlin_file_is_read_with_the_java_tokenizer() {
-        let language = super::language_of("App.kt").expect("kotlin");
-        let items = parameters_of("fun run(one: Int) {}\n", language, "run", 1);
-        assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].text.contains("one"), "{items:?}");
+    fn parameters(source: &str, path: &str, name: &str) -> Vec<String> {
+        let parsed = Source::new(source.to_owned(), path, Family::of(path).expect("family"));
+        let index = (0..parsed.code.len())
+            .find(|index| parsed.text_of(*index) == name)
+            .expect("name");
+        parsed
+            .list_after(index)
+            .map(|list| list.items.into_iter().map(|item| item.text).collect())
+            .unwrap_or_default()
     }
 
     #[test]
     fn a_declaration_yields_its_parameters() {
-        let items = parameters_of(
-            "export function run(one, two) {\n  return one;\n}\n",
-            Language::JavaScript,
-            "run",
-            1,
+        assert_eq!(
+            parameters(
+                "export function run(one, two) {\n  return one;\n}\n",
+                "a.js",
+                "run"
+            ),
+            ["one", "two"]
         );
-        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
-        assert_eq!(texts, ["one", "two"]);
     }
 
     #[test]
     fn a_generic_declaration_yields_the_parameters_not_the_type_arguments() {
-        let items = parameters_of(
-            "export function run<T, U>(one: T, two: U) {}\n",
-            Language::TypeScript,
+        let items = parameters(
+            "export function run<T, U>(one: T, two: Map<T, U>) {}\n",
+            "a.ts",
             "run",
-            1,
         );
-        assert_eq!(items.len(), 2, "{items:?}");
-        assert_eq!(items[0].text, "one: T");
+        assert_eq!(items, ["one: T", "two: Map<T, U>"]);
     }
 
     #[test]
-    fn a_similarly_named_declaration_on_the_line_is_not_matched() {
-        let items = parameters_of(
-            "export function runAll(a, b, c) {}\n",
-            Language::JavaScript,
+    fn a_nested_generic_closes_on_a_shift_token() {
+        let items = parameters(
+            "fn run<T: Into<Vec<u8>>>(one: T, two: u8) {}\n",
+            "a.rs",
             "run",
-            1,
         );
-        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(items, ["one: T", "two: u8"]);
     }
 
     #[test]
-    fn a_rust_signature_copies_the_previous_parameter_type() {
+    fn an_optional_call_is_read_as_a_call() {
+        assert_eq!(parameters("f?.(1, 2)\n", "a.js", "f"), ["1", "2"]);
+    }
+
+    #[test]
+    fn kotlin_and_go_have_no_call_surgery() {
+        assert!(Family::of("App.kt").is_none());
+        assert!(Family::of("main.go").is_none());
+        assert_eq!(Family::of("lib.rs"), Some(Family::Rust));
+    }
+
+    #[test]
+    fn a_rust_signature_takes_the_given_type_and_never_invents_one() {
         let state = crate::test_support::fixture_state();
         let Some(id) = state.graph().nodes().iter().find_map(|node| {
             (node.label.trim_end_matches("()") == "used").then(|| node.id.as_str().to_owned())
         }) else {
             return;
         };
-        let answer = super::change_signature(
+        let untyped = super::change_signature(
             &state,
             &blazingly_json::json!({
                 "symbol": id,
@@ -764,16 +748,31 @@ mod tests {
             }),
         );
         assert_eq!(
-            answer.get("status").and_then(blazingly_json::Value::as_str),
+            untyped
+                .get("status")
+                .and_then(blazingly_json::Value::as_str),
+            Some("INVALID_ARGS"),
+            "{untyped:?}"
+        );
+        let typed = super::change_signature(
+            &state,
+            &blazingly_json::json!({
+                "symbol": id,
+                "operation": {"kind": "add_parameter", "name": "extra", "type": "u64", "value": "7"},
+            }),
+        );
+        assert_eq!(
+            typed.get("status").and_then(blazingly_json::Value::as_str),
             Some("PLANNED"),
-            "{answer:?}"
+            "{typed:?}"
         );
         let plan =
-            blazingly_json::to_string(answer.get("plan").unwrap_or(&blazingly_json::Value::Null))
+            blazingly_json::to_string(typed.get("plan").unwrap_or(&blazingly_json::Value::Null))
                 .unwrap_or_default();
+        assert!(plan.contains("extra: u64"), "{plan}");
         assert!(
-            plan.contains("extra: u32"),
-            "the added parameter must copy the previous type: {plan}"
+            plan.contains("\"after\":\"1, 7\""),
+            "the proven call passes the value: {plan}"
         );
     }
 }

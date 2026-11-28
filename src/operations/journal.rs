@@ -159,6 +159,15 @@ pub(super) fn latest_undo(root: &Path, receipt_ids: &[String]) -> Option<String>
     None
 }
 
+/// The oldest recorded apply that is still retained: the one to evict when the undo store is
+/// full. A receipt the journal does not name has no known age, so it is never chosen.
+pub(super) fn oldest_undo(root: &Path, receipt_ids: &[String]) -> Option<String> {
+    load(root)
+        .undos
+        .into_iter()
+        .find(|id| receipt_ids.iter().any(|receipt| receipt == id))
+}
+
 /// Removes directories this crate created, deepest first, and only while they are empty.
 pub(super) fn prune_empty(root: &Path, relative_dirs: &[String]) {
     let mut dirs: Vec<&String> = relative_dirs.iter().collect();
