@@ -1,22 +1,38 @@
-//! Renaming a symbol from graph evidence.
+//! Renaming a symbol from evidence.
 //!
-//! Every edit here is anchored to a reference the graph proved: the declaration, and each site
-//! that calls or references it. Within those lines the identifier is matched on word boundaries,
-//! so `resolveTarget` never matches inside `resolveTargetPath`.
+//! A site is renamed only when something proves it names this symbol: its declaration; a
+//! reference the graph resolved to it (the edge carries the reference's exact position); an
+//! `import` or re-export statement whose module is the declaring file or a module re-exporting
+//! it (a package `__init__`, a `pub use`, an `export { name } from`); a Python `__all__` entry;
+//! or a Rust path or bare name — `crate::a::name`, a leaf of `use super::{other, name}`, a call
+//! through `use super::*` — that the scopes around it resolve to the item. The name is matched
+//! as a whole word in code, never inside a string or a comment, so `resolveTarget` never matches
+//! inside `resolveTargetPath` or `"call resolveTarget"`.
 //!
-//! What this backend cannot do is prove the *absence* of other references, so it never claims
-//! `COMPLETE`. Occurrences of the same name that the graph does not vouch for are reported as
-//! uncertain rather than renamed — that is the difference between renaming a symbol and
-//! find-replacing a string, and the benchmark's shadow trap is exactly the case where they
-//! diverge.
+//! A graph edge is not enough on its own: a Rust bare name the scopes send elsewhere (a `let`, a
+//! block-level `use` of another module's item) is not renamed whatever edge lands on it, and a
+//! script call is renamed only in a file whose import or declaration of the name is renamed with
+//! it, so a file never ends up calling a name nothing binds.
+//!
+//! Completeness follows the evidence. Every indexed file is read for the old name; a code
+//! occurrence no proof explains — a call inside a macro body nobody can parse, a method call
+//! the graph has no edge for, a consumer in a project root the graph could not link, a
+//! `require` destructuring — is an uncertain reference and keeps the plan `PARTIAL`. The plan is
+//! `COMPLETE` only when that net is clear. No language server runs here, so no edit claims
+//! `EXACT_LSP`.
+//!
+//! The new name is checked before anything is planned (see [`super::rename_checks`]): a clash
+//! in any scope the rename binds it in, a binding around a renamed reference, or an existing use
+//! it would shadow is a `CONFLICT`.
 
+use super::{rename_checks, rename_paths};
 use crate::coordinates::utf16_offset;
 use crate::evidence::{declaring_file, read_source};
+use crate::lexical::{Occurrence, repository_occurrences};
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use weavatrix_parse::{Language, Token, TokenKind, tokenize};
 use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
 
 /// Relations that mean "this site uses that symbol", as opposed to containing it.
@@ -34,36 +50,6 @@ fn is_identifier(name: &str) -> bool {
         && name
             .chars()
             .all(|character| character.is_alphanumeric() || character == '_')
-}
-
-/// Word-boundary occurrences of `name` on a 1-based line, as (start, end) byte columns.
-fn occurrences_on_line(source: &str, line: u32, name: &str) -> Vec<(u32, u32)> {
-    let Some(text) = source
-        .split('\n')
-        .nth(usize::try_from(line.saturating_sub(1)).unwrap_or(usize::MAX))
-    else {
-        return Vec::new();
-    };
-    let text = text.strip_suffix('\r').unwrap_or(text);
-    let boundary = |character: Option<char>| {
-        character.is_none_or(|character| !character.is_alphanumeric() && character != '_')
-    };
-    let mut hits = Vec::new();
-    let mut from = 0_usize;
-    while let Some(found) = text[from..].find(name) {
-        let start = from + found;
-        let end = start + name.len();
-        let before = text[..start].chars().next_back();
-        let after = text[end..].chars().next();
-        if boundary(before)
-            && boundary(after)
-            && let (Ok(start), Ok(end)) = (u32::try_from(start + 1), u32::try_from(end + 1))
-        {
-            hits.push((start, end));
-        }
-        from = start + 1;
-    }
-    hits
 }
 
 /// Exact lines the graph proves reference this symbol, grouped by file.
@@ -87,273 +73,71 @@ pub(super) fn referencing_lines(
                 .insert(span.start.line);
             continue;
         }
-        let Some(node) = state
-            .graph()
-            .nodes()
-            .iter()
-            .find(|node| node.id.as_str() == edge.source.as_str())
-        else {
-            continue;
-        };
-        let Some(span) = node.span.as_ref() else {
-            continue;
-        };
-        let Some(source) = read_source(state.root(), &span.file) else {
-            continue;
-        };
-        let (from, to) = crate::declaration::body_lines(
-            &source,
-            &span.file,
-            node.label.trim_end_matches("()"),
-            span.start.line,
-        );
-        by_file
-            .entry(span.file.clone())
-            .or_default()
-            .extend(from..=to);
+        if let Some((file, from, to)) = widened(state, edge.source.as_str()) {
+            by_file.entry(file).or_default().extend(from..=to);
+        }
     }
     by_file
 }
 
-/// Files the graph proves import the one that declares the symbol.
-fn importing_files(state: &RepositoryState, declaring: &str) -> BTreeSet<String> {
-    let Some(target) = state
+/// The proven body lines of the symbol `source`, for an edge that carries no span of its own.
+fn widened(state: &RepositoryState, source: &str) -> Option<(String, u32, u32)> {
+    let node = state
         .graph()
         .nodes()
         .iter()
-        .find(|node| node.kind == NodeKind::File && node.label == declaring)
-    else {
-        return BTreeSet::new();
-    };
-    state
-        .graph()
-        .edges()
-        .iter()
-        .filter(|edge| {
-            matches!(edge.kind, EdgeKind::Imports) && edge.target.as_str() == target.id.as_str()
-        })
-        .filter_map(|edge| {
-            state
-                .graph()
-                .nodes()
-                .iter()
-                .find(|node| node.id.as_str() == edge.source.as_str())
-                .map(|node| node.label.clone())
-        })
-        .collect()
+        .find(|node| node.id.as_str() == source)?;
+    let span = node.span.as_ref()?;
+    let text = read_source(state.root(), &span.file)?;
+    let (from, to) = crate::declaration::body_lines(
+        &text,
+        &span.file,
+        node.label.trim_end_matches("()"),
+        span.start.line,
+    );
+    Some((span.file.clone(), from, to))
 }
 
-/// Lines of an import statement, which in an importing file name this symbol and no other.
-///
-/// Without these a rename leaves the file importing a name that no longer exists — the call was
-/// updated and the import was not. The proof is the graph's own import edge: this file brings in
-/// the file that declares the symbol, so the name on its import line is that symbol.
-fn import_lines(source: &str, name: &str) -> BTreeSet<u32> {
-    source
-        .split('\n')
-        .enumerate()
-        .filter(|(_, text)| {
-            let head = text.trim_start();
-            ["import ", "use ", "pub use ", "from ", "export "]
-                .iter()
-                .any(|keyword| head.starts_with(keyword))
-        })
-        .filter(|(number, _)| {
-            let line = u32::try_from(number + 1).unwrap_or(u32::MAX);
-            !occurrences_on_line(source, line, name).is_empty()
-        })
-        .map(|(number, _)| u32::try_from(number + 1).unwrap_or(u32::MAX))
-        .collect()
+/// What a proof points at on one line: the first occurrence at or after a byte column, or —
+/// for an edge with no span, widened to a body — every occurrence on the line.
+#[derive(Clone, Copy)]
+struct Claim {
+    column: Option<u32>,
+    declaration: bool,
 }
 
-/// Byte offsets of `name` wherever the tokenizer proves it is an identifier.
-///
-/// The expression inside a template interpolation is code — `` `/${resolveTarget(x)}` `` calls
-/// the function as surely as a bare call does — but the tokenizer emits the whole template,
-/// interpolations included, as one `String` token. So template tokens are searched for balanced
-/// `${...}` sections and each interior is re-tokenized recursively, while every other string
-/// stays prose. Depth-limited because templates can nest.
-fn identifier_offsets(
-    slice: &str,
-    base: usize,
-    language: Language,
-    name: &str,
-    out: &mut Vec<(usize, usize)>,
-    depth: u8,
-) {
-    if depth > 4 {
-        return;
-    }
-    let tokens = tokenize(slice, language);
-    for (index, token) in tokens.iter().enumerate() {
-        match token.kind {
-            TokenKind::Identifier if token.text(slice) == name => {
-                out.push((base + token.start, base + token.end));
-            }
-            TokenKind::String | TokenKind::Interpolation => {
-                let text = token.text(slice);
-                let sections = if token.kind == TokenKind::Interpolation || text.starts_with('`') {
-                    interpolation_sections(text)
-                } else if language == Language::Python
-                    && python_f_string_prefix(&tokens, index, slice)
-                {
-                    python_f_string_sections(text)
-                } else {
-                    Vec::new()
-                };
-                for (inner_start, inner_end) in sections {
-                    if let Some(inner) = text.get(inner_start..inner_end) {
-                        identifier_offsets(
-                            inner,
-                            base + token.start + inner_start,
-                            language,
-                            name,
-                            out,
-                            depth + 1,
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
+/// Claims by file and 1-based line.
+type Claims = BTreeMap<String, BTreeMap<u32, Vec<Claim>>>;
 
-fn python_f_string_prefix(tokens: &[Token], index: usize, source: &str) -> bool {
-    index
-        .checked_sub(1)
-        .filter(|previous| tokens[*previous].end == tokens[index].start)
-        .filter(|previous| tokens[*previous].kind == TokenKind::Identifier)
-        .map(|previous| tokens[previous].text(source).to_ascii_lowercase())
-        .is_some_and(|prefix| {
-            prefix.contains('f')
-                && prefix
-                    .chars()
-                    .all(|character| matches!(character, 'f' | 'r' | 'b' | 'u'))
-        })
-}
-
-/// Executable `{...}` sections of a Python f-string; doubled braces stay literal text.
-fn python_f_string_sections(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut sections = Vec::new();
-    let mut at = 0_usize;
-    while at < bytes.len() {
-        if bytes[at] != b'{' {
-            at += 1;
+fn claims(state: &RepositoryState, id: &str) -> Claims {
+    let mut claims: Claims = BTreeMap::new();
+    for edge in state.graph().edges() {
+        if !is_use(&edge.kind) || edge.target.as_str() != id {
             continue;
         }
-        if bytes.get(at + 1) == Some(&b'{') {
-            at += 2;
+        if let Some(span) = edge.provenance.span.as_ref() {
+            claims
+                .entry(span.file.replace('\\', "/"))
+                .or_default()
+                .entry(span.start.line)
+                .or_default()
+                .push(Claim {
+                    column: Some(span.start.column.max(1)),
+                    declaration: false,
+                });
             continue;
         }
-        let start = at + 1;
-        let mut cursor = start;
-        let mut depth = 1_u32;
-        let mut quote = None;
-        let mut escaped = false;
-        while cursor < bytes.len() {
-            let byte = bytes[cursor];
-            if let Some(delimiter) = quote {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == delimiter {
-                    quote = None;
-                }
-                cursor += 1;
-                continue;
-            }
-            match byte {
-                b'\'' | b'"' => quote = Some(byte),
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        sections.push((start, cursor));
-                        cursor += 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            cursor += 1;
-        }
-        at = cursor.max(at + 1);
-    }
-    sections
-}
-
-/// The interiors of every balanced `${...}` in a template literal's text.
-fn interpolation_sections(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut sections = Vec::new();
-    let mut at = 0_usize;
-    while at + 1 < bytes.len() {
-        if bytes[at] == b'\\' {
-            at += 2;
-            continue;
-        }
-        if bytes[at] == b'$' && bytes[at + 1] == b'{' {
-            let mut braces = 1_i32;
-            let mut close = at + 2;
-            while close < bytes.len() && braces > 0 {
-                match bytes[close] {
-                    b'{' => braces += 1,
-                    b'}' => braces -= 1,
-                    b'\\' => close += 1,
-                    _ => {}
-                }
-                close += 1;
-            }
-            if braces == 0 {
-                sections.push((at + 2, close - 1));
-                at = close;
-                continue;
+        if let Some((file, from, to)) = widened(state, edge.source.as_str()) {
+            let lines = claims.entry(file.replace('\\', "/")).or_default();
+            for line in from..=to {
+                lines.entry(line).or_default().push(Claim {
+                    column: None,
+                    declaration: false,
+                });
             }
         }
-        at += 1;
     }
-    sections
-}
-
-/// Occurrences of `name` the tokenizer proves are identifiers, as 1-based byte columns by line.
-///
-/// A textual scan cannot tell `resolveTarget` the identifier from `resolveTarget` inside
-/// `'call resolveTarget'` — the word boundaries are identical. The tokenizer can, and the
-/// benchmark's string trap is the case where the difference is an edit that corrupts a literal.
-/// `None` when the file's language is unknown; the caller then falls back to the textual scan,
-/// which is the pre-existing behaviour for such files.
-fn identifier_occurrences(
-    source: &str,
-    path: &str,
-    name: &str,
-) -> Option<BTreeMap<u32, Vec<(u32, u32)>>> {
-    let language = Language::from_extension(path.rsplit_once('.')?.1)?;
-    let mut offsets = Vec::new();
-    identifier_offsets(source, 0, language, name, &mut offsets, 0);
-
-    let mut line_starts = vec![0_usize];
-    for (index, byte) in source.bytes().enumerate() {
-        if byte == b'\n' {
-            line_starts.push(index + 1);
-        }
-    }
-    let mut by_line: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
-    for (start, end) in offsets {
-        let line_index = line_starts.partition_point(|&at| at <= start) - 1;
-        let line_start = line_starts[line_index];
-        let (Ok(line), Ok(start), Ok(end)) = (
-            u32::try_from(line_index + 1),
-            u32::try_from(start - line_start + 1),
-            u32::try_from(end - line_start + 1),
-        ) else {
-            continue;
-        };
-        by_line.entry(line).or_default().push((start, end));
-    }
-    Some(by_line)
+    claims
 }
 
 /// One identifier to rewrite: a line and the UTF-16 range holding the name on it.
@@ -362,6 +146,57 @@ pub(super) struct Site {
     pub line: u32,
     pub start: u32,
     pub end: u32,
+}
+
+/// What proved a site, which decides what a clash with the new name means there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    /// The symbol's own declaration.
+    Declaration,
+    /// A reference the graph resolved to the symbol, written as the bare or qualified name.
+    Reference,
+    /// A name in an import or re-export from the declaring module; `binds` when it brings the
+    /// name into the file's scope unaliased.
+    Import { binds: bool },
+    /// A Rust path that resolves to the declaring module: qualified, so nothing captures it.
+    Path,
+}
+
+impl Role {
+    /// The stronger of two proofs of the same site.
+    fn strongest(self, other: Self) -> Self {
+        let rank = |role: Self| match role {
+            Self::Declaration => 3,
+            Self::Import { binds: true } => 2,
+            Self::Import { binds: false } | Self::Path => 1,
+            Self::Reference => 0,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Where the renamed symbol is declared, for the checks that need its scope.
+pub(super) struct Scope {
+    pub id: String,
+    pub declaring: String,
+    /// The enclosing declaration's name, as the parser reports it.
+    pub owner: Option<String>,
+    /// Declared directly in a module, so it is bound in its file's scope.
+    pub module_level: bool,
+    pub method: bool,
+    /// A function or method, whose name is never a path segment.
+    pub callable: bool,
+    /// The namespaces the symbol's name lives in (Rust: a value, a type, or both).
+    pub namespaces: rename_paths::Namespaces,
+    /// Modules — a file and, in Rust, the inline `mod` path inside it — where the rename binds
+    /// the new name by the declaration or an unaliased import.
+    pub explicit: BTreeSet<rename_paths::ModuleKey>,
+    /// Modules that reach the symbol through a glob (`use a::*`) or star (`from a import *`).
+    pub globbed: BTreeSet<rename_paths::ModuleKey>,
 }
 
 /// Everything one rename resolved to, before any of it becomes an envelope.
@@ -374,7 +209,18 @@ pub(super) struct Rename {
     pub new_name: String,
     /// Path to its content hash and the sites within it, in file order.
     pub files: BTreeMap<String, (String, Vec<Site>)>,
+    /// The same sites as byte offsets, with what proved each.
+    pub planned: BTreeMap<String, Vec<(usize, Role)>>,
     pub uncertain: Vec<Value>,
+    /// How many uncertain references exist; `uncertain` lists at most a capped number.
+    pub uncertain_count: usize,
+    /// Whether the repository-wide net found nothing the plan leaves unexplained.
+    pub complete: bool,
+    /// Occurrences of the old name the scopes prove name something else — a local binding,
+    /// another item, a field, a member — which the net does not hold against the plan.
+    pub explained: BTreeSet<(String, usize)>,
+    /// `None` for a route or literal rewrite, which has no scope to check.
+    pub scope: Option<Scope>,
 }
 
 impl Rename {
@@ -477,7 +323,12 @@ fn placed(
         old_name: before.to_owned(),
         new_name: after,
         files,
+        planned: BTreeMap::new(),
         uncertain: Vec::new(),
+        uncertain_count: 0,
+        complete: false,
+        explained: BTreeSet::new(),
+        scope: None,
     })
 }
 
@@ -544,11 +395,14 @@ pub(super) fn sites(
     new_name: &str,
 ) -> Result<Rename, Value> {
     let Some(index) = resolve_symbol(state.graph(), symbol) else {
-        return Err(super::not_found(state.graph(), symbol));
+        return Err(rename_checks::unresolved(state.graph(), symbol));
     };
     let Some(node) = state.graph().node_at(index) else {
-        return Err(super::not_found(state.graph(), symbol));
+        return Err(rename_checks::unresolved(state.graph(), symbol));
     };
+    if let Some(refusal) = rename_checks::ambiguous(state.graph(), symbol, node) {
+        return Err(refusal);
+    }
     let old_name = node.label.trim_end_matches("()").to_owned();
     if node.kind == NodeKind::Endpoint || route_path(&old_name).is_some() {
         return route_rename(state, &old_name, new_name, node.span.as_ref());
@@ -568,37 +422,133 @@ pub(super) fn sites(
     let (Some(file), Some(span)) = (declaring_file(node), node.span.as_ref()) else {
         return Err(super::not_found(state.graph(), symbol));
     };
+    let file = file.replace('\\', "/");
+    if rename_checks::reserved(&file, new_name) {
+        return Err(json!({
+            "status": "INVALID_NEW_NAME",
+            "reason": format!("{new_name:?} is a keyword in {file}'s language"),
+        }));
+    }
+    let target = Target {
+        id: node.id.as_str().to_owned(),
+        method: node.kind == NodeKind::Method,
+        callable: matches!(node.kind, NodeKind::Function | NodeKind::Method),
+        namespaces: rename_paths::Namespaces::of(&node.kind),
+        file,
+        line: span.start.line,
+        column: span.start.column,
+    };
+    symbol_sites(state, target, old_name, new_name)
+}
 
-    let id = node.id.as_str().to_owned();
-    let mut referencing = referencing_lines(state, &id);
-    // The declaration itself is always a site. Recursive calls arrive as their own exact edges.
-    referencing
+/// The declaration a rename starts from.
+struct Target {
+    id: String,
+    method: bool,
+    /// A function or method: its name is never a path segment (`name::x`).
+    callable: bool,
+    namespaces: rename_paths::Namespaces,
+    file: String,
+    line: u32,
+    column: u32,
+}
+
+/// The proven sites of one identifier-named symbol, from every kind of evidence.
+fn symbol_sites(
+    state: &RepositoryState,
+    target: Target,
+    old_name: String,
+    new_name: &str,
+) -> Result<Rename, Value> {
+    let Target {
+        id,
+        method,
+        callable,
+        namespaces,
+        file,
+        line,
+        column,
+    } = target;
+    let mut claims = claims(state, &id);
+    claims
         .entry(file.clone())
         .or_default()
-        .insert(span.start.line);
-    let importing = importing_files(state, &file);
-    for path in &importing {
-        referencing.entry(path.clone()).or_default();
+        .entry(line)
+        .or_default()
+        .push(Claim {
+            column: Some(column.max(1)),
+            declaration: true,
+        });
+    let (code, sources) = code_occurrences(state, &old_name);
+    let mut planned: BTreeMap<String, BTreeMap<usize, Role>> = BTreeMap::new();
+    for (path, found) in &code {
+        let (Some(lines), Some(source)) = (claims.get(path), sources.get(path)) else {
+            continue;
+        };
+        for (offset, role) in claimed(source, found, lines) {
+            // An edge can land on `name::x` (a module of the same name) or, for a method, on a
+            // bare word no method call is written as. Neither is this symbol, whatever the edge.
+            if role != Role::Declaration
+                && ((callable && rename_checks::path_segment(source, offset, old_name.len()))
+                    || (method && !rename_checks::qualified(source, offset)))
+            {
+                continue;
+            }
+            planned
+                .entry(path.clone())
+                .or_default()
+                .insert(offset, role);
+        }
     }
+    let (owner, module_level) = sources.get(&file).map_or((None, true), |source| {
+        rename_checks::owner_of(&file, source, &old_name, line)
+    });
+    let binds = if method {
+        Binds::default()
+    } else {
+        let proving = Proving {
+            file: &file,
+            name: &old_name,
+            module_level,
+            namespaces,
+            callable,
+        };
+        prove_by_scope(state, &proving, &sources, &mut planned)
+    };
     let mut found = Rename {
         old_name,
         new_name: new_name.to_owned(),
         files: BTreeMap::new(),
+        planned: BTreeMap::new(),
         uncertain: Vec::new(),
+        uncertain_count: 0,
+        complete: false,
+        explained: binds.other,
+        scope: Some(Scope {
+            id,
+            declaring: file,
+            owner,
+            module_level,
+            method,
+            callable,
+            namespaces,
+            explicit: binds.explicit,
+            globbed: binds.globbed,
+        }),
     };
-    for (path, proven) in &referencing {
-        let Some(source) = read_source(state.root(), path) else {
-            found.uncertain.push(json!({
-                "file": path,
-                "reason": "the file is unreadable, so its references were not planned",
-            }));
+    for (path, roles) in planned {
+        let Some(source) = sources.get(&path) else {
             continue;
         };
-        let mut proven = proven.clone();
-        if importing.contains(path) {
-            proven.extend(import_lines(&source, &found.old_name));
+        let sites = roles
+            .keys()
+            .filter_map(|offset| site_at(source, *offset, found.old_name.len()))
+            .collect::<Vec<_>>();
+        if sites.is_empty() {
+            continue;
         }
-        collect_file(&mut found, path, &source, &proven);
+        found.files.insert(path.clone(), (sha256_of(source), sites));
+        found.planned.insert(path, roles.into_iter().collect());
     }
     if found.edits() == 0 {
         return Err(json!({
@@ -613,58 +563,211 @@ pub(super) fn sites(
     Ok(found)
 }
 
-/// Splits one file's occurrences into the proven sites and the ones this must not touch.
-///
-/// A site needs two proofs: the graph attributes the line to this symbol, and the tokenizer
-/// says the occurrence is an identifier rather than the same characters inside a string. Every
-/// textual occurrence that did not become a site is reported, so nothing is silently dropped —
-/// which is what makes the uncertain list trustworthy.
-fn collect_file(found: &mut Rename, path: &str, source: &str, proven: &BTreeSet<u32>) {
-    let identifiers = identifier_occurrences(source, path, &found.old_name);
-    let mut sites = Vec::new();
-    let mut accepted: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
-    for line in proven {
-        let ranges = match &identifiers {
-            Some(by_line) => by_line.get(line).cloned().unwrap_or_default(),
-            None => occurrences_on_line(source, *line, &found.old_name),
+/// The symbol a scope proof is for.
+struct Proving<'a> {
+    file: &'a str,
+    name: &'a str,
+    module_level: bool,
+    namespaces: rename_paths::Namespaces,
+    /// A function or method.
+    callable: bool,
+}
+
+/// Where a rename binds the new name, and which occurrences of the old one name something else.
+#[derive(Default)]
+struct Binds {
+    explicit: BTreeSet<rename_paths::ModuleKey>,
+    globbed: BTreeSet<rename_paths::ModuleKey>,
+    other: BTreeSet<(String, usize)>,
+}
+
+/// Records one proven site, keeping the stronger proof when two prove the same offset.
+fn add_site(
+    planned: &mut BTreeMap<String, BTreeMap<usize, Role>>,
+    path: String,
+    offset: usize,
+    role: Role,
+) {
+    let entry = planned
+        .entry(path)
+        .or_default()
+        .entry(offset)
+        .or_insert(role);
+    *entry = entry.strongest(role);
+}
+
+/// Drops a reference proof (never a declaration or an import) from the plan.
+fn drop_reference(
+    planned: &mut BTreeMap<String, BTreeMap<usize, Role>>,
+    path: &str,
+    offset: usize,
+) {
+    if let Some(sites) = planned.get_mut(path)
+        && sites.get(&offset) == Some(&Role::Reference)
+    {
+        sites.remove(&offset);
+    }
+}
+
+/// Adds the sites a symbol's name proves without a graph edge — imports and re-exports from
+/// the declaring file or a module re-exporting it, `__all__` entries, Rust paths and bare names
+/// that resolve to it, bare calls in a scope whose only binding of the name is the symbol — and
+/// drops the graph's references that its scopes send elsewhere or that no renamed binding
+/// carries. Returns where the rename binds the new name.
+fn prove_by_scope(
+    state: &RepositoryState,
+    proving: &Proving<'_>,
+    sources: &BTreeMap<String, String>,
+    planned: &mut BTreeMap<String, BTreeMap<usize, Role>>,
+) -> Binds {
+    let Proving {
+        file,
+        name,
+        module_level,
+        namespaces,
+        ..
+    } = *proving;
+    let mut binds = Binds::default();
+    let rust = std::path::Path::new(file)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"));
+    if module_level && !rust {
+        binds.explicit.insert((file.to_owned(), Vec::new()));
+    }
+    let imported = rename_checks::import_sites(state, file, name, sources);
+    for (path, offset, bound) in imported.sites {
+        if bound {
+            binds.explicit.insert((path.clone(), Vec::new()));
+        }
+        add_site(planned, path, offset, Role::Import { binds: bound });
+    }
+    binds
+        .globbed
+        .extend(imported.stars.into_iter().map(|path| (path, Vec::new())));
+    for target in &imported.targets {
+        let Some(source) = sources.get(target) else {
+            continue;
         };
-        for (start_column, end_column) in ranges {
-            let (Ok(start), Ok(end)) = (
-                utf16_offset(source, *line, start_column),
-                utf16_offset(source, *line, end_column),
-            ) else {
-                continue;
+        for offset in super::rename_scripts::dunder_all(target, source, name) {
+            add_site(planned, target.clone(), offset, Role::Path);
+        }
+    }
+    let declared = planned.get(file).and_then(|sites| {
+        sites
+            .iter()
+            .find(|(_, role)| **role == Role::Declaration)
+            .map(|(offset, _)| *offset)
+    });
+    if let Some(declared) = declared.filter(|_| rust) {
+        let wanted = rename_paths::Wanted {
+            declaring: file,
+            declared,
+            name,
+            namespaces,
+            function: proving.callable,
+        };
+        let proven = rename_paths::path_sites(state, &wanted, sources);
+        for (path, offset, proof) in proven.sites {
+            let role = match proof {
+                rename_paths::Proof::Use { binds } => Role::Import { binds },
+                rename_paths::Proof::Path => Role::Path,
+                rename_paths::Proof::Scope => Role::Reference,
             };
-            accepted.insert((*line, start_column, end_column));
-            sites.push(Site {
-                line: *line,
-                start,
-                end,
-            });
+            add_site(planned, path, offset, role);
+        }
+        for (path, offset) in &proven.foreign {
+            drop_reference(planned, path, *offset);
+        }
+        binds.explicit.extend(proven.explicit);
+        binds.globbed.extend(proven.globbed);
+        binds.other.extend(proven.other);
+    }
+    for (path, offset) in rename_checks::scope_sites(file, name, module_level, sources, planned) {
+        add_site(planned, path, offset, Role::Reference);
+    }
+    let bound = binds
+        .explicit
+        .iter()
+        .chain(&binds.globbed)
+        .cloned()
+        .collect();
+    for (path, offset) in rename_checks::unbound_references(file, &bound, sources, planned) {
+        drop_reference(planned, &path, offset);
+    }
+    binds
+}
+
+/// Every code occurrence of `name` in every indexed file, and the text of each file that has one.
+fn code_occurrences(
+    state: &RepositoryState,
+    name: &str,
+) -> (BTreeMap<String, Vec<Occurrence>>, BTreeMap<String, String>) {
+    let (found, _) = repository_occurrences(state, name);
+    let mut code: BTreeMap<String, Vec<Occurrence>> = BTreeMap::new();
+    for occurrence in found {
+        if occurrence.occurrence.context.is_code() {
+            code.entry(occurrence.file)
+                .or_default()
+                .push(occurrence.occurrence);
         }
     }
-    if !sites.is_empty() {
-        found
-            .files
-            .insert(path.to_owned(), (sha256_of(source), sites));
-    }
-    // Everything textual that was not planned: occurrences on unproven lines may belong to a
-    // different symbol sharing the name, and occurrences inside strings or comments on proven
-    // lines are prose. Both would be renamed by a find-replace, and neither is here.
-    for (number, text) in source.split('\n').enumerate() {
-        let line = u32::try_from(number + 1).unwrap_or(u32::MAX);
-        let unplanned = occurrences_on_line(source, line, &found.old_name)
-            .into_iter()
-            .any(|(start, end)| !accepted.contains(&(line, start, end)));
-        if unplanned {
-            found.uncertain.push(json!({
-                "file": path,
-                "line": line,
-                "kind": "UNPROVEN_OCCURRENCE",
-                "excerpt": text.trim(),
-            }));
+    let mut sources = BTreeMap::new();
+    code.retain(|path, _| {
+        read_source(state.root(), path).is_some_and(|source| {
+            sources.insert(path.clone(), source);
+            true
+        })
+    });
+    (code, sources)
+}
+
+/// The occurrences the claims on each line point at.
+///
+/// A claim with a column takes the first code occurrence at or after it — an edge's span starts
+/// at the reference (or at the path or receiver before it), so `a::old(b::old())` gives the
+/// outer edge `a::old`, not the inner one too. A claim without a column takes the whole line.
+fn claimed(
+    source: &str,
+    found: &[Occurrence],
+    lines: &BTreeMap<u32, Vec<Claim>>,
+) -> Vec<(usize, Role)> {
+    let mut picked: BTreeMap<usize, Role> = BTreeMap::new();
+    for (line, line_claims) in lines {
+        for claim in line_claims {
+            let role = if claim.declaration {
+                Role::Declaration
+            } else {
+                Role::Reference
+            };
+            let chosen = match claim.column {
+                Some(column) => rename_checks::first_at_or_after(source, found, *line, column)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                None => found
+                    .iter()
+                    .filter(|occurrence| occurrence.line == *line)
+                    .copied()
+                    .collect(),
+            };
+            for occurrence in chosen {
+                let entry = picked.entry(occurrence.start).or_insert(role);
+                *entry = entry.strongest(role);
+            }
         }
     }
+    picked.into_iter().collect()
+}
+
+/// The site holding `length` bytes at `offset`, in the plan's line and UTF-16 coordinates.
+fn site_at(source: &str, offset: usize, length: usize) -> Option<Site> {
+    let line = u32::try_from(source[..offset.min(source.len())].matches('\n').count() + 1).ok()?;
+    let column = rename_checks::byte_column(source, offset);
+    let end_column = column.checked_add(u32::try_from(length).ok()?)?;
+    Some(Site {
+        line,
+        start: utf16_offset(source, line, column).ok()?,
+        end: utf16_offset(source, line, end_column).ok()?,
+    })
 }
 
 /// One site with the names it rewrites, kept together while several renames are merged.
@@ -699,6 +802,21 @@ pub(super) fn build_plan(operation: &str, renames: &[Rename]) -> Value {
     builder.build()
 }
 
+/// The refusal for new names that collide with the tree or with each other.
+pub(super) fn conflict_answer(conflicts: &[Value]) -> Value {
+    let first = conflicts
+        .first()
+        .and_then(|conflict| conflict.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("the new name is already taken")
+        .to_owned();
+    json!({
+        "status": "CONFLICT",
+        "reason": format!("nothing was planned: {first}"),
+        "conflicts": conflicts,
+    })
+}
+
 pub(super) fn rename_symbol(
     state: &RepositoryState,
     tokens: &crate::token::TokenStore,
@@ -710,11 +828,15 @@ pub(super) fn rename_symbol(
     let (Some(symbol), Some(new_name)) = (symbol, new_name) else {
         return super::invalid_args("rename_symbol", &["symbol", "new_name"]);
     };
-    let found = match sites(state, symbol, new_name) {
-        Ok(found) => found,
+    let mut renames = match sites(state, symbol, new_name) {
+        Ok(found) => vec![found],
         Err(refusal) => return refusal,
     };
-    let plan = build_plan("rename_symbol", std::slice::from_ref(&found));
+    let conflicts = rename_checks::conflicts(state, &renames);
+    if !conflicts.is_empty() {
+        return conflict_answer(&conflicts);
+    }
+    let plan = build_plan("rename_symbol", &renames);
     if arguments.get("mode").and_then(Value::as_str) == Some("apply") {
         return super::apply::apply_generated_plan(
             state.root(),
@@ -724,20 +846,26 @@ pub(super) fn rename_symbol(
             write_allowed,
         );
     }
+    rename_checks::settle(state, &mut renames);
+    let Some(found) = renames.first() else {
+        return json!({"status": "NO_EDITS", "reason": "nothing was resolved to rename"});
+    };
+    let partial = !found.complete;
     let mut answer = json!({
         "status": "PLANNED",
-        // Never COMPLETE: this backend proves the sites it renames, not the absence of others.
-        "completeness": "PARTIAL",
+        "completeness": if partial { "PARTIAL" } else { "COMPLETE" },
         "backend": "graph+lexical",
         "oldName": found.old_name,
         "newName": found.new_name,
         "renamedEdits": found.edits(),
         "plan": plan,
         "uncertainReferences": found.uncertain,
-        "warnings": ["GRAPH_PROVEN_SITES_ONLY"],
+        "uncertainCount": found.uncertain_count,
+        "warnings": if partial { vec!["GRAPH_PROVEN_SITES_ONLY"] } else { Vec::new() },
         "next": "call rename_symbol again with the identical symbol and new_name, \
-                 mode=\"apply\", and this confirm_token. Every uncertainReference is a \
-                 same-named occurrence this backend refused to guess at; review them yourself.",
+                 mode=\"apply\", and this confirm_token. Every uncertainReference is an \
+                 occurrence of the old name this plan does not prove and does not edit; review \
+                 them yourself before relying on a PARTIAL rename.",
     });
     // The plan is previewed here rather than by a second call, and the confirmation rides in
     // this answer. The agent then applies with the token alone — it never has to echo back the

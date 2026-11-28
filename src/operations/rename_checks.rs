@@ -1,0 +1,1490 @@
+//! What a rename has to prove beyond its own sites.
+//!
+//! * **The new name is free.** Checked scope by scope, not file by file: a declaration with that
+//!   name beside the symbol (E0428, a duplicate `def`); an item or import of it in any module —
+//!   inline `mod` blocks included — that the rename binds it in (E0255); a binding around a
+//!   renamed reference, in any enclosing function, block or module, or an item shadowing the glob
+//!   the reference resolves through (the renamed call is captured, `CAPTURE`); and an existing
+//!   use of the new name that resolves to the prelude, a builtin or a global in a module the
+//!   rename binds it in (it would silently call the renamed symbol, `SHADOWS`). Each is a
+//!   `CONFLICT` naming the site; Rust scopes are read by [`super::rename_paths`], Python and
+//!   JavaScript ones by [`super::rename_scripts`]. A field, key, keyword argument or member of
+//!   that name binds nothing and is not in the way. In a batch, a name that another rename moves
+//!   away is not in the way, and two renames may share a new name when nothing puts them in one
+//!   scope.
+//! * **Nothing else uses the old name.** Every indexed file is read for the old name. An
+//!   occurrence in code that neither a planned site, another symbol's declaration, a graph edge
+//!   to another symbol, nor a scope proving it names something else (a local, a field, another
+//!   module's item) explains is an uncertain reference, and the plan stays `PARTIAL`.
+//! * **Imports are the declaring module's.** An `import` or re-export line is a site only when
+//!   it imports from the declaring file or a module proven to re-export it — a graph import edge
+//!   on that statement, or a Python module path that names the file — never because the line
+//!   merely contains the name. A renamed call is kept only in a file whose own binding of the
+//!   name is renamed with it.
+
+use super::name_net::{Explained, NameNet};
+use super::rename_symbol::{Rename, Role, Scope};
+use crate::evidence::read_source;
+use crate::lexical::{Occurrence, RepoOccurrence, occurrences, repository_occurrences};
+use blazingly_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use weavatrix_graph::{Graph, Node};
+use weavatrix_parse::{DeclarationKind, Facts};
+use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
+
+/// How many uncertain references an answer lists before it only counts them.
+const MOST_UNCERTAIN: usize = 100;
+
+/// How many candidate ids an ambiguity refusal carries.
+const MOST_CANDIDATES: usize = 8;
+
+/// A bare name that more than one symbol carries — a module and a method, say — is refused.
+///
+/// The resolver never matches a module by label, so `edits` resolved to the method even though
+/// a reader of the request could mean the module. A rename picks nothing on a reader's behalf.
+pub(super) fn ambiguous(graph: &Graph, query: &str, chosen: &Node) -> Option<Value> {
+    if chosen.id.as_str() == query
+        || query.is_empty()
+        || !query
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_')
+    {
+        return None;
+    }
+    let named = graph
+        .nodes()
+        .iter()
+        .filter(|node| {
+            !matches!(node.kind, NodeKind::File | NodeKind::Repository)
+                && node.label.trim_end_matches("()") == query
+        })
+        .map(|node| node.id.as_str().to_owned())
+        .collect::<Vec<_>>();
+    (named.len() > 1).then(|| {
+        json!({
+            "status": "NOT_FOUND",
+            "ambiguous": true,
+            "reason": "the name matches more than one symbol (a module and a method, say); \
+                       pass one of the candidate ids",
+            "symbol": query,
+            "candidates": named.iter().take(MOST_CANDIDATES).cloned().collect::<Vec<_>>(),
+            "candidateCount": named.len(),
+            "truncated": named.len() > MOST_CANDIDATES,
+        })
+    })
+}
+
+/// The refusal for a symbol that resolved to nothing.
+///
+/// The contract has no ambiguity status, so a name several symbols carry is a `NOT_FOUND` marked
+/// `ambiguous`. An id whose position names no node — a column convention another language's
+/// parser does not share, a line that moved — offers the same-named declarations of the file it
+/// names instead of an empty list.
+pub(super) fn unresolved(graph: &Graph, query: &str) -> Value {
+    let mut refusal = super::not_found(graph, query);
+    let count = refusal
+        .get("candidateCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let near = if count == 0 {
+        near_ids(graph, query)
+    } else {
+        Vec::new()
+    };
+    if let Some(object) = refusal.as_object_mut() {
+        if count > 1 {
+            object.insert("ambiguous".to_owned(), json!(true));
+        }
+        if !near.is_empty() {
+            object.insert(
+                "reason".to_owned(),
+                json!(
+                    "no symbol has exactly that id; the file it names declares the same name \
+                     at these ids — pass one of them"
+                ),
+            );
+            object.insert("candidateCount".to_owned(), json!(near.len()));
+            object.insert("truncated".to_owned(), json!(near.len() > MOST_CANDIDATES));
+            object.insert(
+                "candidates".to_owned(),
+                json!(near.into_iter().take(MOST_CANDIDATES).collect::<Vec<_>>()),
+            );
+        }
+    }
+    refusal
+}
+
+/// For `symbol:<file>#<kind>:<name>@<position>` or `<file>#<name>@<line>`: the ids of the nodes
+/// declared in `<file>` with that name, whatever their position.
+fn near_ids(graph: &Graph, query: &str) -> Vec<String> {
+    let body = query.strip_prefix("symbol:").unwrap_or(query);
+    let Some((file, rest)) = body.split_once('#') else {
+        return Vec::new();
+    };
+    let named = rest.split_once('@').map_or(rest, |(named, _)| named);
+    let name = named.rsplit_once(':').map_or(named, |(_, name)| name);
+    let file = file.replace('\\', "/");
+    if file.is_empty() || name.is_empty() {
+        return Vec::new();
+    }
+    graph
+        .nodes()
+        .iter()
+        .filter(|node| {
+            !matches!(node.kind, NodeKind::File | NodeKind::Repository)
+                && node.label.trim_end_matches("()") == name
+                && node
+                    .span
+                    .as_ref()
+                    .is_some_and(|span| span.file.replace('\\', "/") == file)
+        })
+        .map(|node| node.id.as_str().to_owned())
+        .collect()
+}
+
+/// The declaration's enclosing declaration, and whether that makes it a module-level item.
+pub(super) fn owner_of(path: &str, source: &str, name: &str, line: u32) -> (Option<String>, bool) {
+    let Some(facts) = weavatrix_parse::extract_path(path, source) else {
+        return (None, true);
+    };
+    let owner = facts
+        .declarations
+        .iter()
+        .find(|declaration| declaration.name == name && declaration.span.line == line)
+        .or_else(|| {
+            facts
+                .declarations
+                .iter()
+                .find(|declaration| declaration.name == name)
+        })
+        .and_then(|declaration| declaration.owner.clone());
+    let module_level = owner.as_ref().is_none_or(|owner| {
+        facts.declarations.iter().any(|declaration| {
+            declaration.name == *owner && declaration.kind == DeclarationKind::Module
+        })
+    });
+    (owner, module_level)
+}
+
+const RUST_KEYWORDS: [&str; 52] = [
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen",
+];
+
+const PYTHON_KEYWORDS: [&str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+const SCRIPT_KEYWORDS: [&str; 46] = [
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "let",
+    "static",
+    "enum",
+    "await",
+    "implements",
+    "package",
+    "protected",
+    "interface",
+    "private",
+    "public",
+];
+
+/// Whether `name` is a keyword in the language of `path`, so renaming to it cannot parse.
+pub(super) fn reserved(path: &str, name: &str) -> bool {
+    if has_extension(path, &["rs"]) {
+        RUST_KEYWORDS.contains(&name)
+    } else if is_python(path) {
+        PYTHON_KEYWORDS.contains(&name)
+    } else if is_script(path) {
+        SCRIPT_KEYWORDS.contains(&name)
+    } else {
+        false
+    }
+}
+
+fn has_extension(path: &str, wanted: &[&str]) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            wanted
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
+
+fn is_script(path: &str) -> bool {
+    has_extension(
+        path,
+        &[
+            "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "py", "pyi",
+        ],
+    )
+}
+
+fn is_python(path: &str) -> bool {
+    has_extension(path, &["py", "pyi"])
+}
+
+/// What the import statements of script files prove.
+#[derive(Default)]
+pub(super) struct ImportSites {
+    /// (file, byte offset, binds-in-file-scope) of each proven name.
+    pub sites: Vec<(String, usize, bool)>,
+    /// Python files that `from <module> import *` the symbol.
+    pub stars: Vec<String>,
+    /// The declaring file and every file proven to re-export the symbol under its own name.
+    pub targets: BTreeSet<String>,
+}
+
+/// One script file read for its import statements.
+struct ScriptSource<'a> {
+    path: &'a str,
+    source: &'a str,
+    imports: Vec<super::rename_scripts::Import>,
+}
+
+/// `import` and re-export sites of `name` in JavaScript, TypeScript and Python files that import
+/// it from `declaring` — directly, or through a module that re-exports it.
+///
+/// A statement qualifies when the graph edges it to a target file (its import edge starts on the
+/// statement's line), or — Python, whose nested project roots the graph often cannot link —
+/// when its module path names exactly that file and no other. Within the statement, the name
+/// before `as` is renamed and an alias after `as` is not. A statement that re-exports the name
+/// (`export { name } from`, or a Python module that imports it unaliased) makes its own file a
+/// target, so `from pkg import name` through `pkg/__init__.py` is proven too. A JavaScript default
+/// import whose local name is the symbol's, from the module whose default export it is, is
+/// renamed with its uses so the file stays consistent.
+pub(super) fn import_sites(
+    state: &RepositoryState,
+    declaring: &str,
+    name: &str,
+    sources: &BTreeMap<String, String>,
+) -> ImportSites {
+    let (edges, python_files) = import_edges(state);
+    let scripts = sources
+        .iter()
+        .filter(|(path, _)| is_script(path))
+        .filter_map(|(path, source)| {
+            let facts = weavatrix_parse::extract_path(path, source)?;
+            Some(ScriptSource {
+                path,
+                source,
+                imports: super::rename_scripts::imports(path, source, &facts),
+            })
+        })
+        .collect::<Vec<_>>();
+    let default_export = sources
+        .get(declaring)
+        .is_some_and(|source| super::rename_scripts::default_export(declaring, source, name));
+    let mut found = ImportSites {
+        targets: BTreeSet::from([declaring.to_owned()]),
+        ..ImportSites::default()
+    };
+    let mut done: BTreeSet<(String, usize)> = BTreeSet::new();
+    loop {
+        let mut grew = false;
+        for script in &scripts {
+            let python = is_python(script.path);
+            for import in &script.imports {
+                if done.contains(&(script.path.to_owned(), import.start)) {
+                    continue;
+                }
+                let line = (script.path.to_owned(), import.line);
+                let edged_to = |target: &String| {
+                    edges.get(target).is_some_and(|lines| lines.contains(&line))
+                        || (python
+                            && python_names(&import.specifier, script.path, target, &python_files))
+                };
+                if !found.targets.iter().any(edged_to) {
+                    continue;
+                }
+                if import.star {
+                    done.insert((script.path.to_owned(), import.start));
+                    if python {
+                        found.stars.push(script.path.to_owned());
+                        grew |= found.targets.insert(script.path.to_owned());
+                    }
+                    continue;
+                }
+                let named = import.bindings.iter().any(|(imported, _)| imported == name);
+                let default = !python
+                    && default_export
+                    && edged_to(&declaring.to_owned())
+                    && import
+                        .bindings
+                        .iter()
+                        .any(|(imported, local)| imported == "default" && local == name);
+                if !named && !default {
+                    continue;
+                }
+                done.insert((script.path.to_owned(), import.start));
+                grew |= record_import(script, import, name, &mut found);
+            }
+        }
+        if !grew {
+            return found;
+        }
+    }
+}
+
+/// Import statements by the file they import, as (importing file, statement line).
+type ImportEdges = BTreeMap<String, BTreeSet<(String, u32)>>;
+
+/// Import and re-export edges by the file they lead to, and every indexed Python file.
+fn import_edges(state: &RepositoryState) -> (ImportEdges, Vec<String>) {
+    let graph = state.graph();
+    let file_ids = graph
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == NodeKind::File)
+        .map(|node| (node.id.as_str().to_owned(), node.label.replace('\\', "/")))
+        .collect::<BTreeMap<_, _>>();
+    let mut edges = ImportEdges::new();
+    for edge in graph.edges() {
+        if !matches!(edge.kind, EdgeKind::Imports | EdgeKind::ReExports) {
+            continue;
+        }
+        let target = edge.target.as_str();
+        let label = file_ids
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| target.strip_prefix("file:").unwrap_or(target).to_owned());
+        if let Some(span) = edge.provenance.span.as_ref() {
+            edges
+                .entry(label)
+                .or_default()
+                .insert((span.file.replace('\\', "/"), span.start.line));
+        }
+    }
+    let python_files = file_ids
+        .values()
+        .filter(|label| is_python(label))
+        .cloned()
+        .collect::<Vec<_>>();
+    (edges, python_files)
+}
+
+/// Records the occurrences of `name` in one proven import statement. Returns whether the
+/// statement re-exports the name, making its file a new target.
+fn record_import(
+    script: &ScriptSource<'_>,
+    import: &super::rename_scripts::Import,
+    name: &str,
+    found: &mut ImportSites,
+) -> bool {
+    let python = is_python(script.path);
+    let mut grew = false;
+    for occurrence in occurrences(script.path, script.source, name) {
+        if !occurrence.context.is_code()
+            || occurrence.start < import.start
+            || occurrence.end > import.end
+            || word_before(script.source, occurrence.start) == "as"
+        {
+            continue;
+        }
+        let aliased = word_after(script.source, occurrence.end) == "as";
+        let binds = !import.reexport && !aliased;
+        found
+            .sites
+            .push((script.path.to_owned(), occurrence.start, binds));
+        if !aliased && (import.reexport || (python && binds)) {
+            grew |= found.targets.insert(script.path.to_owned());
+        }
+    }
+    grew
+}
+
+/// Unqualified references in script files whose own binding of the name is not renamed with
+/// them: a `require` destructuring, an import the graph resolved through but nothing here proves.
+/// Renaming the call alone would leave it naming nothing, so it is left to the repository net.
+pub(super) fn unbound_references(
+    declaring: &str,
+    bound: &BTreeSet<super::rename_paths::ModuleKey>,
+    sources: &BTreeMap<String, String>,
+    planned: &BTreeMap<String, BTreeMap<usize, Role>>,
+) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for (path, sites) in planned {
+        if !is_script(path) || path == declaring || bound.contains(&(path.clone(), Vec::new())) {
+            continue;
+        }
+        let Some(source) = sources.get(path) else {
+            continue;
+        };
+        found.extend(
+            sites
+                .iter()
+                .filter(|(offset, role)| **role == Role::Reference && !qualified(source, **offset))
+                .map(|(offset, _)| (path.clone(), *offset)),
+        );
+    }
+    found
+}
+
+/// Bare calls of `name` in JavaScript, TypeScript and Python files whose only binding of the
+/// name is the renamed symbol: its own declaration, or an import proven to be of it.
+///
+/// Both languages resolve a bare name lexically, so in a file that binds `name` once, a call
+/// `name(...)` anywhere in it is the symbol — unless some function rebinds it. A rebinding is a
+/// parameter, an assignment, a loop variable, a nested `def`: never a plain call. So the file's
+/// bare uses are claimed only when every one of them is a call; a single other bare use and
+/// none is, because that one could be the binding that shadows the rest.
+pub(super) fn scope_sites(
+    declaring: &str,
+    name: &str,
+    declaring_binds: bool,
+    sources: &BTreeMap<String, String>,
+    planned: &BTreeMap<String, BTreeMap<usize, Role>>,
+) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for (path, source) in sources {
+        if !is_script(path) {
+            continue;
+        }
+        let sites = planned.get(path);
+        let with_role = |wanted: Role| {
+            sites.map_or_else(Vec::new, |sites| {
+                sites
+                    .iter()
+                    .filter(|(_, role)| **role == wanted)
+                    .map(|(offset, _)| *offset)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let own = with_role(Role::Declaration);
+        let imported = with_role(Role::Import { binds: true });
+        if (path != declaring || !declaring_binds || own.is_empty()) && imported.is_empty() {
+            continue;
+        }
+        let Some(facts) = weavatrix_parse::extract_path(path, source) else {
+            continue;
+        };
+        let inside = |offsets: &[usize], start: usize, end: usize| {
+            offsets.iter().any(|offset| (start..end).contains(offset))
+        };
+        let rival_declaration = facts.declarations.iter().any(|declaration| {
+            declaration.name == name && !inside(&own, declaration.span.start, declaration.span.end)
+        });
+        let rival_import = super::rename_scripts::imports(path, source, &facts)
+            .iter()
+            .any(|import| {
+                import.bindings.iter().any(|(_, local)| local == name)
+                    && !inside(&imported, import.start, import.end)
+            });
+        if rival_declaration || rival_import {
+            continue;
+        }
+        let code = crate::lexical::code_only(path, source);
+        let candidates = occurrences(path, source, name)
+            .into_iter()
+            .filter(|occurrence| {
+                occurrence.context.is_code()
+                    && !sites.is_some_and(|sites| sites.contains_key(&occurrence.start))
+                    && !qualified(source, occurrence.start)
+            })
+            .collect::<Vec<_>>();
+        if candidates
+            .iter()
+            .all(|occurrence| script_call(&code, occurrence.start, occurrence.end, is_python(path)))
+        {
+            found.extend(
+                candidates
+                    .iter()
+                    .map(|occurrence| (path.clone(), occurrence.start)),
+            );
+        }
+    }
+    found
+}
+
+/// Keywords after which a script name is declared or bound, never called.
+const SCRIPT_DECLARING: [&str; 10] = [
+    "def", "class", "function", "let", "const", "var", "as", "import", "lambda", "async",
+];
+
+/// `name(...)` as a call: not after a declaring keyword, and — in JavaScript and TypeScript —
+/// not followed by a body or a type, which makes it a method definition or a signature.
+fn script_call(code: &str, start: usize, end: usize, python: bool) -> bool {
+    if SCRIPT_DECLARING.contains(&word_before(code, start)) {
+        return false;
+    }
+    let tail = &code[end..];
+    let trimmed = tail.trim_start();
+    if !trimmed.starts_with('(') {
+        return false;
+    }
+    if python {
+        return true;
+    }
+    let open = end + (tail.len() - trimmed.len());
+    let mut depth = 0_usize;
+    for (index, byte) in code.bytes().enumerate().skip(open) {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let after = code[index + 1..].trim_start();
+                    return !(after.starts_with('{') || after.starts_with(':'));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a Python import `specifier`, written in `from`, names the module file `declaring`.
+fn python_names(specifier: &str, from: &str, declaring: &str, files: &[String]) -> bool {
+    let module_of = |file: &str| -> String {
+        let stem = file
+            .strip_suffix(".py")
+            .or_else(|| file.strip_suffix(".pyi"))
+            .unwrap_or(file);
+        stem.strip_suffix("/__init__").unwrap_or(stem).to_owned()
+    };
+    let declared = module_of(declaring);
+    let dots = specifier
+        .chars()
+        .take_while(|character| *character == '.')
+        .count();
+    let rest = specifier[dots..].replace('.', "/");
+    if dots > 0 {
+        let mut base = from.rsplit_once('/').map_or("", |(directory, _)| directory);
+        for _ in 1..dots {
+            base = base.rsplit_once('/').map_or("", |(directory, _)| directory);
+        }
+        let wanted = [base, rest.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        return !rest.is_empty() && wanted == declared;
+    }
+    if rest.is_empty() {
+        return false;
+    }
+    let suffix = format!("/{rest}");
+    let mut matching = files
+        .iter()
+        .map(|file| module_of(file))
+        .filter(|module| *module == rest || module.ends_with(&suffix));
+    matching.next().is_some_and(|module| module == declared) && matching.next().is_none()
+}
+
+fn word_before(source: &str, at: usize) -> &str {
+    let head = source[..at].trim_end();
+    let start = head
+        .rfind(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .map_or(0, |index| index + 1);
+    &head[start..]
+}
+
+fn word_after(source: &str, at: usize) -> &str {
+    let tail = source[at..].trim_start();
+    let end = tail
+        .find(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .unwrap_or(tail.len());
+    &tail[..end]
+}
+
+/// Whether the occurrence at `start` is qualified — `x.name`, `a::name` — so no local binding
+/// of the same name can capture it. A range `0..name` or a spread `...name` is a bare use.
+pub(super) fn qualified(source: &str, start: usize) -> bool {
+    let head = source[..start].trim_end();
+    (head.ends_with('.') && !head.ends_with("..")) || head.ends_with("::")
+}
+
+/// Whether the `length` bytes at `start` are a path segment — `name::x`, a module or a type —
+/// which a function or method name never is (a turbofish `name::<T>` aside).
+pub(super) fn path_segment(source: &str, start: usize, length: usize) -> bool {
+    let tail = source.get(start + length..).map_or("", str::trim_start);
+    tail.starts_with("::") && !tail.starts_with("::<")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conflicts
+// ---------------------------------------------------------------------------------------------
+
+/// Sources and structural facts, read once per file.
+#[derive(Default)]
+struct Files(BTreeMap<String, Option<(String, Facts)>>);
+
+impl Files {
+    fn get(&mut self, state: &RepositoryState, path: &str) -> Option<&(String, Facts)> {
+        self.0
+            .entry(path.to_owned())
+            .or_insert_with(|| {
+                let source = read_source(state.root(), path)?;
+                let facts = weavatrix_parse::extract_path(path, &source).unwrap_or_default();
+                Some((source, facts))
+            })
+            .as_ref()
+    }
+}
+
+/// Occurrences another rename in the batch moves away from `name`: they will not be in the way.
+fn moved_away(renames: &[Rename], name: &str) -> BTreeSet<(String, usize)> {
+    renames
+        .iter()
+        .filter(|rename| rename.old_name == name)
+        .flat_map(|rename| {
+            rename.planned.iter().flat_map(|(file, sites)| {
+                sites.iter().map(move |(offset, _)| (file.clone(), *offset))
+            })
+        })
+        .collect()
+}
+
+/// Files where the old name is bound, in the file's own scope, to the renamed symbol: by its
+/// declaration, an unaliased import, or a glob or star import that reaches it.
+fn binding_files(rename: &Rename, scope: &Scope) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    if scope.module_level && !scope.method {
+        files.insert(scope.declaring.clone());
+    }
+    for (file, sites) in &rename.planned {
+        if sites
+            .iter()
+            .any(|(_, role)| *role == Role::Import { binds: true })
+        {
+            files.insert(file.clone());
+        }
+    }
+    files.extend(
+        scope
+            .explicit
+            .iter()
+            .chain(&scope.globbed)
+            .map(|(file, _)| file.clone()),
+    );
+    files
+}
+
+fn is_rust(path: &str) -> bool {
+    has_extension(path, &["rs"])
+}
+
+/// Unqualified references a rename plans, by file.
+fn references(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+) -> BTreeMap<String, Vec<usize>> {
+    let mut found = BTreeMap::new();
+    for (file, sites) in &rename.planned {
+        let Some((source, _)) = files.get(state, file) else {
+            continue;
+        };
+        let offsets = sites
+            .iter()
+            .filter(|(offset, role)| *role == Role::Reference && !qualified(source, *offset))
+            .map(|(offset, _)| *offset)
+            .collect::<Vec<_>>();
+        if !offsets.is_empty() {
+            found.insert(file.clone(), offsets);
+        }
+    }
+    found
+}
+
+/// Turns a clash found by the Rust or script scope checks into a conflict entry.
+fn clash_entry(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+    clash: &super::rename_paths::Clash,
+) -> Value {
+    let line = files
+        .get(state, &clash.file)
+        .map_or(0, |(source, _)| line_of(source, clash.offset));
+    conflict(
+        clash.kind,
+        &clash.file,
+        u32::try_from(line).unwrap_or(u32::MAX),
+        rename,
+        &clash.reason,
+    )
+}
+
+/// The Rust scopes around every renamed reference and every module the rename binds the new
+/// name in (see [`super::rename_paths::clashes`]).
+fn rust_conflicts(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+    scope: &Scope,
+    away: &BTreeSet<(String, usize)>,
+    found: &mut Vec<Value>,
+) {
+    let references = references(state, files, rename);
+    let mut sources = BTreeMap::new();
+    for path in references
+        .keys()
+        .chain(scope.explicit.iter().map(|(file, _)| file))
+        .chain(scope.globbed.iter().map(|(file, _)| file))
+    {
+        if let Some((source, _)) = files.get(state, path) {
+            sources.insert(path.clone(), source.clone());
+        }
+    }
+    let request = super::rename_paths::NewName {
+        old: &rename.old_name,
+        new: &rename.new_name,
+        namespaces: scope.namespaces,
+        references: &references,
+        explicit: &scope.explicit,
+        globbed: &scope.globbed,
+        away,
+    };
+    for clash in super::rename_paths::clashes(state, &request, &sources) {
+        found.push(clash_entry(state, files, rename, &clash));
+    }
+}
+
+/// The function and module scopes of every script file the rename touches or binds the new name
+/// in (see [`super::rename_scripts::clashes`]).
+fn script_conflicts(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+    bound: &BTreeSet<String>,
+    away: &BTreeSet<(String, usize)>,
+    found: &mut Vec<Value>,
+) {
+    let references = references(state, files, rename);
+    let paths = references
+        .keys()
+        .chain(bound)
+        .filter(|path| is_script(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for path in paths {
+        let Some((source, facts)) = files.get(state, &path) else {
+            continue;
+        };
+        let moved = away
+            .iter()
+            .filter(|(file, _)| *file == path)
+            .map(|(_, offset)| *offset)
+            .collect::<BTreeSet<_>>();
+        let file = super::rename_scripts::ScriptFile {
+            path: &path,
+            source,
+            facts,
+            old: &rename.old_name,
+            new: &rename.new_name,
+            references: references.get(&path).map_or(&[], Vec::as_slice),
+            binds: bound.contains(&path),
+            away: &moved,
+        };
+        let clashes = super::rename_scripts::clashes(&file);
+        for clash in &clashes {
+            found.push(clash_entry(state, files, rename, clash));
+        }
+    }
+}
+
+fn conflict(kind: &str, file: &str, line: u32, rename: &Rename, reason: &str) -> Value {
+    json!({
+        "kind": kind,
+        "file": file,
+        "line": line,
+        "symbol": rename.old_name,
+        "newName": rename.new_name,
+        "reason": reason,
+    })
+}
+
+/// Every place the new names collide with the tree or with each other. Empty when they do not.
+pub(super) fn conflicts(state: &RepositoryState, renames: &[Rename]) -> Vec<Value> {
+    let mut files = Files::default();
+    let mut found = Vec::new();
+    for rename in renames {
+        let Some(scope) = rename.scope.as_ref() else {
+            continue;
+        };
+        let away = moved_away(renames, &rename.new_name);
+        same_scope(state, &mut files, rename, scope, &away, &mut found);
+        if scope.method {
+            sibling_methods(state, rename, scope, renames, &mut found);
+            continue;
+        }
+        if is_rust(&scope.declaring) {
+            rust_conflicts(state, &mut files, rename, scope, &away, &mut found);
+            continue;
+        }
+        let mut bound = binding_files(rename, scope);
+        let open = module_level_references(state, &mut files, rename);
+        bound.extend(open);
+        for file in &bound {
+            file_scope(state, &mut files, rename, scope, file, &away, &mut found);
+        }
+        script_conflicts(state, &mut files, rename, &bound, &away, &mut found);
+    }
+    found.extend(batch_collisions(renames));
+    let mut seen = BTreeSet::new();
+    found.retain(|entry| {
+        let key = ["kind", "file", "line", "symbol", "from"]
+            .map(|field| format!("{:?}", entry.get(field)));
+        seen.insert(key)
+    });
+    found
+}
+
+/// Another declaration of the new name beside the symbol: the same module, type or function.
+fn same_scope(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+    scope: &Scope,
+    away: &BTreeSet<(String, usize)>,
+    found: &mut Vec<Value>,
+) {
+    let rust = has_extension(&scope.declaring, &["rs"]);
+    let Some((_, facts)) = files.get(state, &scope.declaring) else {
+        return;
+    };
+    for declaration in &facts.declarations {
+        if declaration.name != rename.new_name
+            || declaration.owner != scope.owner
+            || (rust && declaration.kind == DeclarationKind::Field)
+            || covers_any(
+                away,
+                &scope.declaring,
+                declaration.span.start,
+                declaration.span.end,
+            )
+        {
+            continue;
+        }
+        found.push(conflict(
+            "NAME_TAKEN",
+            &scope.declaring,
+            declaration.span.line,
+            rename,
+            &format!(
+                "`{}` is already declared in the same scope as `{}`",
+                rename.new_name, rename.old_name
+            ),
+        ));
+    }
+}
+
+fn covers_any(away: &BTreeSet<(String, usize)>, file: &str, start: usize, end: usize) -> bool {
+    away.iter()
+        .any(|(path, offset)| path == file && (start..end).contains(offset))
+}
+
+/// A method of the same type already carrying the new name, wherever its `impl` is.
+fn sibling_methods(
+    state: &RepositoryState,
+    rename: &Rename,
+    scope: &Scope,
+    renames: &[Rename],
+    found: &mut Vec<Value>,
+) {
+    let graph = state.graph();
+    let moving = renames
+        .iter()
+        .filter(|other| other.old_name == rename.new_name)
+        .filter_map(|other| other.scope.as_ref().map(|scope| scope.id.as_str()))
+        .collect::<BTreeSet<_>>();
+    let owners = graph
+        .edges()
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Method && edge.target.as_str() == scope.id)
+        .map(|edge| edge.source.as_str())
+        .collect::<BTreeSet<_>>();
+    for edge in graph.edges() {
+        if edge.kind != EdgeKind::Method || !owners.contains(edge.source.as_str()) {
+            continue;
+        }
+        let Some(sibling) = graph
+            .node_index(edge.target.as_str())
+            .and_then(|index| graph.node_at(index))
+        else {
+            continue;
+        };
+        if sibling.label.trim_end_matches("()") != rename.new_name
+            || moving.contains(sibling.id.as_str())
+        {
+            continue;
+        }
+        let (file, line) = sibling.span.as_ref().map_or((String::new(), 0), |span| {
+            (span.file.clone(), span.start.line)
+        });
+        found.push(conflict(
+            "NAME_TAKEN",
+            &file,
+            line,
+            rename,
+            &format!("the type already has a method `{}`", rename.new_name),
+        ));
+    }
+}
+
+/// Files with a planned reference outside any function: the name is resolved in file scope.
+fn module_level_references(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+) -> BTreeSet<String> {
+    let mut open = BTreeSet::new();
+    for (file, sites) in &rename.planned {
+        let Some((source, facts)) = files.get(state, file) else {
+            continue;
+        };
+        if sites.iter().any(|(offset, role)| {
+            *role == Role::Reference
+                && !qualified(source, *offset)
+                && enclosing(file, source, facts, *offset).is_none()
+        }) {
+            open.insert(file.clone());
+        }
+    }
+    open
+}
+
+/// Imports and file-scope declarations of the new name in a file that binds the old one.
+fn file_scope(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+    scope: &Scope,
+    file: &str,
+    away: &BTreeSet<(String, usize)>,
+    found: &mut Vec<Value>,
+) {
+    let Some((source, facts)) = files.get(state, file) else {
+        return;
+    };
+    for import in super::rename_scripts::imports(file, source, facts) {
+        if !import
+            .bindings
+            .iter()
+            .any(|(_, local)| *local == rename.new_name)
+        {
+            continue;
+        }
+        let moved = occurrences(file, source, &rename.new_name)
+            .iter()
+            .filter(|occurrence| occurrence.start >= import.start && occurrence.end <= import.end)
+            .any(|occurrence| away.contains(&(file.to_owned(), occurrence.start)));
+        if moved {
+            continue;
+        }
+        found.push(conflict(
+            "NAME_TAKEN",
+            file,
+            import.line,
+            rename,
+            &format!(
+                "`{}` is already imported into {file}, which would also bind the renamed `{}`",
+                rename.new_name, rename.old_name
+            ),
+        ));
+    }
+    if file == scope.declaring {
+        return;
+    }
+    for declaration in &facts.declarations {
+        if declaration.name != rename.new_name
+            || declaration.owner.is_some()
+            || matches!(
+                declaration.kind,
+                DeclarationKind::Method | DeclarationKind::Field
+            )
+            || covers_any(away, file, declaration.span.start, declaration.span.end)
+        {
+            continue;
+        }
+        found.push(conflict(
+            "NAME_TAKEN",
+            file,
+            declaration.span.line,
+            rename,
+            &format!(
+                "`{}` is already declared in {file}, which would also bind the renamed `{}`",
+                rename.new_name, rename.old_name
+            ),
+        ));
+    }
+}
+
+/// The innermost function (or function-valued binding) around `offset`: its range and name.
+fn enclosing(
+    path: &str,
+    source: &str,
+    facts: &Facts,
+    offset: usize,
+) -> Option<(usize, usize, String)> {
+    facts
+        .declarations
+        .iter()
+        .filter(|declaration| {
+            matches!(
+                declaration.kind,
+                DeclarationKind::Function
+                    | DeclarationKind::Method
+                    | DeclarationKind::Constant
+                    | DeclarationKind::Variable
+            )
+        })
+        .filter_map(|declaration| {
+            let (start, end) = if is_python(path) {
+                let range = crate::declaration::locate(
+                    source,
+                    path,
+                    &declaration.name,
+                    declaration.span.line,
+                )
+                .filter(|range| range.end_proven)?;
+                (range.start, range.end)
+            } else {
+                (declaration.extent.start, declaration.extent.end)
+            };
+            (start <= offset && offset < end).then(|| (start, end, declaration.name.clone()))
+        })
+        .min_by_key(|(start, end, _)| end - start)
+}
+
+/// Two renames in one batch giving one new name to two symbols that share a scope or a file
+/// that binds both.
+fn batch_collisions(renames: &[Rename]) -> Vec<Value> {
+    let mut found = Vec::new();
+    for (index, first) in renames.iter().enumerate() {
+        for second in renames.iter().skip(index + 1) {
+            if first.new_name != second.new_name {
+                continue;
+            }
+            let shared = match (first.scope.as_ref(), second.scope.as_ref()) {
+                (Some(one), Some(two)) => {
+                    if one.declaring == two.declaring
+                        && one.owner == two.owner
+                        && one.method == two.method
+                    {
+                        Some(one.declaring.clone())
+                    } else {
+                        binding_files(first, one)
+                            .intersection(&binding_files(second, two))
+                            .next()
+                            .cloned()
+                    }
+                }
+                (None, None) => Some(String::new()),
+                _ => None,
+            };
+            if let Some(file) = shared {
+                found.push(json!({
+                    "kind": "NAME_COLLISION",
+                    "newName": first.new_name,
+                    "from": [first.old_name, second.old_name],
+                    "file": file,
+                    "reason": "more than one symbol would end up with this name in one scope",
+                }));
+            }
+        }
+    }
+    found
+}
+
+fn line_of(source: &str, offset: usize) -> usize {
+    source[..offset.min(source.len())].matches('\n').count() + 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// Completeness
+// ---------------------------------------------------------------------------------------------
+
+/// Decides each rename's completeness from the repository-wide net and lists what it could not
+/// prove. Renames that share an old name share one net, so one never reports another's sites.
+pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, rename) in renames.iter().enumerate() {
+        if rename.scope.is_some() {
+            groups
+                .entry(rename.old_name.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+    for (name, members) in groups {
+        let mut explained = Explained::new();
+        let mut ids = BTreeSet::new();
+        let mut method = false;
+        let mut callable = true;
+        for rename in members.iter().filter_map(|index| renames.get(*index)) {
+            if let Some(scope) = rename.scope.as_ref() {
+                ids.insert(scope.id.clone());
+                method |= scope.method;
+                callable &= scope.callable;
+            }
+            for (file, sites) in &rename.planned {
+                for (offset, _) in sites {
+                    explained.range(file, *offset, offset + name.len());
+                }
+            }
+            for (file, offset) in &rename.explained {
+                explained.range(file, *offset, offset + name.len());
+            }
+        }
+        let (found, unreadable) = repository_occurrences(state, &name);
+        let kind = Kind { method, callable };
+        explain_others(state, &name, &ids, &found, kind, &mut explained);
+        let mut net = NameNet {
+            unreadable,
+            ..NameNet::default()
+        };
+        for occurrence in found {
+            if explained.covers(&occurrence) {
+                continue;
+            }
+            if occurrence.occurrence.context.is_code() {
+                net.unexplained.push(occurrence);
+            } else {
+                net.text.push(occurrence);
+            }
+        }
+        let (listed, total) = listing(state, &net, method);
+        for index in members {
+            if let Some(rename) = renames.get_mut(index) {
+                rename.complete = net.code_is_clear();
+                rename.uncertain.clone_from(&listed);
+                rename.uncertain_count = total;
+            }
+        }
+    }
+}
+
+/// What kind of symbols a group of renames with one old name is.
+#[derive(Clone, Copy)]
+struct Kind {
+    method: bool,
+    callable: bool,
+}
+
+/// Explains what belongs to *other* symbols named `name`: every declaration of that name, each
+/// reference a graph edge resolves to one of them, and — for a function or method — each
+/// `name::x` path segment, which names a module or a type, never a function.
+///
+/// For a method, a same-named declaration elsewhere may be the trait or base declaration it
+/// implements, or an override of it — renaming one without the others breaks the trait or
+/// silently changes which method runs — so those declarations stay unexplained.
+fn explain_others(
+    state: &RepositoryState,
+    name: &str,
+    ids: &BTreeSet<String>,
+    found: &[RepoOccurrence],
+    kind: Kind,
+    explained: &mut Explained,
+) {
+    let mut by_file: BTreeMap<&str, Vec<Occurrence>> = BTreeMap::new();
+    for occurrence in found
+        .iter()
+        .filter(|found| found.occurrence.context.is_code())
+    {
+        by_file
+            .entry(occurrence.file.as_str())
+            .or_default()
+            .push(occurrence.occurrence);
+    }
+    let mut sources = BTreeMap::new();
+    for file in by_file.keys() {
+        let Some(source) = read_source(state.root(), file) else {
+            continue;
+        };
+        if !kind.method
+            && let Some(facts) = weavatrix_parse::extract_path(file, &source)
+        {
+            for declaration in facts.declarations.iter().filter(|item| item.name == name) {
+                explained.range(file, declaration.span.start, declaration.span.end);
+            }
+        }
+        if kind.callable {
+            for occurrence in by_file.get(file).into_iter().flatten() {
+                if path_segment(&source, occurrence.start, name.len()) {
+                    explained.range(file, occurrence.start, occurrence.end);
+                }
+            }
+        }
+        sources.insert(*file, source);
+    }
+    let graph = state.graph();
+    let others = graph
+        .nodes()
+        .iter()
+        .filter(|node| {
+            !ids.contains(node.id.as_str())
+                && !matches!(node.kind, NodeKind::File | NodeKind::Repository)
+                && node.label.trim_end_matches("()") == name
+        })
+        .map(|node| node.id.as_str())
+        .collect::<BTreeSet<_>>();
+    for edge in graph.edges() {
+        if !matches!(edge.kind, EdgeKind::Calls | EdgeKind::References)
+            || !others.contains(edge.target.as_str())
+        {
+            continue;
+        }
+        let Some(span) = edge.provenance.span.as_ref() else {
+            continue;
+        };
+        let file = span.file.replace('\\', "/");
+        let (Some(source), Some(on_file)) =
+            (sources.get(file.as_str()), by_file.get(file.as_str()))
+        else {
+            continue;
+        };
+        if let Some(occurrence) =
+            first_at_or_after(source, on_file, span.start.line, span.start.column)
+        {
+            explained.range(&file, occurrence.start, occurrence.end);
+        }
+    }
+}
+
+/// The first code occurrence on 1-based `line` at or after 1-based byte `column`.
+pub(super) fn first_at_or_after(
+    source: &str,
+    found: &[Occurrence],
+    line: u32,
+    column: u32,
+) -> Option<Occurrence> {
+    found
+        .iter()
+        .filter(|occurrence| occurrence.line == line && occurrence.context.is_code())
+        .filter(|occurrence| byte_column(source, occurrence.start) >= column)
+        .min_by_key(|occurrence| occurrence.start)
+        .copied()
+}
+
+/// The 1-based byte column of `offset` on its line.
+pub(super) fn byte_column(source: &str, offset: usize) -> u32 {
+    let line_start = source[..offset.min(source.len())]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    u32::try_from(offset - line_start + 1).unwrap_or(u32::MAX)
+}
+
+/// How an unexplained occurrence is written, so a reviewer can tell a method call from noise.
+fn form(source: &str, start: usize, end: usize) -> &'static str {
+    let head = source[..start].trim_end();
+    let tail = source[end..].trim_start();
+    if head.ends_with('.') && !head.ends_with("..") {
+        if tail.starts_with('(') || tail.starts_with("::<") {
+            "METHOD_CALL"
+        } else {
+            "MEMBER"
+        }
+    } else if head.ends_with("::") {
+        "PATH"
+    } else {
+        "BARE"
+    }
+}
+
+fn excerpt(source: &str, offset: usize) -> String {
+    let start = source[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let end = source[offset..]
+        .find('\n')
+        .map_or(source.len(), |index| offset + index);
+    source[start..end].trim().chars().take(160).collect()
+}
+
+/// The uncertain references of one net, most relevant first, capped; and how many there are.
+///
+/// For a method, a `.name(` call is the likeliest real call site and leads the list; for
+/// anything else a bare or path-qualified use does. String and comment text follows, then files
+/// nobody could read.
+fn listing(state: &RepositoryState, net: &NameNet, method: bool) -> (Vec<Value>, usize) {
+    let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    let mut entries: Vec<(u8, String, u32, Value)> = Vec::new();
+    for (found, code) in net
+        .unexplained
+        .iter()
+        .map(|found| (found, true))
+        .chain(net.text.iter().map(|found| (found, false)))
+    {
+        let source = sources
+            .entry(found.file.as_str())
+            .or_insert_with(|| read_source(state.root(), &found.file));
+        let Some(source) = source.as_deref() else {
+            continue;
+        };
+        let occurrence = &found.occurrence;
+        let shape = form(source, occurrence.start, occurrence.end);
+        let rank = match (code, method, shape) {
+            (false, ..) => 3,
+            (true, true, "METHOD_CALL") | (true, false, "BARE" | "PATH") => 0,
+            (true, true, "MEMBER") => 1,
+            _ => 2,
+        };
+        let entry = if code {
+            json!({
+                "file": found.file,
+                "line": occurrence.line,
+                "kind": "UNPROVEN_OCCURRENCE",
+                "context": occurrence.context.as_str(),
+                "form": shape,
+                "excerpt": excerpt(source, occurrence.start),
+            })
+        } else {
+            json!({
+                "file": found.file,
+                "line": occurrence.line,
+                "kind": "TEXT_OCCURRENCE",
+                "context": occurrence.context.as_str(),
+                "excerpt": excerpt(source, occurrence.start),
+            })
+        };
+        entries.push((rank, found.file.clone(), occurrence.line, entry));
+    }
+    for file in &net.unreadable {
+        entries.push((
+            4,
+            file.clone(),
+            0,
+            json!({
+                "file": file,
+                "kind": "UNREADABLE_FILE",
+                "reason": "the file could not be read, so its references were not checked",
+            }),
+        ));
+    }
+    entries.sort_by(|left, right| (left.0, &left.1, left.2).cmp(&(right.0, &right.1, right.2)));
+    let mut seen = BTreeSet::new();
+    let listed = entries
+        .into_iter()
+        .map(|(_, _, _, entry)| entry)
+        .filter(|entry| seen.insert(format!("{entry:?}")))
+        .collect::<Vec<_>>();
+    let total = listed.len();
+    (listed.into_iter().take(MOST_UNCERTAIN).collect(), total)
+}
+
+/// Every uncertain reference of a batch, each listed once.
+pub(super) fn merged_uncertain(renames: &[Rename]) -> (Vec<Value>, usize) {
+    let mut seen = BTreeSet::new();
+    let listed = renames
+        .iter()
+        .flat_map(|rename| rename.uncertain.iter().cloned())
+        .filter(|entry| seen.insert(format!("{entry:?}")))
+        .collect::<Vec<_>>();
+    let total = renames
+        .iter()
+        .map(|rename| rename.uncertain_count)
+        .sum::<usize>()
+        .max(listed.len());
+    (listed, total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{form, python_names, qualified, word_after, word_before};
+
+    #[test]
+    fn a_python_module_path_names_one_file_or_none() {
+        let files = [
+            "bench/py/src/core.py".to_owned(),
+            "bench/py/src/caller.py".to_owned(),
+        ];
+        assert!(python_names(
+            "src.core",
+            "bench/py/src/caller.py",
+            "bench/py/src/core.py",
+            &files
+        ));
+        assert!(python_names(
+            ".core",
+            "bench/py/src/caller.py",
+            "bench/py/src/core.py",
+            &files
+        ));
+        assert!(!python_names(
+            "src.other",
+            "bench/py/src/caller.py",
+            "bench/py/src/core.py",
+            &files
+        ));
+        let twice = ["a/src/core.py".to_owned(), "b/src/core.py".to_owned()];
+        assert!(
+            !python_names("src.core", "a/src/x.py", "a/src/core.py", &twice),
+            "two files answer to the module path, so neither is proven"
+        );
+    }
+
+    #[test]
+    fn words_around_an_alias_are_read() {
+        let source = "import { a as b } from 'x'";
+        let at = source.find('b').expect("b");
+        assert_eq!(word_before(source, at), "as");
+        assert_eq!(word_after(source, source.find('a').expect("a") + 1), "as");
+    }
+
+    #[test]
+    fn the_form_of_an_occurrence_separates_method_calls_from_members() {
+        let source = "x.issue() + y.issue + z::issue + issue";
+        let first = source.find("issue").expect("first");
+        assert_eq!(form(source, first, first + 5), "METHOD_CALL");
+        let second = source[first + 1..].find("issue").expect("second") + first + 1;
+        assert_eq!(form(source, second, second + 5), "MEMBER");
+        let last = source.rfind("issue").expect("last");
+        assert_eq!(form(source, last, last + 5), "BARE");
+    }
+
+    #[test]
+    fn a_range_or_a_spread_is_a_bare_use() {
+        let range = "(0..issue).count()";
+        let at = range.find("issue").expect("range");
+        assert_eq!(form(range, at, at + 5), "BARE");
+        assert!(!qualified(range, at));
+        let spread = "f(...issue)";
+        let at = spread.find("issue").expect("spread");
+        assert!(!qualified(spread, at));
+        let member = "x.issue";
+        assert!(qualified(member, 2));
+    }
+}

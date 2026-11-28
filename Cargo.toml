@@ -19,7 +19,7 @@ path = "src/lib.rs"
 blazingly-json = "0.1.0"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 regex = "1"
-syn = { version = "3", features = ["full"] }
+syn = { version = "3", features = ["full", "visit"] }
 # Pinned to the version weavatrix-rust resolves, so both see one graph type rather than two
 # structurally identical ones that will not convert.
 weavatrix-graph = "0.6.3"
