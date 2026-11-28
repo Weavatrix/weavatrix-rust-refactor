@@ -7,20 +7,33 @@
 //! A field is passed the way the body can use it without changing ownership:
 //!
 //! * a field whose resolved type is known to be `Copy` (a primitive, a shared reference, a few
-//!   `std` value types) is passed by value, exactly as the body read it;
+//!   `std` value types) is passed by value, exactly as the body read it, unless the body calls a
+//!   method on it from a `&mut self` method: that call may change the field, so it gets
+//!   `&mut self.f` (or the family is refused when the field is also read by value);
 //! * any other field is passed by reference when the body only calls methods on it: `&self.f`
 //!   from `&self` methods, `&mut self.f` from `&mut self` methods. Otherwise the family is
 //!   refused: reading the field by value would move it out of `self`, and methods that borrow
 //!   `self` differently have no single borrow to pass.
 //!
+//! A method that returns a borrow takes its lifetime from `&self`. When the helper has more than
+//! one input lifetime, it declares `<'a>` and ties every borrowed field and the returned borrow
+//! to it ([`lifetimes`]); when no field is borrowed, there is nothing to tie it to and the family
+//! is refused.
+//!
 //! Field and return types must resolve to the same item in every copy, through each module's
-//! aliases and imports ([`rust_module`]); the same text is not enough. The methods must be
-//! compiled under the same `cfg` conditions, and the helper is placed under them; a type the
-//! helper names that is imported only under some other `cfg` is refused. The helper's name must
-//! not occur in the repository's code yet ([`NameNet`]), so adding it shadows and collides with
-//! nothing. Each wrapper keeps the body's own surrounding whitespace, and the helper is written
-//! in the file's line endings.
+//! aliases and imports ([`rust_module`]); the same text is not enough. A type a free function
+//! cannot write (`Self::Out`, the struct's `'a`, a generic parameter) is refused. The methods
+//! must be compiled under the same `cfg` conditions, module-level ones included ([`placement`]:
+//! `#[cfg(test)] mod a;`, `#![cfg(test)]`), and the helper is placed under them; a type the
+//! helper names that is imported only under some other `cfg` is refused. When the body calls a
+//! method, a wrapper's file that imports a name it never writes (a trait the call may need) is
+//! refused, since the wrapper would leave the import unused. The helper's name must not occur in
+//! the repository's code yet ([`NameNet`]), so adding it shadows and collides with nothing. Each
+//! wrapper keeps the body's own surrounding whitespace, and the helper is written in the file's
+//! line endings.
 
+mod lifetimes;
+mod placement;
 mod rust_module;
 
 use super::edits::{self, ByteEdit, with_line_endings_of};
@@ -77,19 +90,48 @@ struct Param {
     /// The field's type as the helper writes it, before any `&`.
     ty: String,
     pass: Pass,
+    /// The lifetimes the field's own type holds (`&'static str` holds one).
+    lifetimes: usize,
 }
 
 /// The helper's signature and the `cfg` conditions it is placed under.
 struct Shape {
     params: Vec<Param>,
     ret: String,
+    /// The `cfg` attributes written on the helper.
     cfgs: Vec<String>,
+    /// The helper declares `<'a>` and ties its borrowed fields and its returned borrow to it.
+    lifetime: bool,
 }
 
-/// One field the body reads, and whether every read is a method call on it.
+/// One field the body reads: whether every read, and whether any read, is a method call on it.
 struct FieldUse {
     name: String,
     receiver_only: bool,
+    receiver_any: bool,
+}
+
+/// What the body reads, and whether it calls any method.
+struct BodyUse {
+    fields: Vec<FieldUse>,
+    calls: bool,
+}
+
+/// What the members share: how each borrows `self`, the `cfg` conditions all of them are
+/// compiled under (module-level ones included), the subset the helper must carry itself, and
+/// the generic parameters any of their signatures may name.
+struct Context {
+    receivers: Vec<Receiver>,
+    cfgs: Vec<String>,
+    emitted: Vec<String>,
+    generics: Vec<String>,
+}
+
+/// A field's type as the helper writes it, what it resolves to, and the type itself.
+struct FieldType {
+    text: String,
+    key: Option<String>,
+    ty: syn::Type,
 }
 
 /// Each Rust file parsed at most once per call.
@@ -395,10 +437,29 @@ fn assemble(
         return Err("a shared method body is implemented for Rust");
     }
     distinct_parents(copies, members)?;
-    let (receivers, cfgs) = shared_context(copies, members, modules)?;
+    let context = shared_context(copies, members, modules)?;
     let uses = field_uses(&copies[members[0]].interior)?;
-    let shape = shape(copies, members, modules, &uses, &receivers, cfgs)?;
+    let shape = shape(copies, members, modules, &uses.fields, &context)?;
+    if uses.calls {
+        placement::imports_stay_used(modules, &wrapper_bodies(copies, members))?;
+    }
     build_family(modules.state, copies, members, &shape, reserved)
+}
+
+/// The files that only receive wrappers, with the byte ranges of the bodies replaced there.
+fn wrapper_bodies(copies: &[Copy], members: &[usize]) -> BTreeMap<String, Vec<(usize, usize)>> {
+    let helper_file = &copies[members[0]].file;
+    let mut bodies = BTreeMap::<String, Vec<(usize, usize)>>::new();
+    for index in members {
+        let copy = &copies[*index];
+        if copy.file != *helper_file {
+            bodies
+                .entry(copy.file.clone())
+                .or_default()
+                .push((copy.body_start, copy.body_end));
+        }
+    }
+    bodies
 }
 
 fn distinct_parents(copies: &[Copy], members: &[usize]) -> Result<(), &'static str> {
@@ -414,61 +475,102 @@ fn distinct_parents(copies: &[Copy], members: &[usize]) -> Result<(), &'static s
     Ok(())
 }
 
-/// How each member borrows `self`, and the `cfg` conditions all of them are compiled under.
+/// How each member borrows `self`, the `cfg` conditions all of them are compiled under, and the
+/// generic parameters their signatures may name.
+///
+/// Members in different files must agree on module-level `cfg` too: the helper sits in the
+/// first member's file and every other member calls it there.
 fn shared_context(
     copies: &[Copy],
     members: &[usize],
     modules: &mut Modules<'_>,
-) -> Result<(Vec<Receiver>, Vec<String>), &'static str> {
+) -> Result<Context, &'static str> {
+    let helper_file = &copies[members[0]].file;
+    let cross_file = members
+        .iter()
+        .any(|index| copies[*index].file != *helper_file);
+    let helper_module = if cross_file {
+        placement::module_cfgs(modules, helper_file)?
+    } else {
+        Vec::new()
+    };
     let mut receivers = Vec::new();
+    let mut generics = Vec::new();
     let mut shared: Option<Vec<String>> = None;
     for index in members {
         let copy = &copies[*index];
+        let mut cfgs = if cross_file {
+            placement::module_cfgs(modules, &copy.file)?
+        } else {
+            Vec::new()
+        };
         modules.load(&copy.file);
         let context = modules
             .module(&copy.file)
             .ok_or("the method's file does not parse")?
             .method(&copy.owner_name, &copy.label)?;
-        if shared.as_ref().is_some_and(|cfgs| *cfgs != context.cfgs) {
+        cfgs.extend(context.cfgs.iter().cloned());
+        cfgs.sort();
+        cfgs.dedup();
+        if shared.as_ref().is_some_and(|known| *known != cfgs) {
             return Err(
                 "the methods are compiled under different cfg conditions, so no one place fits \
                  the helper",
             );
         }
-        shared = Some(context.cfgs.clone());
+        shared = Some(cfgs);
         receivers.push(context.receiver);
+        generics.extend(context.generics.iter().cloned());
     }
-    Ok((receivers, shared.unwrap_or_default()))
+    let cfgs = shared.unwrap_or_default();
+    // What the helper's own file is already compiled under needs no attribute of its own.
+    let emitted = cfgs
+        .iter()
+        .filter(|cfg| !helper_module.contains(cfg))
+        .cloned()
+        .collect();
+    Ok(Context {
+        receivers,
+        cfgs,
+        emitted,
+        generics,
+    })
 }
 
-fn field_uses(interior: &str) -> Result<Vec<FieldUse>, &'static str> {
+fn field_uses(interior: &str) -> Result<BodyUse, &'static str> {
     let wrapped = format!("{{{interior}}}");
     let block: syn::Block = syn::parse_str(&wrapped).map_err(|_| "the body is not a field read")?;
-    let mut fields = Vec::new();
+    let mut uses = BodyUse {
+        fields: Vec::new(),
+        calls: false,
+    };
     for stmt in &block.stmts {
         let syn::Stmt::Expr(expr, _) = stmt else {
             return Err("the body reads a local");
         };
-        walk(expr, &mut fields)?;
+        walk(expr, &mut uses)?;
     }
-    if fields.is_empty() {
+    if uses.fields.is_empty() {
         return Err("the body has no field read");
     }
-    Ok(fields)
+    Ok(uses)
 }
 
-fn walk(expr: &syn::Expr, fields: &mut Vec<FieldUse>) -> Result<(), &'static str> {
+fn walk(expr: &syn::Expr, uses: &mut BodyUse) -> Result<(), &'static str> {
     match expr {
         syn::Expr::Lit(_) => Ok(()),
-        syn::Expr::Paren(inner) => walk(&inner.expr, fields),
-        syn::Expr::Group(inner) => walk(&inner.expr, fields),
-        syn::Expr::Unary(inner) => walk(&inner.expr, fields),
+        syn::Expr::Paren(inner) => walk(&inner.expr, uses),
+        syn::Expr::Group(inner) => walk(&inner.expr, uses),
+        syn::Expr::Unary(inner) => walk(&inner.expr, uses),
         syn::Expr::Binary(binary) if arithmetic(&binary.op) => {
-            walk(&binary.left, fields)?;
-            walk(&binary.right, fields)
+            walk(&binary.left, uses)?;
+            walk(&binary.right, uses)
         }
-        syn::Expr::Field(field) => note_field(field, fields, false),
-        syn::Expr::MethodCall(call) => note_call(call, fields),
+        syn::Expr::Field(field) => note_field(field, &mut uses.fields, false),
+        syn::Expr::MethodCall(call) => {
+            uses.calls = true;
+            note_call(call, uses)
+        }
         syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self") => {
             Err("the body reads self")
         }
@@ -494,25 +596,29 @@ fn note_field(
     };
     let name = name.to_string();
     match fields.iter_mut().find(|known| known.name == name) {
-        Some(known) => known.receiver_only &= receiver,
+        Some(known) => {
+            known.receiver_only &= receiver;
+            known.receiver_any |= receiver;
+        }
         None => fields.push(FieldUse {
             name,
             receiver_only: receiver,
+            receiver_any: receiver,
         }),
     }
     Ok(())
 }
 
-fn note_call(call: &syn::ExprMethodCall, fields: &mut Vec<FieldUse>) -> Result<(), &'static str> {
+fn note_call(call: &syn::ExprMethodCall, uses: &mut BodyUse) -> Result<(), &'static str> {
     match call.receiver.as_ref() {
         syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self") => {
             return Err("the body calls a method on self");
         }
-        syn::Expr::Field(field) => note_field(field, fields, true)?,
-        receiver => walk(receiver, fields)?,
+        syn::Expr::Field(field) => note_field(field, &mut uses.fields, true)?,
+        receiver => walk(receiver, uses)?,
     }
     for argument in &call.args {
-        walk(argument, fields)?;
+        walk(argument, uses)?;
     }
     Ok(())
 }
@@ -538,28 +644,75 @@ fn shape(
     members: &[usize],
     modules: &mut Modules<'_>,
     uses: &[FieldUse],
-    receivers: &[Receiver],
-    cfgs: Vec<String>,
+    context: &Context,
 ) -> Result<Shape, &'static str> {
     let mut helper_cfgs = BTreeSet::new();
-    let ret = return_type(copies, members, modules, &mut helper_cfgs)?;
+    let (ret, output) = return_type(copies, members, modules, context, &mut helper_cfgs)?;
+    let returns_borrow = output.as_ref().is_some_and(|ty| lifetimes::elided(ty) > 0);
     let mut params = Vec::new();
     for field in uses {
-        let (ty, key) = field_type(copies, members, modules, &field.name, &mut helper_cfgs)?;
-        let pass = passing(key.as_deref(), field.receiver_only, receivers)?;
+        let typed = field_type(copies, members, modules, &field.name, &mut helper_cfgs)?;
+        let pass = passing(
+            typed.key.as_deref(),
+            field,
+            &context.receivers,
+            returns_borrow,
+        )?;
         params.push(Param {
             name: field.name.clone(),
-            ty,
+            ty: typed.text,
             pass,
+            lifetimes: lifetimes::lifetime_positions(&typed.ty),
         });
     }
-    if helper_cfgs.iter().any(|cfg| !cfgs.contains(cfg)) {
+    if helper_cfgs.iter().any(|cfg| !context.cfgs.contains(cfg)) {
         return Err(
             "a type the helper names is imported only under a cfg the methods are not compiled \
              under",
         );
     }
-    Ok(Shape { params, ret, cfgs })
+    let (lifetime, ret) = match output.filter(|_| returns_borrow) {
+        Some(output) => returned_borrow(&params, &output, ret)?,
+        None => (false, ret),
+    };
+    Ok(Shape {
+        params,
+        ret,
+        cfgs: context.emitted.clone(),
+        lifetime,
+    })
+}
+
+/// Whether the helper must name the lifetime of the borrow it returns, and the return type as
+/// it then writes it.
+///
+/// Elision gives a returned borrow the lifetime of the inputs only when they hold exactly one.
+/// The method's one was `&self`; the helper's are its borrowed fields and any reference fields
+/// passed by value. With more than one, every borrowed field and the returned borrow share a
+/// declared `'a`, which is what borrowing them all from `self` meant.
+fn returned_borrow(
+    params: &[Param],
+    output: &syn::Type,
+    ret: String,
+) -> Result<(bool, String), &'static str> {
+    let inputs = params
+        .iter()
+        .map(|param| param.lifetimes + usize::from(param.pass != Pass::Value))
+        .sum::<usize>();
+    if inputs == 1 {
+        return Ok((false, ret));
+    }
+    if params.iter().all(|param| param.pass == Pass::Value) {
+        return Err(
+            "the method returns a borrow of self, and no field reaches the helper by reference \
+             to borrow it from",
+        );
+    }
+    let lifetime: syn::Lifetime =
+        syn::parse_str("'a").map_err(|_| "the helper's lifetime cannot be written")?;
+    let text = render_type(&lifetimes::with_lifetime(output, &lifetime))
+        .ok_or("the return type is not a plain path")?;
+    Ok((true, text))
 }
 
 /// One copy's view of a type: the file it is written in, what it resolves to, and its text.
@@ -588,12 +741,14 @@ fn agree(views: &[View], helper_file: &str, reason: &'static str) -> Result<(), 
     }
 }
 
+/// The helper's return type text, and the type itself (`None` for `()`), when all copies agree.
 fn return_type(
     copies: &[Copy],
     members: &[usize],
     modules: &mut Modules<'_>,
+    context: &Context,
     helper_cfgs: &mut BTreeSet<String>,
-) -> Result<String, &'static str> {
+) -> Result<(String, Option<syn::Type>), &'static str> {
     let mut views = Vec::new();
     for index in members {
         let copy = &copies[*index];
@@ -608,6 +763,9 @@ fn return_type(
             ),
             syn::ReturnType::Type(_, ty) => {
                 let text = render_type(ty).ok_or("the return type is not a plain path")?;
+                if let Some(reason) = lifetimes::unnameable(ty, &context.generics) {
+                    return Err(reason);
+                }
                 (copy.file.clone(), modules.resolve(&copy.file, ty), text)
             }
         };
@@ -623,17 +781,21 @@ fn return_type(
     if let Some(resolved) = resolved {
         helper_cfgs.extend(resolved.cfgs);
     }
-    Ok(text)
+    let output = match &copies[members[0]].output {
+        syn::ReturnType::Default => None,
+        syn::ReturnType::Type(_, ty) => Some((**ty).clone()),
+    };
+    Ok((text, output))
 }
 
-/// The helper's type text for field `name`, and what it resolves to, when all copies agree.
+/// The helper's type for field `name`, and what it resolves to, when all copies agree.
 fn field_type(
     copies: &[Copy],
     members: &[usize],
     modules: &mut Modules<'_>,
     name: &str,
     helper_cfgs: &mut BTreeSet<String>,
-) -> Result<(String, Option<String>), &'static str> {
+) -> Result<FieldType, &'static str> {
     let helper_file = copies[members[0]].file.clone();
     let mut views = Vec::new();
     let mut first_type = None;
@@ -646,6 +808,13 @@ fn field_type(
             .map(|(_, ty)| ty)
             .ok_or("the owning type has no such field")?;
         let text = render_type(&ty).ok_or("a field type is not a plain path")?;
+        let generics = modules
+            .module(&declared_in)
+            .map(|module| module.struct_generics(&copy.owner_name).to_vec())
+            .unwrap_or_default();
+        if let Some(reason) = lifetimes::unnameable(&ty, &generics) {
+            return Err(reason);
+        }
         let resolved = modules.resolve(&declared_in, &ty);
         views.push((declared_in, resolved, text));
         first_type.get_or_insert(ty);
@@ -671,7 +840,12 @@ fn field_type(
         (None, _) if declared_in == helper_file => {}
         _ => return Err("a field type does not name the same item where the helper is placed"),
     }
-    Ok((text, resolved.map(|resolved| resolved.key)))
+    let ty = first_type.ok_or("the owning type has no such field")?;
+    Ok(FieldType {
+        text,
+        key: resolved.map(|resolved| resolved.key),
+        ty,
+    })
 }
 
 /// The file declaring struct `name` and its named fields: the owner's own file first, then the
@@ -716,16 +890,17 @@ fn struct_of(
     found.ok_or("the owning type is not in the graph")
 }
 
-/// How a field reaches the helper without moving it out of `self`.
+/// How a field reaches the helper without moving it out of `self` or losing a change to it.
 fn passing(
     key: Option<&str>,
-    receiver_only: bool,
+    field: &FieldUse,
     receivers: &[Receiver],
+    returns_borrow: bool,
 ) -> Result<Pass, &'static str> {
-    if key.is_some_and(is_copy) {
-        return Ok(Pass::Value);
+    if let Some(key) = key.filter(|key| is_copy(key)) {
+        return copy_passing(key.starts_with('&'), field, receivers, returns_borrow);
     }
-    if !receiver_only {
+    if !field.receiver_only {
         return Err(
             "a field whose type is not known to be Copy is read by value; passing it would move \
              it out of self",
@@ -748,6 +923,42 @@ fn passing(
             "the methods borrow self differently, so a field passed by reference has no single borrow",
         )
     }
+}
+
+/// How a field of a `Copy` type reaches the helper. `reference` says the type is `&T`.
+///
+/// Reading it by value copies it. A method called on it is another matter: from `&mut self` it
+/// may change the field (`self.c.make_ascii_uppercase()`), and on a copy that change is lost, so
+/// the field is borrowed mutably instead. A call on a copy that the method then returns a borrow
+/// of would return a borrow of the helper's own local.
+fn copy_passing(
+    reference: bool,
+    field: &FieldUse,
+    receivers: &[Receiver],
+    returns_borrow: bool,
+) -> Result<Pass, &'static str> {
+    if !field.receiver_any {
+        return Ok(Pass::Value);
+    }
+    if returns_borrow && !reference {
+        return Err(
+            "a Copy field is the receiver of a call in a method that returns a borrow; the \
+             helper would return a borrow of its own copy",
+        );
+    }
+    if receivers
+        .iter()
+        .all(|receiver| *receiver == Receiver::Shared)
+    {
+        return Ok(Pass::Value);
+    }
+    if field.receiver_only && receivers.iter().all(|receiver| *receiver == Receiver::Mut) {
+        return Ok(Pass::Mut);
+    }
+    Err(
+        "a Copy field is the receiver of a call in a method that takes self mutably or by value; \
+         the call may change it, and a copy would lose the change",
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -855,9 +1066,17 @@ fn helper_source(source: &str, shape: &Shape, public: bool, name: &str, body: &s
     let params = shape
         .params
         .iter()
-        .map(|param| format!("{}: {}{}", param.name, borrow(param.pass), param.ty))
+        .map(|param| {
+            let borrow = match (param.pass, shape.lifetime) {
+                (Pass::Shared, true) => "&'a ",
+                (Pass::Mut, true) => "&'a mut ",
+                (pass, _) => borrow(pass),
+            };
+            format!("{}: {borrow}{}", param.name, param.ty)
+        })
         .collect::<Vec<_>>()
         .join(", ");
+    let generics = if shape.lifetime { "<'a>" } else { "" };
     let arrow = if shape.ret.is_empty() {
         String::new()
     } else {
@@ -870,7 +1089,9 @@ fn helper_source(source: &str, shape: &Shape, public: bool, name: &str, body: &s
         attributes.push_str("]\n");
     }
     let separator = if source.ends_with('\n') { "\n" } else { "\n\n" };
-    format!("{separator}{attributes}{visibility}fn {name}({params}){arrow} {{\n{body}\n}}\n")
+    format!(
+        "{separator}{attributes}{visibility}fn {name}{generics}({params}){arrow} {{\n{body}\n}}\n"
+    )
 }
 
 /// The body at one level of indentation, keeping the relative indentation of its lines.

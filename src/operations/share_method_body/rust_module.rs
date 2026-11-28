@@ -13,6 +13,7 @@
 
 use crate::operations::edits::module_path;
 use std::collections::{BTreeMap, BTreeSet};
+use syn::spanned::Spanned;
 
 /// Primitive and prelude types that need no import.
 const BUILTIN: [&str; 18] = [
@@ -62,6 +63,8 @@ pub(super) struct MethodContext {
     pub receiver: Receiver,
     /// The `cfg` attributes on its impl block and on the method itself, sorted.
     pub cfgs: Vec<String>,
+    /// The generic parameters of its impl block and of the method: `T`, `'a`, `N`.
+    pub generics: Vec<String>,
 }
 
 /// A type resolved to the item it names, with the `cfg` attributes passed on the way.
@@ -105,6 +108,16 @@ pub(super) struct RustModule {
     methods: BTreeMap<(String, String), Vec<MethodContext>>,
     /// Methods found only in impl blocks inside inline modules.
     nested: BTreeSet<(String, String)>,
+    /// The file's own `#![cfg(...)]` attributes.
+    inner_cfgs: Vec<String>,
+    /// `mod name;` declarations, with the `cfg` attributes on each.
+    children: BTreeMap<String, Vec<String>>,
+    /// Generic parameter names of each struct.
+    struct_generics: BTreeMap<String, Vec<String>>,
+    /// The 1-based line ranges of the top-level `use` items.
+    use_lines: Vec<(usize, usize)>,
+    /// A glob import or a `use x as _;`, which binds nothing a reader could count uses of.
+    opaque_imports: bool,
 }
 
 impl RustModule {
@@ -120,11 +133,48 @@ impl RustModule {
             structs: BTreeMap::new(),
             methods: BTreeMap::new(),
             nested: BTreeSet::new(),
+            inner_cfgs: cfgs(&parsed.attrs),
+            children: BTreeMap::new(),
+            struct_generics: BTreeMap::new(),
+            use_lines: Vec::new(),
+            opaque_imports: false,
         };
         for item in &parsed.items {
             module.add(item);
         }
         Some(module)
+    }
+
+    /// The file's own `#![cfg(...)]` attributes.
+    pub(super) fn inner_cfgs(&self) -> &[String] {
+        &self.inner_cfgs
+    }
+
+    /// The `cfg` attributes on `mod name;` here, or `None` when this file declares no such module.
+    pub(super) fn child_cfgs(&self, name: &str) -> Option<&[String]> {
+        self.children.get(name).map(Vec::as_slice)
+    }
+
+    /// The generic parameter names of struct `name`.
+    pub(super) fn struct_generics(&self, name: &str) -> &[String] {
+        self.struct_generics.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The names the file's top-level `use` items bind.
+    pub(super) fn import_names(&self) -> impl Iterator<Item = &str> {
+        self.imports.keys().map(String::as_str)
+    }
+
+    /// Whether 1-based `line` lies inside a top-level `use` item.
+    pub(super) fn in_use_item(&self, line: usize) -> bool {
+        self.use_lines
+            .iter()
+            .any(|(first, last)| (*first..=*last).contains(&line))
+    }
+
+    /// Whether a glob import or a `use x as _;` binds names nothing here spells.
+    pub(super) fn has_opaque_imports(&self) -> bool {
+        self.opaque_imports
     }
 
     fn add(&mut self, item: &syn::Item) {
@@ -146,6 +196,8 @@ impl RustModule {
             syn::Item::Struct(item) => {
                 self.locals
                     .insert(item.ident.to_string(), cfgs(&item.attrs));
+                self.struct_generics
+                    .insert(item.ident.to_string(), generic_names(&item.generics));
                 let fields = named_fields(item);
                 self.structs
                     .entry(item.ident.to_string())
@@ -164,12 +216,20 @@ impl RustModule {
                 self.locals
                     .insert(item.ident.to_string(), cfgs(&item.attrs));
             }
-            syn::Item::Use(item) => self.add_use(&item.tree, &[], &cfgs(&item.attrs)),
+            syn::Item::Use(item) => {
+                let span = item.span();
+                self.use_lines.push((span.start().line, span.end().line));
+                self.add_use(&item.tree, &[], &cfgs(&item.attrs));
+            }
             syn::Item::Impl(item) => self.add_impl(item),
             syn::Item::Mod(item) => {
                 self.modules.insert(item.ident.to_string());
-                if let Some((_, items)) = &item.content {
-                    self.add_nested(items);
+                match &item.content {
+                    Some((_, items)) => self.add_nested(items),
+                    None => {
+                        self.children
+                            .insert(item.ident.to_string(), cfgs(&item.attrs));
+                    }
                 }
             }
             _ => {}
@@ -198,6 +258,7 @@ impl RustModule {
             syn::UseTree::Rename(rename) => {
                 let local = rename.rename.to_string();
                 if local == "_" {
+                    self.opaque_imports = true;
                     return;
                 }
                 let mut full = prefix.to_vec();
@@ -211,7 +272,7 @@ impl RustModule {
                     self.add_use(tree, prefix, cfgs);
                 }
             }
-            syn::UseTree::Glob(_) => {}
+            syn::UseTree::Glob(_) => self.opaque_imports = true,
         }
     }
 
@@ -230,6 +291,7 @@ impl RustModule {
             return;
         };
         let outer = cfgs(&item.attrs);
+        let impl_generics = generic_names(&item.generics);
         for member in &item.items {
             let syn::ImplItem::Fn(method) = member else {
                 continue;
@@ -238,12 +300,15 @@ impl RustModule {
             all.extend(cfgs(&method.attrs));
             all.sort();
             all.dedup();
+            let mut generics = impl_generics.clone();
+            generics.extend(generic_names(&method.sig.generics));
             self.methods
                 .entry((owner.clone(), method.sig.ident.to_string()))
                 .or_default()
                 .push(MethodContext {
                     receiver: receiver_of(&method.sig),
                     cfgs: all,
+                    generics,
                 });
         }
     }
@@ -355,6 +420,10 @@ impl RustModule {
             return Some(plain(segments.join("::")));
         }
         let (first, rest) = segments.split_first()?;
+        if first == "Self" {
+            // `Self::Out` names an associated type of whichever impl it is written in.
+            return None;
+        }
         if rest.is_empty() {
             return self.resolve_name(first, depth);
         }
@@ -450,6 +519,19 @@ fn cfgs(attrs: &[syn::Attribute]) -> Vec<String> {
         .filter_map(|attribute| match &attribute.meta {
             syn::Meta::List(list) => Some(format!("cfg({})", list.tokens)),
             _ => None,
+        })
+        .collect()
+}
+
+/// The names of generic parameters: `T`, `N` and, with their quote, `'a`.
+fn generic_names(generics: &syn::Generics) -> Vec<String> {
+    generics
+        .params
+        .iter()
+        .map(|param| match param {
+            syn::GenericParam::Type(param) => param.ident.to_string(),
+            syn::GenericParam::Lifetime(param) => format!("'{}", param.lifetime.ident),
+            syn::GenericParam::Const(param) => param.ident.to_string(),
         })
         .collect()
 }

@@ -10,23 +10,31 @@
 //!   declaration they belong to instead of migrating onto the inserted code.
 //! * `insert_after_symbol` inserts after the end, past a comment that trails it on the same line.
 //! * `replace_symbol_body` replaces the declaration: its modifiers, signature and body. The
-//!   attached leading trivia is **kept**, unless the content brings its own (it starts with an
-//!   attribute, a decorator, or a doc or other comment); then the content replaces that trivia
-//!   too, so nothing is duplicated. Content that is a single `{ ... }` block replaces only the
-//!   body and keeps the signature. The result must still declare the symbol: content that drops
-//!   or renames it is `BLOCKED`, since its trivia would attach to whatever comes next and its
-//!   callers would break.
+//!   attached leading trivia is **kept**, except for the kind the content brings itself
+//!   ([`trivia`]): content that opens with a doc or other comment replaces the old comments and
+//!   keeps the old attributes and decorators; content that opens with attributes or decorators
+//!   replaces the old ones and keeps the old comments, and every old attribute it does not repeat
+//!   is listed under `removedAttributes` with the warning `ATTRIBUTES_REMOVED`. Content that is
+//!   a single `{ ... }` block replaces only the body and keeps the signature. The result must
+//!   still declare the symbol: content that drops or renames it is `BLOCKED`, since its trivia
+//!   would attach to whatever comes next and its callers would break.
 //!
 //! Content follows the file's line endings. Inserted content written at column zero next to an
-//! indented declaration is indented to the declaration's level.
+//! indented declaration is indented to the declaration's level, except for lines that continue a
+//! multi-line string literal, whose text would change.
 //!
 //! The edited file is checked before anything is planned. Rust is parsed by `syn`, and a result
 //! that does not parse is `BLOCKED`. Every other tokenized language gets only the lexical gate of
 //! [`super::syntax_gate`] (literals, delimiters, Python block structure), which passes code a
 //! compiler rejects, so those plans stay `PARTIAL` and warn `SYNTAX_CHECK_LEXICAL_ONLY`. A
-//! replacement that changes the signature (or, for a type, any part of it) is checked against
-//! every indexed file with [`NameNet`]: an occurrence of the name no edit accounts for keeps the
-//! plan `PARTIAL` and is listed under `uncertainReferences`.
+//! replacement that changes the signature of a function, or any part of a type (its body
+//! included: for a struct, enum, class or trait the body is its shape), is checked against every
+//! indexed file with [`NameNet`]: the name, and for a type every member name the replacement
+//! drops. An occurrence no edit accounts for keeps the plan `PARTIAL` and is listed under
+//! `uncertainReferences`. A name the edit declares that the file already declares at the same
+//! level (`NAME_ALREADY_DECLARED`) keeps it `PARTIAL` too.
+
+mod trivia;
 
 use super::edits::{position, with_line_endings_of};
 use super::name_net::{Explained, NameNet, bare_name};
@@ -37,6 +45,7 @@ use crate::evidence::{declaring_file, read_source};
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
+use std::collections::BTreeSet;
 use weavatrix_parse::{Declaration, DeclarationKind, Language, Token, TokenKind, tokenize};
 use weavatrix_rust::RepositoryState;
 
@@ -53,6 +62,99 @@ const LISTED: usize = 40;
 /// `pub(crate) const unsafe fn`.
 const RUST_MODIFIERS: [&str; 7] = [
     "pub", "const", "async", "unsafe", "extern", "default", "safe",
+];
+
+/// How many member names a type stops declaring are scanned for before the answer says it
+/// stopped looking.
+const MEMBER_SCANS: usize = 16;
+
+/// Rust's strict keywords, which nothing declares.
+const RUST_KEYWORDS: [&str; 38] = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
+];
+
+/// Keywords and built-in type names of the tokenized languages: words a type's text loses
+/// without dropping a member anyone could use.
+const NOT_MEMBER_NAMES: [&str; 76] = [
+    "pub",
+    "crate",
+    "super",
+    "self",
+    "Self",
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "trait",
+    "impl",
+    "type",
+    "mod",
+    "use",
+    "as",
+    "const",
+    "static",
+    "mut",
+    "ref",
+    "dyn",
+    "where",
+    "for",
+    "in",
+    "let",
+    "if",
+    "else",
+    "match",
+    "return",
+    "async",
+    "await",
+    "unsafe",
+    "extern",
+    "true",
+    "false",
+    "Some",
+    "None",
+    "Ok",
+    "Err",
+    "Option",
+    "Result",
+    "Vec",
+    "String",
+    "Box",
+    "str",
+    "bool",
+    "char",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f32",
+    "f64",
+    "class",
+    "interface",
+    "export",
+    "function",
+    "def",
+    "public",
+    "private",
+    "protected",
+    "readonly",
+    "abstract",
+    "extends",
+    "implements",
+    "this",
+    "void",
+    "number",
+    "string",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +222,20 @@ struct Target {
     end: usize,
     after: String,
     scope: Scope,
+    /// Attached attributes or decorators the replacement drops, squeezed to one line each.
+    removed: Vec<String>,
+}
+
+impl Target {
+    fn new(start: usize, end: usize, after: String, scope: Scope) -> Self {
+        Self {
+            start,
+            end,
+            after,
+            scope,
+            removed: Vec::new(),
+        }
+    }
 }
 
 /// What the syntax gate proved about the edited file.
@@ -383,7 +499,9 @@ fn proven_end(
 /// `abstract run(): void` and `declare function f(x: number): number` need no `;`, so the
 /// matcher takes the next member's or function's `{ ... }` as their body, and a replacement
 /// would delete that code. A signature line that ends after its parameter list, followed by a
-/// line that starts a new member rather than continuing the type, is the whole declaration.
+/// line that starts a new member rather than continuing the type, is the whole declaration. A
+/// line whose last token leaves the type open (`):` with the return type on the next line, a
+/// union split after `|`, an arrow type split after `=>`) is not finished there.
 fn bodyless_signature_end(
     source: &str,
     path: &str,
@@ -407,6 +525,7 @@ fn bodyless_signature_end(
     let mut parameters_closed = false;
     let mut last = parsed.span.end;
     let mut previous: Option<&Token> = None;
+    let mut open_ended = false;
     for (index, token) in tokens.iter().enumerate() {
         if token.start < parsed.span.end {
             continue;
@@ -414,17 +533,20 @@ fn bodyless_signature_end(
         if token.start >= open {
             return None;
         }
-        if token.kind == TokenKind::Newline && depth == 0 && parameters_closed {
+        if token.kind == TokenKind::Newline && depth == 0 && parameters_closed && !open_ended {
             return starts_member(source, &tokens, index + 1).then_some(last);
         }
         if layout_or_comment(token) {
             continue;
         }
-        if token.kind == TokenKind::Punctuation {
-            let arrow = previous.is_some_and(|previous| {
+        let text = token.text(source);
+        let arrow = token.kind == TokenKind::Punctuation
+            && text == ">"
+            && previous.is_some_and(|previous| {
                 previous.end == token.start && matches!(previous.text(source), "=" | "-")
             });
-            match token.text(source) {
+        if token.kind == TokenKind::Punctuation {
+            match text {
                 "(" | "[" | "{" | "<" => depth += 1,
                 ")" => {
                     depth = depth.saturating_sub(1);
@@ -435,10 +557,34 @@ fn bodyless_signature_end(
                 _ => {}
             }
         }
+        open_ended = arrow || leaves_type_open(token, text);
         last = token.end;
         previous = Some(token);
     }
     None
+}
+
+/// Whether a line ending in this token continues on the next one: `function f():` before its
+/// return type, `A |` or `A &` before the rest of a union or intersection, `T extends` before its
+/// bound.
+fn leaves_type_open(token: &Token, text: &str) -> bool {
+    match token.kind {
+        TokenKind::Punctuation => matches!(text, ":" | "|" | "&" | "," | "?" | "=" | "."),
+        TokenKind::Identifier => matches!(
+            text,
+            "extends"
+                | "implements"
+                | "keyof"
+                | "typeof"
+                | "is"
+                | "asserts"
+                | "infer"
+                | "readonly"
+                | "unique"
+                | "new"
+        ),
+        _ => false,
+    }
 }
 
 /// Whether the code from token `from` on begins a new member or statement rather than
@@ -477,29 +623,126 @@ fn replace(anchor: &Anchor, content: &str) -> Target {
         && let Some(open) = body.checked_sub(1)
     {
         // The content brings its own braces, so they are replaced along with what is between.
-        return Target {
-            start: open,
-            end: close.saturating_add(1),
-            after: content.to_owned(),
-            scope: Scope::Body,
-        };
+        return Target::new(
+            open,
+            close.saturating_add(1),
+            content.to_owned(),
+            Scope::Body,
+        );
     }
-    let with_trivia =
-        declaration.leading < declaration.start && carries_leading_trivia(&anchor.file, content);
+    let whole = Target::new(
+        declaration.start,
+        declaration.end,
+        content.to_owned(),
+        Scope::Declaration,
+    );
+    let Some(language) = language_of(&anchor.file) else {
+        return whole;
+    };
+    let (brought, _) = trivia::leading_items(content, language);
+    let attached = anchor
+        .source
+        .get(declaration.leading..declaration.start)
+        .unwrap_or_default();
+    if brought.is_empty() || attached.is_empty() {
+        return whole;
+    }
+    let (old, old_end) = trivia::leading_items(attached, language);
+    let (after, removed) = if old_end < attached.len() {
+        // Trivia that is not only attributes and comments cannot be split by kind: the content
+        // replaces it whole, and the answer says so.
+        (content.to_owned(), vec![squeezed(attached)])
+    } else {
+        let indent = indentation_at(&anchor.source, declaration.start);
+        with_kept_trivia(content, &brought, attached, &old, indent, language)
+    };
     Target {
-        start: if with_trivia {
-            declaration.leading
-        } else {
-            declaration.start
-        },
+        start: declaration.leading,
         end: declaration.end,
-        after: content.to_owned(),
-        scope: if with_trivia {
-            Scope::WithTrivia
-        } else {
-            Scope::Declaration
-        },
+        after: with_line_endings_of(&anchor.source, &after),
+        scope: Scope::WithTrivia,
+        removed,
     }
+}
+
+/// The replacement when the content opens with trivia of its own: each kind it brings replaces
+/// the old trivia of that kind, and the other kind stays. Also the old attributes it drops.
+fn with_kept_trivia(
+    content: &str,
+    brought: &[trivia::Item],
+    attached: &str,
+    old: &[trivia::Item],
+    indent: &str,
+    language: Language,
+) -> (String, Vec<String>) {
+    let brings = |kind| brought.iter().any(|item| item.kind == kind);
+    let old_attributes = trivia::texts(attached, old, trivia::Kind::Attribute);
+    if !brings(trivia::Kind::Attribute) {
+        // Comments only: the old attributes and decorators go between them and the declaration.
+        return (
+            under_comments(content, &old_attributes, indent, language),
+            Vec::new(),
+        );
+    }
+    let repeated = trivia::texts(content, brought, trivia::Kind::Attribute)
+        .into_iter()
+        .map(squeezed)
+        .collect::<Vec<_>>();
+    let removed = old_attributes
+        .iter()
+        .map(|attribute| squeezed(attribute))
+        .filter(|attribute| !repeated.contains(attribute))
+        .collect();
+    let after = if brings(trivia::Kind::Comment) {
+        content.to_owned()
+    } else {
+        above(
+            &trivia::texts(attached, old, trivia::Kind::Comment),
+            content,
+            indent,
+        )
+    };
+    (after, removed)
+}
+
+/// `kept`, one item per line, above `content`. The first item starts where the old trivia did,
+/// after the indentation already on that line; every later line takes `indent`.
+fn above(kept: &[&str], content: &str, indent: &str) -> String {
+    let mut text = String::new();
+    for item in kept {
+        text.push_str(item);
+        text.push('\n');
+        text.push_str(indent);
+    }
+    text.push_str(content);
+    text
+}
+
+/// `attributes` placed between the comments `content` opens with and its declaration, at the
+/// declaration line's own indentation.
+fn under_comments(content: &str, attributes: &[&str], indent: &str, language: Language) -> String {
+    let (_, rest) = trivia::leading_items(content, language);
+    let line_start = content
+        .get(..rest)
+        .and_then(|head| head.rfind('\n'))
+        .map(|index| index + 1)
+        .filter(|start| {
+            content
+                .get(*start..rest)
+                .is_some_and(|gap| gap.trim_matches([' ', '\t']).is_empty())
+        });
+    let Some(line_start) = line_start else {
+        return above(attributes, content, indent);
+    };
+    let own_indent = content.get(line_start..rest).unwrap_or_default();
+    let mut text = content.get(..line_start).unwrap_or_default().to_owned();
+    for attribute in attributes {
+        text.push_str(own_indent);
+        text.push_str(attribute);
+        text.push('\n');
+    }
+    text.push_str(content.get(line_start..).unwrap_or_default());
+    text
 }
 
 fn insert_before(anchor: &Anchor, content: &str) -> Target {
@@ -511,16 +754,12 @@ fn insert_before(anchor: &Anchor, content: &str) -> Target {
         .map_or(0, |index| index + 1);
     let prefix = source.get(line_start..leading).unwrap_or_default();
     let (at, after) = if prefix.trim_matches([' ', '\t']).is_empty() {
-        (line_start, indented(content, prefix, true))
+        let language = language_of(&anchor.file);
+        (line_start, indented(content, prefix, true, language))
     } else {
         (leading, content.to_owned())
     };
-    Target {
-        start: at,
-        end: at,
-        after,
-        scope: Scope::Before,
-    }
+    Target::new(at, at, after, Scope::Before)
 }
 
 fn insert_after(anchor: &Anchor, content: &str) -> Target {
@@ -530,12 +769,13 @@ fn insert_after(anchor: &Anchor, content: &str) -> Target {
         .checked_sub(1)
         .is_none_or(|index| source.as_bytes().get(index) == Some(&b'\n'));
     let indent = indentation_at(source, anchor.declaration.start);
-    Target {
-        start: at,
-        end: at,
-        after: indented(content, indent, at_line_start),
-        scope: Scope::After,
-    }
+    let language = language_of(&anchor.file);
+    Target::new(
+        at,
+        at,
+        indented(content, indent, at_line_start, language),
+        Scope::After,
+    )
 }
 
 /// `end`, moved past comments that share its line: `fn f() {} // note` keeps its note.
@@ -587,13 +827,16 @@ fn indentation_at(source: &str, offset: usize) -> &str {
 /// `content` moved to `indent` when it is written at column zero.
 ///
 /// Only lines that will start a line in the file count: the first one does when the insertion
-/// lands at a line start. Content that is already indented anywhere is left as written.
-fn indented(content: &str, indent: &str, first_line: bool) -> String {
+/// lands at a line start. A line that begins inside a string literal is part of the literal's
+/// value and never moves. Content that is already indented anywhere is left as written.
+fn indented(content: &str, indent: &str, first_line: bool, language: Option<Language>) -> String {
     if indent.is_empty() {
         return content.to_owned();
     }
-    let starts_line =
-        |index: usize, line: &str| (first_line || index > 0) && !line.trim().is_empty();
+    let in_literal = lines_inside_literals(content, language);
+    let starts_line = |index: usize, line: &str| {
+        (first_line || index > 0) && !line.trim().is_empty() && !in_literal.contains(&index)
+    };
     let at_column_zero = content
         .split('\n')
         .enumerate()
@@ -615,6 +858,30 @@ fn indented(content: &str, indent: &str, first_line: bool) -> String {
         .join("\n")
 }
 
+/// The 0-based indexes of the lines of `content` that begin inside a string literal: a
+/// multi-line `"..."`, raw string, triple-quoted string or template literal continues there.
+fn lines_inside_literals(content: &str, language: Option<Language>) -> Vec<usize> {
+    let Some(language) = language else {
+        return Vec::new();
+    };
+    let literals = tokenize(content, language)
+        .into_iter()
+        .filter(|token| matches!(token.kind, TokenKind::String | TokenKind::Unterminated))
+        .collect::<Vec<_>>();
+    let mut inside = Vec::new();
+    let mut offset = 0_usize;
+    for (index, line) in content.split('\n').enumerate() {
+        if literals
+            .iter()
+            .any(|literal| literal.start < offset && offset < literal.end)
+        {
+            inside.push(index);
+        }
+        offset = offset.saturating_add(line.len()).saturating_add(1);
+    }
+    inside
+}
+
 fn code_tokens(content: &str, language: Language) -> Vec<Token> {
     tokenize(content, language)
         .into_iter()
@@ -625,30 +892,6 @@ fn code_tokens(content: &str, language: Language) -> Vec<Token> {
             )
         })
         .collect()
-}
-
-/// Whether the content opens with trivia of its own: an attribute, a decorator or a comment.
-fn carries_leading_trivia(path: &str, content: &str) -> bool {
-    let Some(language) = language_of(path) else {
-        return false;
-    };
-    let tokens = code_tokens(content, language);
-    let Some(first) = tokens.first() else {
-        return false;
-    };
-    match first.kind {
-        TokenKind::LineComment | TokenKind::BlockComment => true,
-        TokenKind::Punctuation => match first.text(content) {
-            "@" => true,
-            "#" => {
-                language == Language::Rust
-                    && tokens.get(1).is_some_and(|next| next.text(content) == "[")
-            }
-            "[" => matches!(language, Language::CSharp | Language::C | Language::Cpp),
-            _ => false,
-        },
-        _ => false,
-    }
 }
 
 /// Whether the content is exactly one `{ ... }` block, in a language whose bodies are braced.
@@ -791,29 +1034,68 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn callable(kind: Option<DeclarationKind>) -> bool {
+    matches!(
+        kind,
+        Some(DeclarationKind::Function | DeclarationKind::Method)
+    )
+}
+
+/// What callers depend on, before and after the edit, or `None` when the edit cannot change it.
+///
+/// A function's body is not its signature. A type's body is its shape: dropping a field or a
+/// variant through a `{ ... }` replacement breaks its users exactly as a whole-declaration
+/// replacement does.
+fn compared<'a>(
+    anchor: &'a Anchor,
+    rewritten: &'a str,
+    target: &'a Target,
+) -> Option<(&'a str, &'a str)> {
+    match target.scope {
+        Scope::Declaration | Scope::WithTrivia => {
+            let before = signature_of(
+                &anchor.source,
+                &anchor.file,
+                &anchor.declaration,
+                anchor.kind,
+            );
+            let replaced = rewritten_declaration(anchor, rewritten, target);
+            let after = replaced.as_ref().map_or(target.after.as_str(), |range| {
+                signature_of(rewritten, &anchor.file, range, anchor.kind)
+            });
+            Some((before, after))
+        }
+        Scope::Body if !callable(anchor.kind) => Some((
+            anchor
+                .source
+                .get(target.start..target.end)
+                .unwrap_or_default(),
+            target.after.as_str(),
+        )),
+        Scope::Body | Scope::Before | Scope::After => None,
+    }
+}
+
+/// The occurrences a changed signature or shape may break.
+struct Affected {
+    net: NameNet,
+    /// The type dropped more member names than were scanned for.
+    truncated: bool,
+}
+
 /// The occurrences a changed signature may break, or `None` when the signature is unchanged.
 ///
 /// Callers are found by name over every indexed file, not by graph edge: a call inside a macro
-/// argument or a function passed as a value is no edge, and still breaks.
+/// argument or a function passed as a value is no edge, and still breaks. For a type, the
+/// member names it stops declaring are scanned too: `p.y` and `Mode::B` break without naming
+/// `Point` or `Mode` anywhere on their line.
 fn signature_net(
     state: &RepositoryState,
     anchor: &Anchor,
     rewritten: &str,
     target: &Target,
-) -> Option<NameNet> {
-    if !target.scope.replaces_declaration() {
-        return None;
-    }
-    let before = signature_of(
-        &anchor.source,
-        &anchor.file,
-        &anchor.declaration,
-        anchor.kind,
-    );
-    let replaced = rewritten_declaration(anchor, rewritten, target);
-    let after = replaced.as_ref().map_or(target.after.as_str(), |range| {
-        signature_of(rewritten, &anchor.file, range, anchor.kind)
-    });
+) -> Option<Affected> {
+    let (before, after) = compared(anchor, rewritten, target)?;
     if squeezed(before) == squeezed(after) {
         return None;
     }
@@ -823,30 +1105,76 @@ fn signature_net(
         anchor.declaration.leading,
         anchor.declaration.end,
     );
-    Some(NameNet::scan(state, &anchor.name, &explained))
+    let mut net = NameNet::scan(state, &anchor.name, &explained);
+    let mut truncated = false;
+    if !callable(anchor.kind) {
+        let dropped = dropped_members(&anchor.file, before, after, &anchor.name);
+        truncated = dropped.len() > MEMBER_SCANS;
+        for member in dropped.iter().take(MEMBER_SCANS) {
+            let found = NameNet::scan(state, member, &explained);
+            net.unexplained.extend(found.unexplained);
+            net.text.extend(found.text);
+            for file in found.unreadable {
+                if !net.unreadable.contains(&file) {
+                    net.unreadable.push(file);
+                }
+            }
+        }
+    }
+    Some(Affected { net, truncated })
 }
 
-/// Names an insertion declares that the file already declares at the same level.
+/// The identifiers the old declaration writes and the new one does not, keywords and built-in
+/// type names aside: the fields, variants and members a type stops declaring.
+fn dropped_members(path: &str, before: &str, after: &str, name: &str) -> Vec<String> {
+    let Some(language) = language_of(path) else {
+        return Vec::new();
+    };
+    let identifiers = |text: &str| {
+        tokenize(text, language)
+            .into_iter()
+            .filter(|token| token.kind == TokenKind::Identifier)
+            .map(|token| token.text(text).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let kept = identifiers(after);
+    identifiers(before)
+        .into_iter()
+        .filter(|word| {
+            word != name && !kept.contains(word) && !NOT_MEMBER_NAMES.contains(&word.as_str())
+        })
+        .collect()
+}
+
+/// Names an insertion or a replacement declares that the file already declares at the same
+/// level. The declaration a replacement replaces is not one of them.
 ///
-/// Rust parses a second `fn helper` without complaint and then refuses to compile it; Python
-/// and JavaScript quietly let the later one win. Neither is a result to call complete.
+/// Rust parses a second `fn helper` without complaint and then refuses to compile it (E0428);
+/// Python and JavaScript quietly let the later one win. Neither is a result to call complete.
+/// A body replacement declares nothing at the file's levels.
 fn duplicate_names(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<String> {
-    if !matches!(target.scope, Scope::Before | Scope::After) {
+    if target.scope == Scope::Body {
         return Vec::new();
     }
     let Some(facts) = weavatrix_parse::extract_path(&anchor.file, rewritten) else {
         return Vec::new();
     };
-    let written = written_span(target);
-    let inserted = |declaration: &Declaration| written.contains(&declaration.span.start);
-    let mut names = Vec::new();
-    for new in facts
+    let rust = language_of(&anchor.file) == Some(Language::Rust);
+    // The parser reports the `unsafe` of `const unsafe fn` as a declaration of its own.
+    let declared = facts
         .declarations
         .iter()
-        .filter(|declaration| inserted(declaration))
-    {
-        let clash = facts
-            .declarations
+        .filter(|declaration| !(rust && RUST_KEYWORDS.contains(&declaration.name.as_str())))
+        .collect::<Vec<_>>();
+    let written = written_span(target);
+    let inserted = |declaration: &Declaration| written.contains(&declaration.span.start);
+    let replacing = target.scope.replaces_declaration();
+    let mut names = Vec::new();
+    for new in declared.iter().filter(|declaration| inserted(declaration)) {
+        if replacing && new.name == anchor.name {
+            continue;
+        }
+        let clash = declared
             .iter()
             .any(|old| !inserted(old) && old.name == new.name && old.owner == new.owner);
         if clash && !names.contains(&new.name) {
@@ -864,13 +1192,16 @@ fn planned(
     anchor: &Anchor,
     target: &Target,
     gate: Gate,
-    net: Option<&NameNet>,
+    affected: Option<&Affected>,
     duplicates: &[String],
 ) -> Value {
     let Some(plan) = plan_for(anchor, target) else {
         return super::stale_graph(&anchor.file);
     };
-    let affected = net.filter(|net| !net.code_is_clear());
+    let truncated = affected.is_some_and(|affected| affected.truncated);
+    let affected = affected
+        .filter(|affected| affected.truncated || !affected.net.code_is_clear())
+        .map(|affected| &affected.net);
     // An insertion before the declaration does not depend on where it ends.
     let end_matters = target.scope != Scope::Before;
     let mut warnings = Vec::new();
@@ -885,8 +1216,14 @@ fn planned(
     if affected.is_some() {
         warnings.push("SIGNATURE_CHANGED");
     }
+    if truncated {
+        warnings.push("MEMBER_SCAN_TRUNCATED");
+    }
     if !duplicates.is_empty() {
         warnings.push("NAME_ALREADY_DECLARED");
+    }
+    if !target.removed.is_empty() {
+        warnings.push("ATTRIBUTES_REMOVED");
     }
     let complete = warnings.is_empty();
     let mut answer = json!({
@@ -908,6 +1245,12 @@ fn planned(
             object.insert(
                 "alreadyDeclared".to_owned(),
                 Value::from(duplicates.to_vec()),
+            );
+        }
+        if !target.removed.is_empty() {
+            object.insert(
+                "removedAttributes".to_owned(),
+                Value::from(target.removed.clone()),
             );
         }
     }
@@ -960,6 +1303,7 @@ mod tests {
     use super::{edit_symbol, indented, past_trailing_comment};
     use crate::test_support::fixture_state;
     use blazingly_json::{Value, json};
+    use weavatrix_parse::Language;
 
     fn status(value: &Value) -> &str {
         value
@@ -1099,20 +1443,43 @@ mod tests {
 
     #[test]
     fn content_at_column_zero_takes_the_declaration_indentation() {
+        let rust = Some(Language::Rust);
         assert_eq!(
-            indented("#[test]\nfn t() {\n    1;\n}\n\n", "    ", true),
+            indented("#[test]\nfn t() {\n    1;\n}\n\n", "    ", true, rust),
             "    #[test]\n    fn t() {\n        1;\n    }\n\n"
         );
         assert_eq!(
-            indented("\n\nfn t() {}", "    ", false),
+            indented("\n\nfn t() {}", "    ", false, rust),
             "\n\n    fn t() {}"
         );
         assert_eq!(
-            indented("    fn t() {}\n", "    ", true),
+            indented("    fn t() {}\n", "    ", true, rust),
             "    fn t() {}\n",
             "content that is already indented is left alone"
         );
-        assert_eq!(indented("fn t() {}\n", "", true), "fn t() {}\n");
+        assert_eq!(indented("fn t() {}\n", "", true, rust), "fn t() {}\n");
+    }
+
+    #[test]
+    fn a_line_inside_a_string_literal_keeps_its_column() {
+        assert_eq!(
+            indented(
+                "fn t() {\n    let s = \"a\nb\";\n    let r = r#\"c\nd\"#;\n}\n",
+                "    ",
+                true,
+                Some(Language::Rust)
+            ),
+            "    fn t() {\n        let s = \"a\nb\";\n        let r = r#\"c\nd\"#;\n    }\n"
+        );
+        assert_eq!(
+            indented(
+                "def f():\n    \"\"\"Doc.\nMore.\n\"\"\"\n",
+                "    ",
+                true,
+                Some(Language::Python)
+            ),
+            "    def f():\n        \"\"\"Doc.\nMore.\n\"\"\"\n"
+        );
     }
 
     #[test]
