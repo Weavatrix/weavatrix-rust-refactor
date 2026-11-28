@@ -173,6 +173,102 @@ pub fn code_only(path: &str, source: &str) -> String {
     out
 }
 
+/// Byte ranges of `source` that are not plain program text, each with what it is: string text
+/// ([`Context::StringText`]), comments ([`Context::Comment`]) and the code inside an
+/// interpolation ([`Context::Interpolation`]). Sorted and disjoint; a byte no range covers is
+/// code.
+///
+/// The classification [`occurrences`] and [`code_only`] use, for a caller that matches
+/// arbitrary text rather than one name and so has to know where a match begins and ends. A
+/// string prefix (`b` in `b"..."`, `f` in `f"..."`) belongs to its literal. Whitespace between
+/// Rust tokens is code, not comment: only the comment text itself is reported.
+#[must_use]
+pub fn context_ranges(path: &str, source: &str) -> Vec<(usize, usize, Context)> {
+    let rust = matches!(language_of(path), Some(Language::Rust));
+    let regions = if rust {
+        on_fresh_thread(|| regions_for(path, source, true))
+            .unwrap_or_else(|| regions_for(path, source, false))
+    } else {
+        regions_for(path, source, false)
+    };
+    let mut out = Vec::with_capacity(regions.len());
+    for (index, region) in regions.iter().enumerate() {
+        let context = match region.kind {
+            Kind::Comment if rust => {
+                out.extend(
+                    rust_comment_spans(source, region.start, region.end)
+                        .into_iter()
+                        .map(|(start, end)| (start, end, Context::Comment)),
+                );
+                continue;
+            }
+            Kind::Comment => Context::Comment,
+            Kind::Text => Context::StringText,
+            Kind::Interpolation => Context::Interpolation,
+            // A prefix glued to the literal after it is part of that literal; the `r#` of a raw
+            // identifier is code.
+            Kind::Skip
+                if regions
+                    .get(index + 1)
+                    .is_some_and(|next| next.start == region.end && next.kind == Kind::Text) =>
+            {
+                Context::StringText
+            }
+            Kind::Skip => continue,
+        };
+        out.push((region.start, region.end, context));
+    }
+    out
+}
+
+/// The comments inside a stretch between two Rust tokens, which holds only whitespace and
+/// comments: `//` to the end of the line, `/* */` with nesting. Anything else the lexer did not
+/// spell as a token is reported as a comment up to the next whitespace.
+fn rust_comment_spans(source: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let end = end.min(bytes.len());
+    let mut spans = Vec::new();
+    let mut index = start;
+    while index < end {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        let from = index;
+        if bytes[index..end].starts_with(b"//") {
+            index = source[index..end]
+                .find('\n')
+                .map_or(end, |offset| index + offset);
+        } else if bytes[index..end].starts_with(b"/*") {
+            let mut depth = 0_usize;
+            while index < end {
+                if bytes[index..end].starts_with(b"/*") {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index..end].starts_with(b"*/") {
+                    depth = depth.saturating_sub(1);
+                    index += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+        } else {
+            while index < end && !bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+        }
+        let to = index.min(end);
+        // Byte steps inside a comment can stop mid-character only at `end`, which is a boundary.
+        if source.is_char_boundary(from) && source.is_char_boundary(to) {
+            spans.push((from, to));
+        }
+    }
+    spans
+}
+
 /// Runs `work` on a scoped thread of its own and returns its result, or `None` if it panicked.
 ///
 /// `proc_macro2` (and so `syn`) keeps every lexed file in a thread-local source map that is
