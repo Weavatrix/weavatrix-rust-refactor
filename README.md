@@ -59,7 +59,7 @@ contract fails to compile rather than answering "not supported" at run time.
 | `rename_symbol` | graph + lexical | The declaration, every site the graph proves calls or references it, and the import lines of files the graph proves import the declaring file |
 | `rename_related_symbols` | the same, merged | One transaction for several renames, with collision and contested-site detection; chains and swaps apply simultaneously rather than in sequence |
 | `change_signature` | graph + token-split lists | A parameter added or removed in any indexed language, including Kotlin read with the Java tokenizer. A typed language copies the previous parameter's type. With a default, existing calls stay. Without one, proven calls are edited when a call-site value is given. A call the graph missed is edited only when the name is declared once and its argument list can be read; otherwise it is listed. The result stays `PARTIAL` |
-| `organize_imports` | occurrence count | Named bindings whose identifier occurs once. Rust snake_case, Python from-imports and aliases, Go path segments, Java imports, C# usings, C++ using-names, and Kotlin imports are counted. Traits, `pub use`, bare Python imports, Go blank or dot imports, star imports, C++ `#include`, and `using namespace` stay |
+| `organize_imports` | strict statement readers + lexical occurrences | Named bindings with no code occurrence in their scope outside the import itself; interpolations, macro arguments and doc links are code. Rust is read by `syn`; every rewritten statement is read back. Traits, `as _`, `pub use`, paths in attribute strings, bare Python imports and submodules, `# noqa`, Go blank or dot imports, Kotlin operator conventions, JSX pragma factories, star imports, C++ `#include`, `using enum`, and namespace directives stay and are reported |
 | `edit_symbol` | declaration range | A symbol-anchored replacement or insertion. An insertion before lands above the attached attributes, decorators and doc comments; one after lands past a trailing comment on the same line. A replacement covers modifiers, signature and body and keeps the attached trivia except the kind the content brings: leading comments in the content replace the old comments and keep the attributes and decorators, leading attributes or decorators replace the old ones and keep the comments, and each dropped attribute is listed in `removedAttributes` (`ATTRIBUTES_REMOVED`, `PARTIAL`); a `{ ... }` block alone replaces only the body; content that no longer declares the symbol is `BLOCKED`. The end is the matching brace, the indent block, or the signature line (also for a bodyless TypeScript signature); a signature-line end is `PARTIAL` and warns `DECLARATION_END_UNPROVEN`. Content follows the file's line endings. Rust is parsed after the edit and a result that does not parse is `BLOCKED`; other languages get only the lexical gate and stay `PARTIAL` with `SYNTAX_CHECK_LEXICAL_ONLY`. A changed signature, or any change to a type's body, whose name or dropped member names occur elsewhere is `PARTIAL` with `uncertainReferences`; so is a name the edit declares twice (`NAME_ALREADY_DECLARED`). Inserted content is indented to the declaration except inside multi-line string literals |
 | `remove_duplicates` | exact declaration text + name net | A deletion plan for function and method declarations that match byte for byte, including the name, under the same attributes or decorators (`cfg` twins are not duplicates; a comment or doc above one copy does not matter). A later copy in the same block goes. A copy elsewhere goes only when no edge, binding (`main`, `#[test]`, decorators, Go `init` and `TestX`, pytest `test_*`), export or dynamic load keeps it and every occurrence of its name in any indexed file — macro arguments, callbacks, imports inside a function or a test module, strings — provably means a copy that stays; a module path proves nothing while an alias or another binding could give the module's name another meaning. Methods on other types stay. Whole lines go: attributes, docs, a trailing `,` and the blank-line gap with the body; a copy that shares a line with other code stays. The file is parsed after the deletion; each kept copy says why |
 | `extract_duplicate` | exact declaration text | A used exact duplicate function. The earliest non-exported Rust copy stays and proven calls of the later copies are retargeted. An unused family stays with `remove_duplicates`. A method stays with `share_method_body` |
@@ -96,14 +96,28 @@ span, is `NOT_A_SYMBOL`. A handler named on the following line of an unclosed
 A closer line may end with a `//` or `/* */` comment. A route label is renamed
 as a path literal. A missing span on a rename is `NOT_A_SYMBOL`.
 
-`organize_imports` counts a name and removes it only when that count proves the
-import is unused. `use std::io::Write` stays: a CamelCase Rust import can be a
-trait used through its methods. `pub use`, a bare Python `import`, a Go blank
-or dot import, a star import, a C++ `#include`, and a `using namespace` stay
-for the same reason. A snake_case Rust `use`, a Python `from` import, a Go path
-segment, a Java import, a C# `using`, a C++ `using` name, and a Kotlin `import`
-are removed when the name occurs only on the import itself. A file whose
-extension has no recognised import syntax answers `NO_UNUSED_IMPORTS`.
+`organize_imports` removes a binding only when its name has no code occurrence in
+its scope outside the import: a use inside `${x}`, an f-string, a Rust format
+capture, a macro argument or an intra-doc link keeps it, and a Rust `use` inside
+`mod tests` or a function body is judged inside those braces. A path through
+`self::`, `super::` or `crate::` in another `use` counts as a use. `use std::io::Write`
+stays: a CamelCase Rust import can be a trait used through its methods. `as _`,
+`pub use`, a private import a child module can reach through `super::` (child
+modules are looked for where rustc looks, crate roots under `tests/`, `examples/`,
+`benches/` and `bin/` included), a Rust path spelled in an attribute string
+(`#[serde(with = "hex")]`), a bare Python `import`, a Python submodule imported
+from its package, an import a `# noqa` keeps, a Python name in a string or used by
+a module that imports this one, a Go blank or dot import or a package whose name
+its path does not give, a Kotlin operator convention (`getValue` behind `by`), a
+JSX pragma factory, a C++ `using enum` or operator, a star import, a C++
+`#include`, and a namespace directive stay for the same reason and are listed as
+uncertain. Each file is lexed once however many names it imports. Each reader is strict: a
+statement it does not fully understand is skipped with a reason, every rewritten
+statement is read back, and the rewritten file must read back with the same
+imports and pass the syntax gate (`syn` for Rust); one rewrite that fails is
+dropped without blocking the others. Every scan runs on a step bound. A file
+whose extension has no recognised import syntax answers `NO_UNUSED_IMPORTS`; a
+Rust file `syn` cannot parse answers `BLOCKED`.
 
 ## Safety boundary
 

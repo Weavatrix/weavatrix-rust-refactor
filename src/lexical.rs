@@ -269,6 +269,72 @@ fn rust_comment_spans(source: &str, start: usize, end: usize) -> Vec<(usize, usi
     spans
 }
 
+/// A file classified once, so that many names can be looked up in it without lexing it again.
+///
+/// [`occurrences`] lexes the whole file for every name it is asked about. A caller that asks
+/// about many names in one file — every import of a file, say — classifies the file once here;
+/// [`Classified::occurrences`] then returns exactly what [`occurrences`] would, for the cost of
+/// a substring search.
+#[derive(Debug, Clone)]
+pub struct Classified {
+    source: String,
+    extra: &'static [char],
+    regions: Vec<Region>,
+    lines: Vec<usize>,
+}
+
+impl Classified {
+    /// Classifies `source` as the language of `path`, as [`occurrences`] would.
+    #[must_use]
+    pub fn new(path: &str, source: &str) -> Self {
+        let regions = if matches!(language_of(path), Some(Language::Rust)) {
+            on_fresh_thread(|| regions_for(path, source, true))
+                .unwrap_or_else(|| regions_for(path, source, false))
+        } else {
+            regions_for(path, source, false)
+        };
+        Self {
+            source: source.to_owned(),
+            extra: identifier_extra(path),
+            regions,
+            lines: line_starts(source),
+        }
+    }
+
+    /// The text that was classified.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Every whole-word occurrence of `name`, in source order, classified: the same answer as
+    /// [`occurrences`] over the same path and source.
+    #[must_use]
+    pub fn occurrences(&self, name: &str) -> Vec<Occurrence> {
+        if name.is_empty() || !self.source.contains(name) {
+            return Vec::new();
+        }
+        word_matches(&self.source, name, self.extra)
+            .into_iter()
+            .filter_map(|(start, end)| {
+                let context = match region_at(&self.regions, start) {
+                    Some(Kind::Skip) => return None,
+                    Some(Kind::Text) => Context::StringText,
+                    Some(Kind::Interpolation) => Context::Interpolation,
+                    Some(Kind::Comment) => Context::Comment,
+                    None => Context::Code,
+                };
+                Some(Occurrence {
+                    start,
+                    end,
+                    line: line_of(&self.lines, start),
+                    context,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Runs `work` on a scoped thread of its own and returns its result, or `None` if it panicked.
 ///
 /// `proc_macro2` (and so `syn`) keeps every lexed file in a thread-local source map that is

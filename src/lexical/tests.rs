@@ -436,3 +436,37 @@ fn the_repository_scan_reads_every_indexed_file_and_names_the_unreadable() {
     assert_eq!(unreadable, vec!["src/gone.rs".to_owned()]);
     crate::test_support::remove_fixture_path(&root);
 }
+
+#[test]
+fn a_file_classified_once_answers_as_occurrences_does() {
+    let cases = [
+        (
+            "src/a.rs",
+            "/// [`gamma`]\nuse x::gamma;\nfn f() {\n    println!(\"{gamma}\");\n    let s = \"gamma\";\n    gamma()\n}\n",
+            "gamma",
+        ),
+        (
+            "src/a.ts",
+            "import { users } from './s';\n// users\nconst t = `${users}`;\n",
+            "users",
+        ),
+        (
+            "pkg/a.py",
+            "from os import sep\nprint(f\"{sep}\", 'sep')  # sep\n",
+            "sep",
+        ),
+        ("src/A.kt", "import a.b.C\nval s = \"$C\"\n", "C"),
+        ("notes.md", "Call `gamma` first.\n", "gamma"),
+    ];
+    for (path, source, name) in cases {
+        let classified = super::Classified::new(path, source);
+        assert_eq!(classified.source(), source);
+        assert_eq!(
+            classified.occurrences(name),
+            occurrences(path, source, name),
+            "{path}"
+        );
+        assert!(classified.occurrences("").is_empty());
+        assert!(classified.occurrences("absent").is_empty());
+    }
+}
