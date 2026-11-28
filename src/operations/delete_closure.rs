@@ -16,18 +16,27 @@
 //!
 //! Three checks stand between the walk and a plan:
 //!
-//! * every declaration is cut over its proven extent — attributes, decorators and docs through
-//!   the end of its body ([`extent`]). One whose end is not proven is never cut: a callee stays
-//!   in `kept` with the reason, and the selection or a referrer refuses the plan (`BLOCKED`);
+//! * every declaration is cut over its proven extent — attributes, decorators, docs and
+//!   qualifiers (`pub const unsafe`, `extern "C"`) through the end of its body, with the `;` or
+//!   `,` that separates it ([`extent`]). One whose end is not proven is never cut: a callee
+//!   stays in `kept` with the reason, and the selection or a referrer refuses the plan
+//!   (`BLOCKED`). An extent that runs past its own end — a TypeScript member with no `;` and no
+//!   body measured into the next member, or a cut that covers another declaration outside its
+//!   body — is not proven either;
 //! * every deleted name is looked up across the repository ([`review`]). A use the graph has no
-//!   edge for — a macro argument, a callback value, module-level code, a `getattr` string —
-//!   keeps a callee, and makes the selection `UNPROVEN` (or `BLOCKED` for a module-level use
-//!   edge or a program entry point). A callee a framework binds stays as well;
-//! * the cut files are parsed as the apply gate will parse them, and a plan that would not
-//!   parse is `BLOCKED` here, not at preview.
+//!   edge for — a macro argument, a callback value, module-level code, a `getattr` string, an
+//!   import of the module's default export, an alias — keeps a callee, and makes the selection
+//!   `UNPROVEN` (or `BLOCKED` for a module-level or module-surface use, a program entry point,
+//!   or a declaration the language calls by role: a trait impl method, a dunder, a
+//!   constructor). A callee a framework binds stays as well;
+//! * the cut files are parsed as the apply gate will parse them, plus a floor for a separator
+//!   left without its item, and a plan that would not parse is `BLOCKED` here, not at preview.
+//!   A callee whose own cut is what breaks the file stays in `kept` instead.
 
 mod extent;
+mod implicit;
 mod review;
+mod surface;
 
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
@@ -282,6 +291,9 @@ fn settle(
         Ok(measured) => measured,
         Err(settled) => return settled,
     };
+    if let Some(settled) = overreach(call, &closure, &measured.declared, &sources) {
+        return settled;
+    }
     for index in contained(call.walk, &closure, kept, &measured.members, &sources) {
         closure.insert(index, "contained");
     }
@@ -315,9 +327,119 @@ fn settle(
         return Settled::Keep(findings.vetoes);
     }
     if let Some(refusal) = gate(call.scope, call.label, &cuts, &sources) {
+        let culprits = gate_culprits(&closure, &measured.declared, &sources);
+        if !culprits.is_empty() {
+            return Settled::Keep(culprits);
+        }
         return Settled::Answer(refusal);
     }
     Settled::Answer(planned(call, &closure, kept, &cuts, &sources, findings))
+}
+
+/// A declaration the graph places inside a member's cut, after the member's signature line and
+/// outside its body, is not the member's: the measured extent ran past the member's own end
+/// (`declare function f(): void` with no `;`, measured to the end of the next function). A
+/// callee or handler with such an extent stays; the selection or a referrer refuses the plan.
+fn overreach(
+    call: &Call<'_>,
+    closure: &Closure,
+    declared: &BTreeMap<NodeIndex, Declared>,
+    sources: &Sources,
+) -> Option<Settled> {
+    let graph = call.walk.graph;
+    let mut keep = BTreeMap::new();
+    for (member, own) in declared {
+        let Some(foreign) = graph.nodes().iter().find(|node| {
+            is_declaration(&node.kind)
+                && graph
+                    .node_index(node.id.as_str())
+                    .is_some_and(|index| index != *member && !closure.set.contains(&index))
+                && located(node, sources).is_some_and(|(file, start, _)| {
+                    file == own.cut.file
+                        && own.signature_end <= start
+                        && start < own.cut.end
+                        && !own
+                            .body
+                            .is_some_and(|(open, close)| open <= start && start < close)
+                })
+        }) else {
+            continue;
+        };
+        let line = foreign.span.as_ref().map_or(0, |span| span.start.line);
+        let label = graph
+            .node_at(*member)
+            .map_or("", |node| node.label.as_str());
+        let reason = format!(
+            "the measured extent of `{label}` also covers `{}` at {}:{line}, which is not \
+             declared inside it, so its end is not proven",
+            foreign.label, own.cut.file
+        );
+        if matches!(
+            closure.roles.get(member).copied(),
+            Some("callee" | "handler")
+        ) {
+            keep.insert(*member, Keep::because(reason));
+            continue;
+        }
+        return Some(Settled::Answer(blocked(
+            graph,
+            call.scope,
+            call.label,
+            &format!("{reason}. Nothing was planned."),
+            &[],
+        )));
+    }
+    (!keep.is_empty()).then_some(Settled::Keep(keep))
+}
+
+/// The callees and handlers whose own cut, alone, leaves a file that does not parse. They stay,
+/// and the rest of the plan goes ahead without them.
+fn gate_culprits(
+    closure: &Closure,
+    declared: &BTreeMap<NodeIndex, Declared>,
+    sources: &Sources,
+) -> BTreeMap<NodeIndex, Keep> {
+    let mut found = BTreeMap::new();
+    for (member, own) in declared {
+        if !matches!(
+            closure.roles.get(member).copied(),
+            Some("callee" | "handler")
+        ) {
+            continue;
+        }
+        let file = own.cut.file.as_str();
+        let Some(text) = sources.text(file) else {
+            continue;
+        };
+        let Some(after) = extent::without(text, file, std::slice::from_ref(&own.cut)) else {
+            continue;
+        };
+        if let Some(message) = regression(file, text, &after) {
+            found.insert(
+                *member,
+                Keep::because(format!(
+                    "deleting it would leave {file} that does not parse ({message})"
+                )),
+            );
+        }
+    }
+    found
+}
+
+/// Why `after` no longer parses when `before` did: the apply gate's check, and a separator left
+/// without its item.
+fn regression(file: &str, before: &str, after: &str) -> Option<String> {
+    if let Some(found) = super::syntax_gate::regression(file, before, after) {
+        return Some(
+            found
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+    }
+    (extent::orphan_separators(file, after) > extent::orphan_separators(file, before))
+        .then(|| "a `,` is left with no item before it".to_owned())
 }
 
 /// Each member's cut, each declaration's proven extent, and the absorbed route sites.
@@ -1170,10 +1292,10 @@ fn gate(scope: Scope, label: &str, cuts: &[Cut], sources: &Sources) -> Option<Va
         let Some(after) = extent::without(text, file, cuts) else {
             return Some(super::stale_graph(file));
         };
-        if let Some(found) = super::syntax_gate::regression(file, text, &after) {
+        if let Some(message) = regression(file, text, &after) {
             regressions.push(json!({
                 "path": file,
-                "message": found.get("message").and_then(Value::as_str).unwrap_or_default(),
+                "message": message,
             }));
         }
     }
@@ -1662,4 +1784,56 @@ fn not_found(graph: &Graph, symbol: &str) -> Value {
     answer["truncated"] = Value::from(false);
     answer["candidates"] = Value::Array(routes);
     answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extent::{Cut, Declared, Sources};
+    use super::{Closure, gate_culprits};
+    use std::collections::BTreeMap;
+    use weavatrix_graph::NodeIndex;
+
+    fn member(text: &str, from: &str, through: &str) -> Declared {
+        let start = text.find(from).expect("start");
+        let end = text.find(through).expect("end") + through.len();
+        Declared {
+            cut: Cut {
+                file: "src/a.mjs".to_owned(),
+                start,
+                end,
+            },
+            leading: String::new(),
+            start,
+            signature_end: end,
+            body: None,
+            default_export: false,
+        }
+    }
+
+    #[test]
+    fn the_callee_whose_own_cut_breaks_the_file_is_the_one_kept() {
+        let text = "export const api = {\n  seed() {\n    return 1\n  },\n  other() {\n    return 2\n  },\n}\n";
+        let sources = Sources::with("src/a.mjs", text);
+        let mut closure = Closure::seed(NodeIndex::new(0));
+        closure.insert(NodeIndex::new(1), "callee");
+        closure.insert(NodeIndex::new(2), "callee");
+        closure.insert(NodeIndex::new(3), "referrer");
+        let declared = BTreeMap::from([
+            // `seed() {...}` without its comma leaves `{\n,\n  other()`.
+            (NodeIndex::new(1), member(text, "  seed", "1\n  }")),
+            (NodeIndex::new(2), member(text, "  other", "2\n  },\n")),
+            (NodeIndex::new(3), member(text, "  seed", "1\n  }")),
+        ]);
+        let culprits = gate_culprits(&closure, &declared, &sources);
+        assert_eq!(
+            culprits.keys().copied().collect::<Vec<_>>(),
+            vec![NodeIndex::new(1)],
+            "only a callee is kept, and only the one whose cut breaks the file"
+        );
+        let reason = culprits
+            .get(&NodeIndex::new(1))
+            .map(|keep| keep.reason.clone())
+            .unwrap_or_default();
+        assert!(reason.contains("does not parse"), "{reason}");
+    }
 }

@@ -15,11 +15,11 @@
 
 use super::{nth_line, paren_debt};
 use crate::coordinates::{slice_between, utf16_offset};
-use crate::declaration::{DeclarationRange, locate, removal_span};
+use crate::declaration::{DeclarationRange, body_range, locate, range_from, removal_span};
 use std::collections::BTreeMap;
 use std::path::Path;
 use weavatrix_graph::{SourcePosition, SourceSpan};
-use weavatrix_parse::{Language, TokenKind, tokenize};
+use weavatrix_parse::{Language, Token, TokenKind, tokenize};
 
 /// How many lines one route statement may span before only its first line is cut, which the
 /// syntax gate then judges.
@@ -48,6 +48,14 @@ pub(super) struct Declared {
     pub(super) cut: Cut,
     /// `source[leading..start]`: the attributes, decorators and docs that bind the declaration.
     pub(super) leading: String,
+    /// First byte of the declaration itself, after its leading trivia.
+    pub(super) start: usize,
+    /// One past the end of the line the declaration starts on.
+    pub(super) signature_end: usize,
+    /// The body's contents, when the declaration has a braced or indented body.
+    pub(super) body: Option<(usize, usize)>,
+    /// `export default function ...`: other modules may import it under any name.
+    pub(super) default_export: bool,
 }
 
 /// The files a plan reads, each read once.
@@ -68,6 +76,14 @@ impl Sources {
     pub(super) fn text(&self, file: &str) -> Option<&str> {
         self.texts.get(file).and_then(Option::as_deref)
     }
+
+    /// Sources already read, for a test that has no repository on disk.
+    #[cfg(test)]
+    pub(super) fn with(file: &str, text: &str) -> Self {
+        Self {
+            texts: BTreeMap::from([(file.to_owned(), Some(text.to_owned()))]),
+        }
+    }
 }
 
 /// The proven removal range of the declaration `name` the graph places at `span`.
@@ -83,15 +99,27 @@ pub(super) fn declaration(
     span: &SourceSpan,
 ) -> Result<Declared, String> {
     let line = span.start.line;
-    let Some(range) = locate(source, file, name, line) else {
+    let Some(mut range) = locate(source, file, name, line) else {
         return Err(format!(
             "no declaration of `{name}` was found at {file}:{line}, so its extent is not proven"
         ));
     };
+    if language_of(file) == Some(Language::Rust) {
+        let widened = rust_modifiers_start(source, range.start);
+        if widened < range.start {
+            range = range_from(source, file, widened);
+        }
+    }
     if !range.end_proven {
         return Err(format!(
             "the end of `{name}` at {file}:{line} is not proven; deleting it could leave its body \
              behind or remove the code after it"
+        ));
+    }
+    if let Some(escape) = header_escape(source, file, &range) {
+        return Err(format!(
+            "the end of `{name}` at {file}:{line} is not proven: line {escape} starts other code \
+             before its body, so the measured extent would take code that is not part of it"
         ));
     }
     let anchor = byte_at(source, span.start);
@@ -109,6 +137,9 @@ pub(super) fn declaration(
             "the removal range of `{name}` at {file}:{line} could not be proven"
         ));
     };
+    let head = source.get(range.start..range.end).unwrap_or_default();
+    let mut words = head.split_whitespace();
+    let default_export = words.next() == Some("export") && words.next() == Some("default");
     Ok(Declared {
         cut: Cut {
             file: file.to_owned(),
@@ -119,11 +150,215 @@ pub(super) fn declaration(
             .get(range.leading..range.start)
             .unwrap_or_default()
             .to_owned(),
+        start: range.start,
+        signature_end: source
+            .get(range.start..)
+            .and_then(|rest| rest.find('\n'))
+            .map_or(source.len(), |index| range.start + index + 1),
+        body: body_range(source, file, &range),
+        default_export,
     })
 }
 
+/// Rust qualifiers the parser's span leaves out: it starts `pub const unsafe fn seed` at `fn`.
+const RUST_QUALIFIERS: [&str; 7] = [
+    "pub", "const", "unsafe", "async", "extern", "default", "safe",
+];
+
+/// `start` widened back, on its own line, over Rust qualifiers: `pub`, `pub(crate)`,
+/// `pub(in path)`, `const`, `unsafe`, `async`, `default`, and `extern` with its ABI string.
+fn rust_modifiers_start(source: &str, start: usize) -> usize {
+    let tokens = tokenize(source, Language::Rust);
+    let Some(mut cursor) = tokens.iter().position(|token| token.start >= start) else {
+        return start;
+    };
+    let mut widened = start;
+    while let Some(previous) = before_on_line(&tokens, cursor) {
+        let token = &tokens[previous];
+        let text = token.text(source);
+        let reached = match token.kind {
+            TokenKind::Identifier if RUST_QUALIFIERS.contains(&text) => Some(previous),
+            // `extern "C"`: the ABI string only right after `extern`.
+            TokenKind::String => before_on_line(&tokens, previous)
+                .filter(|keyword| tokens[*keyword].text(source) == "extern"),
+            // `pub(crate)`, `pub(super)`, `pub(in path)`: no nested parentheses.
+            TokenKind::Punctuation if text == ")" => (0..previous)
+                .rev()
+                .take_while(|index| {
+                    tokens[*index].kind != TokenKind::Newline && tokens[*index].text(source) != ")"
+                })
+                .find(|index| tokens[*index].text(source) == "(")
+                .and_then(|open| before_on_line(&tokens, open))
+                .filter(|keyword| tokens[*keyword].text(source) == "pub"),
+            _ => None,
+        };
+        let Some(reached) = reached else {
+            break;
+        };
+        widened = tokens[reached].start;
+        cursor = reached;
+    }
+    widened
+}
+
+/// The token before `index` on the same line, past spaces.
+fn before_on_line(tokens: &[Token], index: usize) -> Option<usize> {
+    let mut cursor = index;
+    while cursor > 0 {
+        cursor -= 1;
+        match tokens[cursor].kind {
+            TokenKind::Whitespace => {}
+            TokenKind::Newline | TokenKind::Indent => return None,
+            _ => return Some(cursor),
+        }
+    }
+    None
+}
+
+/// Tokens that leave a JavaScript or TypeScript line open: the statement goes on. `!` is not
+/// one (`value!` ends a statement), nor is a postfix `++`/`--`.
+const OPEN_ENDS: [&str; 32] = [
+    "=",
+    ",",
+    ":",
+    "|",
+    "&",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    ".",
+    "?",
+    "(",
+    "[",
+    "{",
+    "<",
+    "^",
+    "extends",
+    "implements",
+    "as",
+    "satisfies",
+    "keyof",
+    "typeof",
+    "new",
+    "in",
+    "of",
+    "instanceof",
+    "await",
+    "yield",
+    "export",
+    "default",
+    "async",
+];
+
+/// Tokens that, starting a line, continue the statement above.
+const CONTINUATIONS: [&str; 24] = [
+    ".",
+    "?",
+    "=",
+    ":",
+    "|",
+    "&",
+    ",",
+    ")",
+    "]",
+    "}",
+    ">",
+    "{",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "^",
+    "extends",
+    "implements",
+    "as",
+    "satisfies",
+    "instanceof",
+    "in",
+];
+
+/// JavaScript and TypeScript end a statement at a line break. A bodyless member with no `;`
+/// (`abstract area(): number`, `declare function f(): void`, an overload signature) is
+/// measured to the next `;` or body brace — the next member's or the next function's. Between
+/// the declaration's start and its body, a line that ends a statement and a line that starts
+/// a new one, or a closer of a bracket opened before it, show the extent ran past its own end.
+/// Returns that line.
+fn header_escape(source: &str, file: &str, range: &DeclarationRange) -> Option<u32> {
+    let language = language_of(file)?;
+    if !matches!(language, Language::TypeScript | Language::JavaScript) {
+        return None;
+    }
+    let header_end = body_range(source, file, range)
+        .map_or(range.end, |(contents, _)| contents.saturating_sub(1));
+    let tokens = tokenize(source, language);
+    let code = tokens
+        .iter()
+        .filter(|token| token.start >= range.start && token.end <= header_end)
+        .filter(|token| {
+            !matches!(
+                token.kind,
+                TokenKind::Whitespace
+                    | TokenKind::Indent
+                    | TokenKind::LineComment
+                    | TokenKind::BlockComment
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut depth = 0_i32;
+    for (index, token) in code.iter().enumerate() {
+        let text = token.text(source);
+        match token.kind {
+            TokenKind::Newline if depth == 0 => {
+                let previous = code[..index]
+                    .iter()
+                    .rposition(|token| token.kind != TokenKind::Newline);
+                let next = code[index + 1..]
+                    .iter()
+                    .find(|token| token.kind != TokenKind::Newline);
+                if let (Some(previous), Some(next)) = (previous, next)
+                    && !open_end(source, &code, previous)
+                    && !CONTINUATIONS.contains(&next.text(source))
+                {
+                    return Some(next.line);
+                }
+            }
+            TokenKind::Punctuation if matches!(text, "(" | "[" | "{") => depth += 1,
+            TokenKind::Punctuation if matches!(text, ")" | "]" | "}") => {
+                depth -= 1;
+                if depth < 0 {
+                    return Some(token.line);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the line ends on a token that keeps the statement open. `>` does only as part of
+/// `=>`; after a type argument list (`Promise<number>`) it ends the statement.
+fn open_end(source: &str, code: &[&Token], index: usize) -> bool {
+    let text = code[index].text(source);
+    let glued = |wanted: &str| {
+        index.checked_sub(1).is_some_and(|before| {
+            code[before].end == code[index].start && code[before].text(source) == wanted
+        })
+    };
+    match text {
+        "=>" => true,
+        ">" => glued("="),
+        // `count++` / `count--` end the statement.
+        "+" | "-" => !glued(text),
+        _ => OPEN_ENDS.contains(&text),
+    }
+}
+
 /// The end of a declaration widened over what still belongs to it on its closing line: a `;`
-/// right after the brace (`};`) outside Python, and a trailing comment (`} // end`).
+/// or `,` right after the brace (`};`, an object-literal method's `},`) outside Python, and a
+/// trailing comment (`} // end`). A `;` or `,` followed by more code goes with its spaces.
 fn trailing_end(source: &str, file: &str, end: usize) -> usize {
     let Some(rest) = source.get(end..) else {
         return end;
@@ -139,8 +374,10 @@ fn trailing_end(source: &str, file: &str, end: usize) -> usize {
     let Some(language) = language_of(file) else {
         return end;
     };
-    let semicolon = usize::from(language != Language::Python && line.starts_with(';'));
-    let tail = &line[semicolon..];
+    let separator = usize::from(
+        language != Language::Python && (line.starts_with(';') || line.starts_with(',')),
+    );
+    let tail = &line[separator..];
     let tokens = tokenize(tail, language);
     let only_trivia = tokens.iter().all(|token| {
         matches!(
@@ -153,9 +390,10 @@ fn trailing_end(source: &str, file: &str, end: usize) -> usize {
         )
     });
     if !only_trivia {
-        return end;
+        let spaces = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+        return end + separator + if separator == 1 { spaces } else { 0 };
     }
-    end + semicolon + tail.trim_end().len()
+    end + separator + tail.trim_end().len()
 }
 
 /// The whole route statement the endpoint at `span` registers, as a cut over whole lines.
@@ -241,6 +479,23 @@ pub(super) fn without(text: &str, file: &str, cuts: &[Cut]) -> Option<String> {
     }
     kept.push_str(text.get(from..)?);
     Some(kept)
+}
+
+/// How many `,` in `file`'s program text follow an opening bracket or another `,` with only
+/// whitespace between: `{\n,\n  other() {` is what a cut leaves when it takes an object
+/// member without its separator. Strings and comments are not read. The bracket-balance
+/// floor passes such a file; JavaScript, TypeScript, Python and Rust reject it.
+pub(super) fn orphan_separators(file: &str, text: &str) -> usize {
+    let code = crate::lexical::code_only(file, text);
+    let mut previous = None;
+    let mut count = 0_usize;
+    for character in code.chars().filter(|character| !character.is_whitespace()) {
+        if character == ',' && matches!(previous, Some('{' | '(' | '[' | ',')) {
+            count += 1;
+        }
+        previous = Some(character);
+    }
+    count
 }
 
 /// The edit-plan coordinates of a cut: 1-based lines, 0-based UTF-16 characters, and the text.
@@ -450,8 +705,125 @@ fn closer_count(rest: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cut, merged, statement, trailing_end, without};
+    use super::{
+        Cut, declaration, header_escape, merged, orphan_separators, rust_modifiers_start,
+        statement, trailing_end, without,
+    };
+    use crate::declaration::locate;
     use weavatrix_graph::{SourcePosition, SourceSpan};
+
+    fn point(file: &str, line: u32, column: u32) -> SourceSpan {
+        SourceSpan::new(
+            file.to_owned(),
+            SourcePosition::new(line, column),
+            SourcePosition::new(line, column),
+        )
+    }
+
+    #[test]
+    fn rust_qualifiers_before_fn_belong_to_the_declaration() {
+        for (source, from) in [
+            ("pub const unsafe fn seed() {}\n", "pub"),
+            ("extern \"C\" fn seed() {}\n", "extern"),
+            ("pub(crate) async fn seed() {}\n", "pub"),
+            (
+                "pub(in crate::a) unsafe extern \"system\" fn seed() {}\n",
+                "pub",
+            ),
+        ] {
+            let start = source.find("fn seed").expect("fn");
+            assert_eq!(
+                rust_modifiers_start(source, start),
+                source.find(from).expect("from")
+            );
+        }
+        let source = "#[cfg(test)] fn seed() {}\n";
+        let start = source.find("fn seed").expect("fn");
+        assert_eq!(
+            rust_modifiers_start(source, start),
+            start,
+            "an attribute is trivia"
+        );
+    }
+
+    #[test]
+    fn a_const_unsafe_fn_is_cut_with_its_docs_and_qualifiers() {
+        let source = "/// cu\npub const unsafe fn seed() -> u32 {\n    1\n}\n\npub fn keep() {}\n";
+        let found =
+            declaration(source, "src/a.rs", "seed", &point("src/a.rs", 2, 21)).expect("proven");
+        assert_eq!(
+            &source[found.cut.start..found.cut.end],
+            "/// cu\npub const unsafe fn seed() -> u32 {\n    1\n}\n\n"
+        );
+        assert_eq!(found.leading, "/// cu\n");
+    }
+
+    #[test]
+    fn a_bodyless_typescript_member_without_a_semicolon_does_not_reach_the_next_member() {
+        let cases = [
+            (
+                "export abstract class Shape {\n  abstract area(): number\n  describe(): string {\n    return 'shape'\n  }\n}\n",
+                "area",
+                2,
+                Some(3),
+            ),
+            (
+                "export abstract class Shape {\n  abstract area(): Promise<number>\n}\nexport function f() {\n  return 1\n}\n",
+                "area",
+                2,
+                Some(3),
+            ),
+            (
+                "declare function legacy(): void\n\nexport function modern(): number {\n  return 1\n}\n",
+                "legacy",
+                1,
+                Some(3),
+            ),
+            (
+                "export class Widget\n  extends Base<\n    Props,\n    State\n  >\n  implements Shape {\n  render() {}\n}\n",
+                "Widget",
+                1,
+                None,
+            ),
+            (
+                "export function f(\n  a: number,\n): number\n{\n  return a\n}\n",
+                "f",
+                1,
+                None,
+            ),
+        ];
+        for (source, name, line, escape) in cases {
+            let range = locate(source, "src/a.ts", name, line).expect("located");
+            assert_eq!(
+                header_escape(source, "src/a.ts", &range),
+                escape,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_separator_after_the_closing_brace_goes_with_the_member() {
+        let source = "const api = {\n  seed() {\n    return 1\n  },\n  other() {},\n}\n";
+        let end = source.find("},").expect("brace") + 1;
+        assert_eq!(&source[end..trailing_end(source, "a.js", end)], ",");
+        let inline = "const api = { seed() { return 1 }, other() {} }\n";
+        let end = inline.find("},").expect("brace") + 1;
+        assert_eq!(&inline[end..trailing_end(inline, "a.js", end)], ", ");
+    }
+
+    #[test]
+    fn an_orphan_separator_is_counted_outside_strings_and_comments() {
+        assert_eq!(
+            orphan_separators("a.js", "const a = {\n,\n  b() {},\n}\n"),
+            1
+        );
+        assert_eq!(
+            orphan_separators("a.js", "f(a, b) // {,\nconst s = '(,'\n"),
+            0
+        );
+        assert_eq!(orphan_separators("a.js", "const a = [1,, 2]\n"), 1);
+    }
 
     fn cut(start: usize, end: usize) -> Cut {
         Cut {

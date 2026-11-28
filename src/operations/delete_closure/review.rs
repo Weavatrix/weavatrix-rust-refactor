@@ -8,33 +8,60 @@
 //! own cuts as the only explanation, and every file-level use edge is checked against the cuts.
 //!
 //! * The selection: an unexplained code or string occurrence makes the answer `UNPROVEN`; a
-//!   file-level use, or a program entry point, makes it `BLOCKED`.
+//!   file-level use, a use through the module surface (a default import, an alias that is
+//!   still used), a program entry point, or a declaration the language calls by role (a trait
+//!   impl method, a dunder, a constructor) makes it `BLOCKED`.
 //! * A callee or handler the walk took in: any of those keeps it, with the reason, and the walk
 //!   runs again without it — its own callees may now be used by it. A callee bound by a
-//!   framework attribute or decorator (`@pytest.fixture`, `#[no_mangle]`) is kept as well:
-//!   nothing calls it by name, and something still calls it.
-//! * A direct referrer `connected` deletes: an entry point blocks; its other uses are reported
-//!   with the plan, as its graph callers are.
+//!   framework attribute or decorator (`@pytest.fixture`, `#[no_mangle]`) is kept as well: the
+//!   framework may call it beyond the closure's own calls. A decorator that only wraps the
+//!   function (`@contextmanager`, `#[tracing::instrument]`) binds nothing.
+//! * A direct referrer `connected` deletes: an entry point or a by-role declaration blocks; its
+//!   other uses are reported with the plan, as its graph callers are.
 //!
-//! A comment that names a deleted symbol is never a use. It is reported for review.
+//! A code occurrence in a file of another language family is not a use: TypeScript cannot
+//! call a Python function by name, and the bindings that cross languages (`#[pyfunction]`,
+//! `#[wasm_bindgen]`, `#[no_mangle]`) are attributes the binding check reads. A string in
+//! another language still counts. A comment that names a deleted symbol is never a use. It
+//! is reported for review.
 
 use super::extent::{Cut, Declared, Sources, byte_at};
+use super::surface::{self, Modules, Use};
 use super::{Closure, Keep, Outsider, Scope, Walk, is_container, is_use, outsider};
 use crate::lexical::{Context, RepoOccurrence, repository_occurrences};
 use crate::operations::name_net::{Explained, NameNet, bare_name, binding};
 use blazingly_json::{Value, json};
 use std::collections::BTreeMap;
-use weavatrix_graph::NodeIndex;
+use std::path::Path;
+use weavatrix_graph::{Graph, NodeIndex};
 use weavatrix_rust::{NodeKind, RepositoryState};
 
-/// Every name's occurrences, scanned once per call however often the walk reruns.
+/// Decorators and attributes that wrap a function and register it nowhere.
+const WRAPPERS: [&str; 5] = [
+    "contextmanager",
+    "asynccontextmanager",
+    "instrument",
+    "wraps",
+    "retry",
+];
+
+/// Every name's occurrences, scanned once per call however often the walk reruns, and every
+/// module file's imports.
 #[derive(Default)]
 pub(super) struct Names {
     scanned: BTreeMap<String, (Vec<RepoOccurrence>, Vec<String>)>,
+    modules: Modules,
 }
 
 impl Names {
-    fn net(&mut self, state: &RepositoryState, name: &str, explained: &Explained) -> NameNet {
+    /// The occurrences of `name` the cuts do not explain, for a symbol declared in `declaring`.
+    fn net(
+        &mut self,
+        state: &RepositoryState,
+        name: &str,
+        explained: &Explained,
+        declaring: &str,
+    ) -> NameNet {
         let (found, unreadable) = self.scanned.entry(name.to_owned()).or_insert_with(|| {
             let (found, mut unreadable) = repository_occurrences(state, name);
             // A file the graph still lists but that is gone from disk holds no use. One that is
@@ -42,6 +69,7 @@ impl Names {
             unreadable.retain(|file| state.root().join(file).exists());
             (found, unreadable)
         });
+        let home = family(declaring);
         let mut net = NameNet {
             unreadable: unreadable.clone(),
             ..NameNet::default()
@@ -51,12 +79,32 @@ impl Names {
                 continue;
             }
             if occurrence.occurrence.context.is_code() {
-                net.unexplained.push(occurrence.clone());
+                let foreign = home
+                    .zip(family(&occurrence.file))
+                    .is_some_and(|(home, there)| home != there);
+                if !foreign {
+                    net.unexplained.push(occurrence.clone());
+                }
             } else {
                 net.text.push(occurrence.clone());
             }
         }
         net
+    }
+}
+
+/// The language family whose code can name a declaration of `path` without a binding, or
+/// `None` when that is not known (HTML, templates, configuration).
+fn family(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "rs" => Some("rust"),
+        "py" | "pyi" | "pyw" => Some("python"),
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => Some("javascript"),
+        _ => None,
     }
 }
 
@@ -89,9 +137,16 @@ pub(super) struct Plan<'a> {
 /// One member's evidence.
 struct Evidence {
     name: String,
+    /// Any binding the leading trivia carries, wrappers included, for the reviewer's notes.
     binding: Option<String>,
+    /// A binding that registers it with a framework: something beyond the closure calls it.
+    registers: Option<String>,
     entry: bool,
+    /// Why the language calls it by role: a trait impl method, a dunder, a constructor.
+    implicit: Option<String>,
     file_uses: Vec<Outsider>,
+    /// Uses through the module surface the name net cannot see, with their sites.
+    surface: Vec<Use>,
     net: NameNet,
 }
 
@@ -152,19 +207,120 @@ fn evidence(
     if name.is_empty() {
         return None;
     }
-    let leading = plan
-        .declared
-        .get(&member)
-        .map_or("", |declared| declared.leading.as_str());
+    let file = node.span.as_ref()?.file.clone();
+    let declared = plan.declared.get(&member);
+    let leading = declared.map_or("", |declared| declared.leading.as_str());
     let found = binding(&name, leading);
+    let registers = registering(&name, leading, found.clone());
     let entry = name == "main" || name == "__main__";
+    let implicit = declared.and_then(|declared| {
+        let source = plan.sources.text(&file)?;
+        super::implicit::implicit(&file, source, &name, declared.start)
+    });
+    let surface = declared
+        .filter(|_| surface::is_module_file(&file))
+        .map(|declared| surface_uses(plan, names, &name, &file, declared, explained))
+        .unwrap_or_default();
     Some(Evidence {
         binding: found,
+        registers,
         entry,
+        implicit,
         file_uses: file_uses(plan, member),
-        net: names.net(plan.state, &name, explained),
+        surface,
+        net: names.net(plan.state, &name, explained, &file),
         name,
     })
+}
+
+/// A JavaScript or TypeScript declaration's uses the name net cannot see: imports of its
+/// module's default export, and aliases (`import { name as other }`,
+/// `export { name as other } from`) whose own name is still used outside the plan's cuts.
+fn surface_uses(
+    plan: &Plan<'_>,
+    names: &mut Names,
+    name: &str,
+    file: &str,
+    declared: &Declared,
+    explained: &Explained,
+) -> Vec<Use> {
+    let mut found = Vec::new();
+    if declared.default_export {
+        found.extend(surface::default_imports(
+            &mut names.modules,
+            plan.state,
+            file,
+        ));
+    }
+    for alias in surface::aliases(&mut names.modules, plan.state, file, name) {
+        if alias.local == "default" {
+            found.push(Use {
+                reason: format!(
+                    "{} re-exports `{name}` as its own default export",
+                    alias.file
+                ),
+                file: alias.file,
+                line: alias.line,
+            });
+            continue;
+        }
+        let net = names.net(plan.state, &alias.local, explained, file);
+        if blocks(&net) {
+            found.push(Use {
+                reason: format!(
+                    "{}:{} imports or re-exports `{name}` as `{}`, and {}",
+                    alias.file,
+                    alias.line,
+                    alias.local,
+                    net.summary(&alias.local)
+                ),
+                file: alias.file,
+                line: alias.line,
+            });
+        }
+    }
+    found
+}
+
+/// Surface uses as outsider rows, against the importing file's node.
+fn surface_outsiders(graph: &Graph, uses: &[Use]) -> Vec<Outsider> {
+    uses.iter()
+        .filter_map(|found| {
+            let source = graph.nodes().iter().find_map(|node| {
+                (node.kind == NodeKind::File && node.label.replace('\\', "/") == found.file)
+                    .then(|| graph.node_index(node.id.as_str()))
+                    .flatten()
+            })?;
+            Some(Outsider {
+                source,
+                relation: "imports".to_owned(),
+                file: Some(found.file.clone()),
+                line: Some(found.line),
+            })
+        })
+        .collect()
+}
+
+/// The binding that registers a declaration, ignoring decorators and attributes that only wrap
+/// it (`@contextmanager`, `#[tracing::instrument]`).
+fn registering(name: &str, leading: &str, found: Option<String>) -> Option<String> {
+    found?;
+    let kept = leading
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            let path = line
+                .strip_prefix("#[")
+                .or_else(|| line.strip_prefix('@'))
+                .map(|rest| rest.split(['(', ']', ' ', '=']).next().unwrap_or_default());
+            !path.is_some_and(|path| {
+                let tail = path.rsplit(['.', ':']).next().unwrap_or(path);
+                WRAPPERS.contains(&tail)
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    binding(name, &kept)
 }
 
 /// Use edges from a file or module — module-level code, an anonymous callback — whose site the
@@ -242,6 +398,33 @@ fn seed(plan: &Plan<'_>, evidence: &Evidence, findings: &mut Findings) {
         ));
         return;
     }
+    if let Some(reason) = evidence.implicit.as_deref() {
+        findings.refusal = Some(super::blocked(
+            plan.walk.graph,
+            plan.scope,
+            plan.label,
+            &format!(
+                "{reason}; deleting it breaks or silently changes that contract. Nothing was \
+                 planned."
+            ),
+            &[],
+        ));
+        return;
+    }
+    if let Some(first) = evidence.surface.first() {
+        findings.refusal = Some(super::blocked(
+            plan.walk.graph,
+            plan.scope,
+            plan.label,
+            &format!(
+                "another module still uses this selection under another name ({}); nothing was \
+                 planned",
+                first.reason
+            ),
+            &surface_outsiders(plan.walk.graph, &evidence.surface),
+        ));
+        return;
+    }
     if !evidence.file_uses.is_empty() {
         findings.refusal = Some(super::blocked(
             plan.walk.graph,
@@ -300,8 +483,24 @@ fn referrer(plan: &Plan<'_>, member: NodeIndex, evidence: Evidence, findings: &m
         ));
         return;
     }
+    if let Some(reason) = evidence.implicit.as_deref() {
+        findings.refusal = Some(super::blocked(
+            plan.walk.graph,
+            plan.scope,
+            plan.label,
+            &format!(
+                "a direct referrer is called by role ({reason}); deleting it breaks or silently \
+                 changes that contract. Nothing was planned."
+            ),
+            &[outsider_of(plan, member)],
+        ));
+        return;
+    }
     bound(&evidence, "referrer", findings);
     findings.affected.extend(evidence.file_uses);
+    findings
+        .affected
+        .extend(surface_outsiders(plan.walk.graph, &evidence.surface));
     if !evidence.net.is_clear() {
         findings
             .notes
@@ -313,9 +512,16 @@ fn referrer(plan: &Plan<'_>, member: NodeIndex, evidence: Evidence, findings: &m
 fn taken_in(member: NodeIndex, role: &str, evidence: Evidence, findings: &mut Findings) {
     let reason = if evidence.entry {
         Some(format!("`{}` is a program entry point", evidence.name))
-    } else if let Some(bound) = evidence.binding.filter(|_| role == "callee") {
+    } else if let Some(implicit) = evidence.implicit {
+        Some(implicit)
+    } else if let Some(bound) = evidence.registers.filter(|_| role == "callee") {
         Some(format!(
-            "{bound}; nothing calls it by name, but it is still called"
+            "{bound}; the framework may call it beyond the closure's own calls"
+        ))
+    } else if let Some(first) = evidence.surface.first() {
+        Some(format!(
+            "another module uses it under another name ({})",
+            first.reason
         ))
     } else if let Some(first) = evidence.file_uses.first() {
         Some(format!(
