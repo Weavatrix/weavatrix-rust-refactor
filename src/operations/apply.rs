@@ -475,7 +475,7 @@ fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan) -> Value {
             return refusal;
         }
     };
-    match tree.apply_plan_retained(&operations, UndoRetention::default()) {
+    match apply_retained_evicting(root, tree, &operations) {
         Ok(report) => {
             let undo_id = report.undo_id().to_string();
             super::journal::note_apply(root, &undo_id, &created);
@@ -510,6 +510,60 @@ fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan) -> Value {
             failure(&error)
         }
     }
+}
+
+/// Commits with a retained undo, evicting the oldest retained apply while the store is full.
+///
+/// `weavatrix-worktree` refuses a retained commit once its undo store holds its receipt or byte
+/// budget, and it does so at commit time, after a preview already said the plan was fine. Only
+/// the newest applies can be rolled back, newest first, so the oldest receipt (by this crate's
+/// journal) is discarded to make room. The refusal is raised before any target changes, which is
+/// what makes the retry safe; when nothing can be evicted the refusal stands.
+fn apply_retained_evicting(
+    root: &Path,
+    tree: &Worktree,
+    operations: &WorktreePlan,
+) -> Result<weavatrix_worktree::RetainedApplyReport, WorktreeError> {
+    let retention = UndoRetention::default();
+    let mut attempts = retention.max_receipts().saturating_add(1);
+    loop {
+        match tree.apply_plan_retained(operations, retention) {
+            Err(error)
+                if error.code() == WorktreeErrorCode::UndoStoreFull
+                    && attempts > 0
+                    && evict_oldest_undo(root, tree) =>
+            {
+                attempts -= 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Discards the oldest retained undo that the journal can date. A receipt the journal does not
+/// name has no known age, so it is never chosen.
+fn evict_oldest_undo(root: &Path, tree: &Worktree) -> bool {
+    let Ok(receipts) = tree.undo_receipts() else {
+        return false;
+    };
+    let ids = receipts
+        .iter()
+        .map(|receipt| receipt.id().to_string())
+        .collect::<Vec<_>>();
+    let Some(oldest) = super::journal::oldest_undo(root, &ids) else {
+        return false;
+    };
+    let Some(receipt) = receipts
+        .iter()
+        .find(|receipt| receipt.id().to_string() == oldest)
+    else {
+        return false;
+    };
+    if tree.discard_undo(receipt.id()).is_err() {
+        return false;
+    }
+    super::journal::forget_undo(root, &oldest);
+    true
 }
 
 fn preview_plan(tree: &Worktree, plan: &EditPlan) -> Result<(Vec<Value>, usize), PreviewError> {

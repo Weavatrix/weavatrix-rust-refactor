@@ -100,7 +100,7 @@ fn a_rust_signature_change_is_planned() {
         .call(
             engine.state(),
             "change_signature",
-            &json!({"symbol": id, "operation": {"kind": "add_parameter", "name": "extra"}}),
+            &json!({"symbol": id, "operation": {"kind": "add_parameter", "name": "extra", "type": "u32"}}),
         )
         .expect("tool");
     expect_status(&answer, "PLANNED");
