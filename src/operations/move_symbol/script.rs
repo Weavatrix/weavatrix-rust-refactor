@@ -22,6 +22,7 @@ use weavatrix_parse::{Declaration, Facts};
 /// Plans the move, or refuses it with the status that says why.
 pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
     let blocked = |reason: String| request.refuse("BLOCKED", reason, Vec::new());
+    let first_typed = check_dialects(request)?;
     let source_code = code_only(request.from, request.source);
     if common_js(&source_code)
         || request
@@ -98,7 +99,38 @@ pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
         &mut planned,
     );
     classify(request, &retargets, &mut planned);
+    if let Some(doubt) = first_typed {
+        planned.uncertain.push(doubt);
+    }
     Ok(planned)
+}
+
+/// Refuses a move whose code the destination's dialect cannot parse: TypeScript annotations in
+/// a JavaScript file, JSX outside a JSX file, a `.ts` generic arrow or `<T>value` cast in a
+/// `.tsx` file. JavaScript moved into TypeScript parses, but is type-checked there for the
+/// first time: the doubt that returns keeps the plan `PARTIAL`.
+fn check_dialects(request: &Request<'_>) -> Result<Option<Value>, Value> {
+    let (from, to) = (dialect(request.from), dialect(request.to));
+    match (from, to) {
+        _ if from == to || (from, to) == ("js", "jsx") => Ok(None),
+        ("js", "ts" | "tsx") | ("jsx", "tsx") => Ok(Some(json!({
+            "file": request.to,
+            "reason": format!(
+                "JavaScript moved into {} is type-checked as TypeScript there for the first time \
+                 (noImplicitAny and friends); build the project after applying",
+                request.to
+            ),
+        }))),
+        _ => Err(request.refuse(
+            "NOT_SUPPORTED",
+            format!(
+                "{} is {from} and {} is {to}: the moved code would not parse there (type \
+                 annotations, JSX or generic-arrow syntax the destination does not accept)",
+                request.from, request.to
+            ),
+            Vec::new(),
+        )),
+    }
 }
 
 /// Whether `code` (strings and comments blanked) uses `require`, `module.exports` or `exports.`.
@@ -118,11 +150,209 @@ fn common_js(code: &str) -> bool {
     })
 }
 
-/// Declarations at module top level: no enclosing declaration and no enclosing bracket.
+/// Declarations at module top level: no enclosing bracket, and no enclosing declaration.
+///
+/// The extractor can name an owner whose extent does not contain the declaration (a function
+/// after an expression-bodied arrow, `const twice = (x) => x * 2;`, is "owned" by `twice`), so
+/// an owner counts only when its extent holds the declaration.
 fn top_level<'f>(facts: &'f Facts, code: &'f str) -> impl Iterator<Item = &'f Declaration> {
     facts.declarations.iter().filter(move |declaration| {
-        declaration.owner.is_none() && depth(code, declaration.span.start) == 0
+        let start = declaration.span.start;
+        let owned = declaration.owner.as_ref().is_some_and(|owner| {
+            facts.declarations.iter().any(|other| {
+                other.name == *owner && other.extent.start <= start && start < other.extent.end
+            })
+        });
+        !owned && depth(code, start) == 0
     })
+}
+
+/// A name a top-level destructuring declaration binds: `const { a, b: c } = ..`,
+/// `export const [x, y] = ..`. The extractor does not report these.
+struct Destructured {
+    name: String,
+    /// Where the declaring keyword starts.
+    start: usize,
+    exported: bool,
+}
+
+/// Every name bound by a top-level destructuring `const`/`let`/`var` of `code` (strings and
+/// comments blanked).
+fn destructured(code: &str) -> Vec<Destructured> {
+    let words = text::words(code);
+    let mut found = Vec::new();
+    for (index, (offset, word)) in words.iter().enumerate() {
+        if !matches!(*word, "const" | "let" | "var") || depth(code, *offset) != 0 {
+            continue;
+        }
+        let rest = code.get(offset + word.len()..).unwrap_or_default();
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with(['{', '[']) {
+            continue;
+        }
+        let open = offset + word.len() + (rest.len() - trimmed.len());
+        let Some(close) = closing_bracket(code, open) else {
+            continue;
+        };
+        let exported = index
+            .checked_sub(1)
+            .and_then(|previous| words.get(previous))
+            .is_some_and(|(at, previous)| {
+                *previous == "export"
+                    && code
+                        .get(at + previous.len()..*offset)
+                        .is_some_and(|gap| gap.trim().is_empty())
+            });
+        let mut names = Vec::new();
+        pattern_names(code.get(open..=close).unwrap_or_default(), &mut names);
+        found.extend(names.into_iter().map(|name| Destructured {
+            name,
+            start: *offset,
+            exported,
+        }));
+    }
+    found
+}
+
+/// The index of the bracket closing the one at `open` (only `()`, `[]` and `{}` count).
+fn closing_bracket(code: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_i64;
+    for (index, character) in code.get(open..)?.char_indices() {
+        match character {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits on commas outside `()`, `[]` and `{}`.
+fn split_commas(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_i64;
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text.get(start..index).unwrap_or_default());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text.get(start..).unwrap_or_default());
+    parts
+}
+
+/// `text` up to its first `separator` outside brackets (`=` that is not `==`/`=>`, or `:`).
+fn before_top_level(text: &str, separator: char) -> (&str, Option<&str>) {
+    let mut depth = 0_i64;
+    let bytes = text.as_bytes();
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            found if found == separator && depth == 0 => {
+                let next = bytes.get(index + 1).copied();
+                if separator == '=' && matches!(next, Some(b'=' | b'>')) {
+                    continue;
+                }
+                return (text.get(..index).unwrap_or_default(), text.get(index + 1..));
+            }
+            _ => {}
+        }
+    }
+    (text, None)
+}
+
+/// The names an object or array binding pattern (brackets included) binds.
+fn pattern_names(pattern: &str, into: &mut Vec<String>) {
+    let object = pattern.starts_with('{');
+    let inner = pattern
+        .get(1..pattern.len().saturating_sub(1))
+        .unwrap_or_default();
+    for part in split_commas(inner) {
+        let part = part.trim();
+        let part = part.strip_prefix("...").unwrap_or(part).trim();
+        let (target, _) = before_top_level(part, '=');
+        let target = if object {
+            match before_top_level(target, ':') {
+                (_, Some(value)) => value,
+                (key, None) => key,
+            }
+        } else {
+            target
+        }
+        .trim();
+        if target.starts_with(['{', '[']) {
+            pattern_names(target, into);
+        } else if !target.is_empty()
+            && target.chars().all(|character| {
+                character == '_' || character == '$' || character.is_alphanumeric()
+            })
+        {
+            into.push(target.to_owned());
+        }
+    }
+}
+
+/// The assignment operators of JavaScript.
+const ASSIGNMENTS: [&str; 16] = [
+    "=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=",
+    "??=",
+];
+
+/// Whether `code` assigns to the free name `name` (`name = `, `name += `, `name++`, `++name`),
+/// a declaration of a local of that name aside.
+fn assigns(code: &str, name: &str) -> bool {
+    text::words(code).into_iter().any(|(offset, word)| {
+        if word != name || text::before(code, offset) == Before::Member {
+            return false;
+        }
+        let head = code.get(..offset).unwrap_or_default().trim_end();
+        let rest = code
+            .get(offset + word.len()..)
+            .unwrap_or_default()
+            .trim_start();
+        if head.ends_with("++")
+            || head.ends_with("--")
+            || rest.starts_with("++")
+            || rest.starts_with("--")
+        {
+            return true;
+        }
+        let declared = text::words(head).last().is_some_and(|(at, last)| {
+            at + last.len() == head.len() && matches!(*last, "let" | "const" | "var")
+        });
+        !declared
+            && ASSIGNMENTS.iter().any(|operator| {
+                rest.strip_prefix(operator)
+                    .is_some_and(|after| !after.starts_with(['=', '>']))
+            })
+    })
+}
+
+/// The ES dialect of a script path: `js` (also `mjs`), `jsx`, `ts` (also `mts`) or `tsx`.
+fn dialect(path: &str) -> &'static str {
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "ts" | "mts" => "ts",
+        "tsx" => "tsx",
+        "jsx" => "jsx",
+        _ => "js",
+    }
 }
 
 fn depth(code: &str, offset: usize) -> i64 {
@@ -234,26 +464,49 @@ impl Moving {
         let clause = clause_exports(&source_code);
         let mut blocked = Vec::new();
         let mut wanted: Vec<(String, String, String, String)> = Vec::new();
-        for sibling in top_level(facts, &source_code) {
-            let inside = sibling.span.start >= self.cut.0 && sibling.span.start < self.cut.1;
-            if inside || sibling.name == request.name || !used.contains(&sibling.name) {
+        let declared = top_level(facts, &source_code)
+            .map(|sibling| {
+                let default = request
+                    .source
+                    .get(sibling.span.start..)
+                    .is_some_and(|rest| rest.starts_with("export default"));
+                (
+                    sibling.name.clone(),
+                    sibling.span.start,
+                    sibling.exported && !default,
+                )
+            })
+            .chain(
+                destructured(&source_code)
+                    .into_iter()
+                    .map(|found| (found.name, found.start, found.exported)),
+            )
+            .collect::<Vec<_>>();
+        for (name, start, exported) in declared {
+            let inside = start >= self.cut.0 && start < self.cut.1;
+            if inside || name == request.name || !used.contains(&name) {
                 continue;
             }
-            let default = request
-                .source
-                .get(sibling.span.start..)
-                .is_some_and(|rest| rest.starts_with("export default"));
-            if (sibling.exported || clause.contains(&sibling.name)) && !default {
+            if assigns(&self.code, &name) {
+                blocked.push(json!({
+                    "name": name,
+                    "reason": format!(
+                        "the moved code assigns to `{name}`, a top-level binding of {}; imported \
+                         into {} it would be read-only (TypeError at the assignment)",
+                        request.from, request.to
+                    ),
+                }));
+            } else if exported || clause.contains(&name) {
                 wanted.push((
-                    sibling.name.clone(),
-                    sibling.name.clone(),
+                    name.clone(),
+                    name,
                     request.from.to_owned(),
                     destination.style.specifier(request.to, request.from),
                 ));
             } else {
                 blocked.push(json!({
-                    "name": sibling.name,
-                    "reason": format!("`{}` is not exported by {}; the moved code calls it", sibling.name, request.from),
+                    "name": name,
+                    "reason": format!("`{name}` is not exported by {}; the moved code uses it", request.from),
                 }));
             }
         }
@@ -324,12 +577,16 @@ impl Destination {
             )
         })?;
         let code = code_only(request.to, text);
-        if let Some(clash) = top_level(&facts, &code).find(|found| found.name == request.name) {
+        let declares = top_level(&facts, &code).any(|found| found.name == request.name)
+            || destructured(&code)
+                .iter()
+                .any(|found| found.name == request.name);
+        if declares {
             return Err(request.refuse(
                 "CONFLICT",
                 format!(
                     "{} already declares `{}`; a second declaration is a SyntaxError",
-                    request.to, clash.name
+                    request.to, request.name
                 ),
                 vec![json!({"file": request.to, "name": request.name})],
             ));
@@ -370,6 +627,9 @@ impl Destination {
             let code = code_only(request.to, text);
             for declared in top_level(facts, &code) {
                 bound.insert(declared.name.clone(), (String::new(), String::new()));
+            }
+            for declared in destructured(&code) {
+                bound.insert(declared.name, (String::new(), String::new()));
             }
             for import in &facts.imports {
                 let target = move_imports::resolve_script(request.to, &import.specifier)
@@ -607,6 +867,14 @@ fn import_insertion(
         };
         return (at, format!("{gap}{block}"));
     }
+    // Every import goes: the lines take the place of the first one, whose blank line stays.
+    if let Some(first) = imports
+        .iter()
+        .map(|import| text::line_start(text, import.span.start))
+        .min()
+    {
+        return (first, block);
+    }
     let at = if text.starts_with("#!") {
         text::line_end(text, 0)
     } else {
@@ -716,4 +984,54 @@ fn explained_in(
         })
         .copied()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{assigns, destructured, dialect};
+
+    #[test]
+    fn destructuring_declarations_bind_their_pattern_names() {
+        let code = "export const { a, b: c, d = 1, e: { f }, ...rest } = x;\nconst [g, , h = [1], ...i] = y;\nfunction k() { const { local } = z; }\n";
+        let found = destructured(code);
+        let names = found
+            .iter()
+            .map(|binding| binding.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["a", "c", "d", "f", "rest", "g", "h", "i"]);
+        assert!(found.iter().take(5).all(|binding| binding.exported));
+        assert!(found.iter().skip(5).all(|binding| !binding.exported));
+    }
+
+    #[test]
+    fn assignments_are_told_from_reads_and_declarations() {
+        for written in [
+            "counter = 1",
+            "counter += 1",
+            "counter++",
+            "--counter",
+            "counter ??= 2",
+        ] {
+            assert!(assigns(written, "counter"), "{written}");
+        }
+        for read in [
+            "counter == 1",
+            "counter === 1",
+            "x = counter",
+            "let counter = 1",
+            "obj.counter = 1",
+            "counter => counter",
+            "counter >= 1",
+        ] {
+            assert!(!assigns(read, "counter"), "{read}");
+        }
+    }
+
+    #[test]
+    fn dialects_follow_the_extension() {
+        assert_eq!(dialect("a.mjs"), "js");
+        assert_eq!(dialect("a.mts"), "ts");
+        assert_eq!(dialect("a.tsx"), "tsx");
+        assert_eq!(dialect("a.jsx"), "jsx");
+    }
 }

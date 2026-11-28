@@ -18,9 +18,11 @@
 //! uses; a plan whose result would not parse is refused here rather than at preview.
 
 mod rust;
+mod rust_globs;
 mod rust_items;
 mod rust_modules;
 mod rust_needs;
+mod rust_private;
 mod rust_refs;
 mod script;
 mod target;

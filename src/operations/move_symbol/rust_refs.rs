@@ -8,11 +8,15 @@
 //! * a `use` that imports the item from its old module is rewritten to the new path when the new
 //!   module is reachable from there (at the destination it is removed: the item is local now);
 //! * an occurrence after `.` is a field or a method, never a free item;
-//! * a path (`a::name`), a `use` the plan did not rewrite, a glob of the old module, or anything
-//!   in the old file keeps naming the old path — and the plan keeps that path resolving with a
-//!   re-export there, at the item's own visibility;
-//! * a bare name in a file that does not import the old module is not this item: a Rust name in
-//!   another module only resolves through an import.
+//! * a path (`a::name`), a `use` the plan did not rewrite, a glob of the old module (directly or
+//!   through a chain of globs, see [`super::rust_globs`]), or anything in the old file keeps
+//!   naming the old path — and the plan keeps that path resolving with a re-export there, at the
+//!   item's own visibility;
+//! * a bare name in a file that neither imports the old module nor draws on it through globs is
+//!   not this item: a Rust name in another module only resolves through an import. If that file
+//!   glob-imports the destination, the moved item joins what the name could mean there: a second
+//!   glob that supplies it makes the move a `CONFLICT` (E0659), anything else leaves it
+//!   `PARTIAL`.
 //!
 //! Each occurrence accounted for is handed to [`NameNet`](crate::operations::name_net::NameNet)
 //! as explained; whatever is left (a file that does not parse, one that cannot be read) keeps the
@@ -20,6 +24,7 @@
 
 use super::Request;
 use super::rust::Layout;
+use super::rust_globs::Globs;
 use super::rust_items::{Leaf, RustFile, Tree, Use};
 use super::rust_modules::{self, Files};
 use super::text::{self, Before, Edits};
@@ -40,6 +45,8 @@ pub(super) struct References {
     /// `use` items the destination loses entirely, so nothing is inserted inside them.
     pub(super) removed_at_destination: Vec<(usize, usize)>,
     pub(super) uncertain: Vec<Value>,
+    /// Files where the moved name would become ambiguous, each `{file, reason}`.
+    pub(super) conflicts: Vec<Value>,
 }
 
 /// What a file's `use` items do with the moved item.
@@ -51,10 +58,20 @@ struct FileUses {
     unrewritten: bool,
 }
 
+/// Which modules see the old and the new place of the item through globs.
+struct GlobReach<'g> {
+    globs: &'g Globs,
+    /// Modules that see the old module's items, the old module included.
+    old: BTreeSet<Vec<String>>,
+    /// Modules that see the destination's items, the destination included.
+    new: BTreeSet<Vec<String>>,
+}
+
 /// Scans every occurrence of the moved name and plans the `use` rewrites into `edits`.
 pub(super) fn scan(
     request: &Request<'_>,
     layout: &Layout,
+    globs: &Globs,
     files: &mut Files<'_>,
     cuts: &[(usize, usize)],
     private_members: bool,
@@ -70,9 +87,15 @@ pub(super) fn scan(
                 .push(occurrence.occurrence);
         }
     }
+    let reach = GlobReach {
+        globs,
+        old: globs.closure(&layout.from.path),
+        new: globs.closure(&layout.to.path),
+    };
     let mut scanner = Scanner {
         request,
         layout,
+        reach,
         private_members,
         edits,
         references: References::default(),
@@ -98,6 +121,7 @@ pub(super) fn scan(
 struct Scanner<'s, 'r> {
     request: &'s Request<'r>,
     layout: &'s Layout,
+    reach: GlobReach<'s>,
     private_members: bool,
     edits: &'s mut Edits,
     references: References,
@@ -135,10 +159,8 @@ impl Scanner<'_, '_> {
                 .push(format!("{file}: does not parse"));
             return;
         };
-        let module = rust_modules::locate(file)
-            .filter(|(prefix, _)| *prefix == self.layout.prefix)
-            .map(|(_, module)| module);
-        let uses = match &module {
+        let module = self.layout.module_of(files, file);
+        let mut uses = match &module {
             Some(module) => self.rewrite_uses(file, &source, &parsed, module),
             // Another crate names the item through this crate's name; only the old path serves it.
             None => FileUses {
@@ -146,6 +168,10 @@ impl Scanner<'_, '_> {
                 unrewritten: true,
             },
         };
+        let targets = self.reach.globs.targets_in(file);
+        let fed_old = targets.iter().any(|target| self.reach.old.contains(target));
+        // A caller that reaches the item through a chain of globs keeps naming the old module.
+        uses.unrewritten |= fed_old;
         if self.private_members
             && module
                 .as_ref()
@@ -162,12 +188,83 @@ impl Scanner<'_, '_> {
                 ),
             }));
         }
-        self.classify(file, &source, occurrences, &uses);
+        let bare = self.classify(file, &source, occurrences, &uses);
+        let fed_new = targets.iter().any(|target| self.reach.new.contains(target));
+        if bare && fed_new && !fed_old && file != self.request.from && file != self.request.to {
+            self.glob_clash(files, file, &parsed, &targets);
+        }
     }
 
-    fn classify(&mut self, file: &str, source: &str, occurrences: &[Occurrence], uses: &FileUses) {
+    /// A file that names the moved item's name bare, does not bind it itself, and glob-imports
+    /// the destination: after the move the destination's glob supplies the name too.
+    fn glob_clash(
+        &mut self,
+        files: &mut Files<'_>,
+        file: &str,
+        parsed: &RustFile,
+        targets: &[Vec<String>],
+    ) {
+        let name = self.request.name;
+        let binds = parsed
+            .items
+            .iter()
+            .any(|item| item.name.as_deref() == Some(name))
+            || parsed.uses.iter().any(|written| {
+                written
+                    .tree
+                    .leaves()
+                    .iter()
+                    .any(|leaf| leaf.binding() == Some(name))
+            });
+        if binds {
+            return;
+        }
+        let mut ours = self.layout.from.path.clone();
+        ours.push(name.to_owned());
+        let others = targets
+            .iter()
+            .filter(|target| !self.reach.new.contains(*target))
+            .filter(|target| {
+                self.reach
+                    .globs
+                    .supplies_other(files, self.layout, target, name, &ours)
+            })
+            .map(|target| rust_modules::rust_path(target))
+            .collect::<Vec<_>>();
+        if others.is_empty() {
+            self.references.uncertain.push(json!({
+                "file": file,
+                "reason": format!(
+                    "this file names `{name}` and glob-imports {}; after the move that glob \
+                     supplies `{name}` too, which changes what the name means here unless it is a \
+                     local",
+                    self.layout.to.rust_path()
+                ),
+            }));
+        } else {
+            self.references.conflicts.push(json!({
+                "file": file,
+                "reason": format!(
+                    "this file glob-imports {} and {}, which already supplies `{name}`; after the \
+                     move the name would be ambiguous (E0659)",
+                    self.layout.to.rust_path(),
+                    others.join(", ")
+                ),
+            }));
+        }
+    }
+
+    /// Accounts for each occurrence; whether any is a bare name outside a `use`.
+    fn classify(
+        &mut self,
+        file: &str,
+        source: &str,
+        occurrences: &[Occurrence],
+        uses: &FileUses,
+    ) -> bool {
         let code = crate::lexical::code_only(file, source);
         let statements = text::use_statements(&code);
+        let mut bare = false;
         for occurrence in occurrences {
             self.references
                 .explained
@@ -184,7 +281,9 @@ impl Scanner<'_, '_> {
                 Before::Member => false,
                 Before::Path => true,
                 Before::Other => {
-                    inside(&statements) || (file != self.request.to && uses.unrewritten)
+                    let statement = inside(&statements);
+                    bare |= !statement;
+                    statement || (file != self.request.to && uses.unrewritten)
                 }
             };
             if keeps {
@@ -193,6 +292,7 @@ impl Scanner<'_, '_> {
                     .push(format!("{file}:{}", occurrence.line));
             }
         }
+        bare
     }
 
     /// Rewrites each `use` in `file` that imports the moved item from its old module.
@@ -238,7 +338,16 @@ impl Scanner<'_, '_> {
                 continue;
             }
             let remaining = item.tree.without(&mut Vec::new(), &ours);
-            if at_destination {
+            // An alias the destination wrote (`use crate::a::helper as h;`) is still called by
+            // that name: it keeps the alias, of the item's new path in the same file.
+            let aliased = matching
+                .iter()
+                .filter(|leaf| leaf.alias.as_deref().is_some_and(|alias| alias != "_"))
+                .cloned()
+                .collect::<Vec<_>>();
+            if at_destination && !aliased.is_empty() {
+                self.retarget(file, source, item, &aliased, remaining.as_ref());
+            } else if at_destination {
                 self.remove_at_destination(file, source, item, remaining.as_ref());
             } else {
                 self.retarget(file, source, item, &matching, remaining.as_ref());

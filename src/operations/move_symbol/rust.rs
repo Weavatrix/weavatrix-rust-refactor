@@ -17,6 +17,7 @@
 //! module gains `pub(crate) mod name;`: the removal and the insertion are one plan, never one
 //! without the other.
 
+use super::rust_globs::Globs;
 use super::rust_items::{self, Cfg, Item, Kind, Leaf, RustFile, Vis};
 use super::rust_modules::{self, Files, ModDecl, Module};
 use super::rust_needs::{self, Needs};
@@ -25,7 +26,8 @@ use super::text::{self, Before, Eol};
 use super::{Planned, Request};
 use crate::declaration::{DeclarationRange, removal_span};
 use blazingly_json::{Value, json};
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where the move happens in the crate's module tree.
 pub(super) struct Layout {
@@ -37,6 +39,45 @@ pub(super) struct Layout {
     pub(super) to: Module,
     /// `(parent file, module name)` when `to` does not exist yet and must be declared.
     pub(super) declare: Option<(String, String)>,
+}
+
+impl Layout {
+    /// The module path of `file` in this crate, or `None` when the file belongs to another
+    /// crate: another crate directory, the other crate root (`src/main.rs` next to
+    /// `src/lib.rs`), or a module only that other root declares. Their `crate::` is not ours.
+    pub(super) fn module_of(&self, files: &mut Files<'_>, file: &str) -> Option<Vec<String>> {
+        let (prefix, path) = rust_modules::locate(file)?;
+        if prefix != self.prefix {
+            return None;
+        }
+        if path.is_empty() {
+            return (file == self.root).then_some(path);
+        }
+        if rust_modules::module(files, &prefix, &self.root, &path).is_err() {
+            let other_root = rust_modules::roots(files, &prefix)
+                .into_iter()
+                .filter(|root| *root != self.root)
+                .any(|root| rust_modules::module(files, &prefix, &root, &path).is_ok());
+            if other_root {
+                return None;
+            }
+        }
+        Some(path)
+    }
+
+    /// The modules whose private items, fields and methods the moved code can no longer reach:
+    /// the old module and its ancestors below the deepest module that also contains the
+    /// destination. Empty when the destination is inside the old module.
+    pub(super) fn lost_scope(&self) -> Option<Vec<String>> {
+        let common = self
+            .from
+            .path
+            .iter()
+            .zip(&self.to.path)
+            .take_while(|(left, right)| left == right)
+            .count();
+        self.from.path.get(..=common).map(<[String]>::to_vec)
+    }
 }
 
 /// The moved item and everything that travels with it.
@@ -94,9 +135,15 @@ fn blocked(request: &Request<'_>, reason: impl Into<String>) -> Value {
     request.refuse("BLOCKED", reason, Vec::new())
 }
 
-/// Plans the move, or refuses it with the status that says why.
-pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
-    let mut files = Files::new(request.state);
+/// The old file, what moves, where, and the destination as it is.
+struct Read {
+    source: RustFile,
+    moving: Moving,
+    layout: Layout,
+    destination: Option<RustFile>,
+}
+
+fn read(request: &Request<'_>, files: &mut Files<'_>) -> Result<Read, Value> {
     let source = rust_items::parse(request.source).ok_or_else(|| {
         blocked(
             request,
@@ -108,7 +155,7 @@ pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
     })?;
     let moving = moving(request, &source)?;
     guard_relative_paths(request, &moving)?;
-    let layout = layout(request, &mut files)?;
+    let layout = layout(request, files)?;
     let destination = match request.destination {
         Some(text) => Some(
             rust_items::parse(text)
@@ -116,37 +163,43 @@ pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
         ),
         None => None,
     };
-    let needs = rust_needs::needs(
+    Ok(Read {
+        source,
+        moving,
+        layout,
+        destination,
+    })
+}
+
+/// Plans the move, or refuses it with the status that says why.
+pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
+    let mut files = Files::new(request.state);
+    let Read {
+        source,
+        moving,
+        layout,
+        destination,
+    } = read(request, &mut files)?;
+    let globs = Globs::read(request.state, &layout, &mut files);
+    let context = rust_needs::Context {
         request,
-        &layout,
-        &mut files,
-        &source,
-        &moving,
-        destination.as_ref(),
-    )?;
+        layout: &layout,
+        source: &source,
+        moving: &moving,
+        globs: &globs,
+    };
+    let needs = rust_needs::needs(&context, &mut files, destination.as_ref())?;
     let mut planned = Planned::default();
     let references = rust_refs::scan(
         request,
         &layout,
+        &globs,
         &mut files,
         &moving.cuts,
         !moving.private_members().is_empty(),
         &mut planned.edits,
     );
-    let keep = keep_old_path(&layout, &moving, &references);
-    if keep.is_some() && !layout.to.reachable_from(&layout.from.path) {
-        return Err(blocked(
-            request,
-            format!(
-                "{} still names `{}`, and {} cannot be named from {}; the old path could not be \
-                 kept resolving",
-                request.from,
-                request.name,
-                layout.to.rust_path(),
-                layout.from.rust_path()
-            ),
-        ));
-    }
+    let keep = keep_old_path(request, &layout, &moving, &references)?;
     let named_outside = keep.is_some() || !references.rewritten.is_empty();
     let visibility = match moving.item.vis {
         Vis::Private if named_outside => Some("pub(crate) "),
@@ -418,7 +471,15 @@ fn layout(request: &Request<'_>, files: &mut Files<'_>) -> Result<Layout, Value>
         ));
     }
     let mut failure = format!("no crate root (src/lib.rs or src/main.rs) under '{prefix}'");
+    let mut two_roots = false;
     for root in rust_modules::roots(files, &prefix) {
+        // `src/lib.rs` and `src/main.rs` are both the path `crate`, of two different crates: a
+        // root file belongs only to its own root.
+        let other_root = |file: &str, path: &[String]| path.is_empty() && file != root;
+        if other_root(request.from, &from_path) || other_root(request.to, &to_path) {
+            two_roots = true;
+            continue;
+        }
         let modules = rust_modules::module(files, &prefix, &root, &from_path).and_then(|from| {
             destination_module(request, files, &prefix, &root, &to_path).map(|to| (from, to))
         });
@@ -435,6 +496,16 @@ fn layout(request: &Request<'_>, files: &mut Files<'_>) -> Result<Layout, Value>
             }
             Err(reason) => failure = reason,
         }
+    }
+    if two_roots {
+        return Err(blocked(
+            request,
+            format!(
+                "{} and {} do not belong to one crate root: src/lib.rs and src/main.rs compile as \
+                 two crates, each with its own `crate::`, so a move between them is not planned",
+                request.from, request.to
+            ),
+        ));
     }
     Err(blocked(
         request,
@@ -501,17 +572,50 @@ fn cfg_guard(request: &Request<'_>, layout: Layout) -> Result<Layout, Value> {
     Ok(layout)
 }
 
-/// Why the old path must keep resolving, or `None` when nothing names it any more.
-fn keep_old_path(layout: &Layout, moving: &Moving, references: &References) -> Option<String> {
-    if let Some(first) = references.keep_old_path.first() {
-        return Some(format!(
-            "{} reference(s) still name the old path (first: {first})",
-            references.keep_old_path.len()
+/// Why the old path must keep resolving, or `None` when nothing names it any more; or the
+/// refusal when references would clash or the old path cannot be kept.
+fn keep_old_path(
+    request: &Request<'_>,
+    layout: &Layout,
+    moving: &Moving,
+    references: &References,
+) -> Result<Option<String>, Value> {
+    if !references.conflicts.is_empty() {
+        return Err(request.refuse(
+            "CONFLICT",
+            format!(
+                "after the move, file(s) that glob-import {} would see `{}` from two places \
+                 (E0659)",
+                layout.to.rust_path(),
+                request.name
+            ),
+            references.conflicts.clone(),
         ));
     }
-    let library = layout.root.ends_with("lib.rs");
-    (library && layout.from.public() && moving.item.vis == Vis::Public)
-        .then(|| format!("{} is public API of the library", layout.from.rust_path()))
+    let keep = if let Some(first) = references.keep_old_path.first() {
+        Some(format!(
+            "{} reference(s) still name the old path (first: {first})",
+            references.keep_old_path.len()
+        ))
+    } else {
+        let library = layout.root.ends_with("lib.rs");
+        (library && layout.from.public() && moving.item.vis == Vis::Public)
+            .then(|| format!("{} is public API of the library", layout.from.rust_path()))
+    };
+    if keep.is_some() && !layout.to.reachable_from(&layout.from.path) {
+        return Err(blocked(
+            request,
+            format!(
+                "{} still names `{}`, and {} cannot be named from {}; the old path could not be \
+                 kept resolving",
+                request.from,
+                request.name,
+                layout.to.rust_path(),
+                layout.from.rust_path()
+            ),
+        ));
+    }
+    Ok(keep)
 }
 
 /// Drops the old file's private `use` leaves that only the moved code named, so the old file is
@@ -633,48 +737,109 @@ fn write_source(
         layout.to.rust_path(),
         request.name
     );
-    let (at, inserted) = import_insertion(
+    for (at, inserted) in import_insertion(
         request.source,
         source,
         excluded,
         std::slice::from_ref(&line),
-    );
-    planned
-        .edits
-        .insert(request.from, request.source, at, &inserted);
+    ) {
+        planned
+            .edits
+            .insert(request.from, request.source, at, &inserted);
+    }
     planned.adjustments.push(format!(
         "left `{line}` in {} so the old path keeps resolving: {reason}",
         request.from
     ));
 }
 
-/// Where `lines` go in a file's import block, and the text to insert there.
+/// Whether nothing but what `excluded` removes lies between `start` and `end`.
+fn only_removed(start: usize, end: usize, excluded: &[(usize, usize)]) -> bool {
+    start >= end
+        || excluded
+            .iter()
+            .any(|(from, to)| *from <= start && *to >= end)
+}
+
+/// Runs of `spans` (sorted) on consecutive lines of `text`, what `excluded` removes not counting
+/// as a gap: the groups rustfmt sorts within.
+fn line_groups(
+    text: &str,
+    spans: &[(usize, usize)],
+    excluded: &[(usize, usize)],
+) -> Vec<Vec<(usize, usize)>> {
+    let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
+    for span in spans {
+        let joined = groups
+            .last()
+            .and_then(|group| group.last())
+            .is_some_and(|last| {
+                only_removed(
+                    text::line_end(text, last.1),
+                    text::line_start(text, span.0),
+                    excluded,
+                )
+            });
+        match groups.last_mut() {
+            Some(group) if joined => group.push(*span),
+            _ => groups.push(vec![*span]),
+        }
+    }
+    groups
+}
+
+/// Where a line joins a run of lines: before `next` (the first that sorts after it), else on the
+/// line after the run's `last` byte; with the newline an unterminated last line needs first.
+fn run_insertion(text: &str, next: Option<usize>, last: usize) -> (usize, &'static str) {
+    if let Some(start) = next {
+        return (text::line_start(text, start), "");
+    }
+    let at = text::line_end(text, last);
+    let open = at == text.len() && !text.ends_with('\n');
+    (at, if open { "\n" } else { "" })
+}
+
+/// Where `lines` go in a file's import block, and the text to insert at each place.
 ///
-/// After the last top-level `use`; else above the first item; else at the end. Items inside
+/// Into the last group of top-level `use` items, each line where rustfmt sorts it; else above
+/// the first item; else where the first removed item was; else at the end. Items inside
 /// `excluded` (what the plan removes) do not count.
 fn import_insertion(
     text: &str,
     file: &RustFile,
     excluded: &[(usize, usize)],
     lines: &[String],
-) -> (usize, String) {
-    let block = text::block(lines);
+) -> Vec<(usize, String)> {
     let kept =
         |start: usize, end: usize| !excluded.iter().any(|(from, to)| start < *to && end > *from);
-    if let Some(last) = file
+    let uses = file
         .top_uses()
         .filter(|found| kept(found.start, found.end))
-        .map(|found| found.end)
-        .max()
-    {
-        let at = text::line_end(text, last);
-        let gap = if at == text.len() && !text.ends_with('\n') {
-            "\n"
-        } else {
-            ""
-        };
-        return (at, format!("{gap}{block}"));
+        .map(|found| {
+            (
+                (found.start, found.end),
+                format!("use {};", found.tree.print()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let spans = uses.iter().map(|(span, _)| *span).collect::<Vec<_>>();
+    if let Some(group) = line_groups(text, &spans, excluded).pop() {
+        let mut sorted = lines.to_vec();
+        sorted.sort_by(|left, right| text::use_order(left, right));
+        let mut at: BTreeMap<usize, String> = BTreeMap::new();
+        let last = group.last().map_or(0, |span| span.1);
+        for line in sorted {
+            let next = uses.iter().find(|(span, written)| {
+                group.contains(span) && text::use_order(written, &line) == Ordering::Greater
+            });
+            let (offset, gap) = run_insertion(text, next.map(|(span, _)| span.0), last);
+            let entry = at.entry(offset).or_insert_with(|| gap.to_owned());
+            entry.push_str(&line);
+            entry.push('\n');
+        }
+        return at.into_iter().collect();
     }
+    let block = text::block(lines);
     if let Some(first) = file
         .items
         .iter()
@@ -682,9 +847,13 @@ fn import_insertion(
         .map(|item| item.start)
         .min()
     {
-        return (text::line_start(text, first), format!("{block}\n"));
+        return vec![(text::line_start(text, first), format!("{block}\n"))];
     }
-    (text.len(), format!("{}{block}", gap_before_end(text)))
+    // Nothing else is left: the lines take the place of what the plan removes.
+    if let Some(removed) = excluded.iter().map(|(start, _)| *start).min() {
+        return vec![(text::line_start(text, removed), block)];
+    }
+    vec![(text.len(), format!("{}{block}", gap_before_end(text)))]
 }
 
 /// What separates existing text from a block appended after it.
@@ -726,13 +895,14 @@ impl Writing<'_, '_> {
             return;
         };
         if !self.needs.lines.is_empty() {
-            let (at, inserted) = import_insertion(
+            for (at, inserted) in import_insertion(
                 text,
                 file,
                 &self.references.removed_at_destination,
                 &self.needs.lines,
-            );
-            planned.edits.insert(request.to, text, at, &inserted);
+            ) {
+                planned.edits.insert(request.to, text, at, &inserted);
+            }
         }
         let (at, inserted) = declaration_insertion(text, file, &rendered);
         planned.edits.insert(request.to, text, at, &inserted);
@@ -778,7 +948,7 @@ fn declare_module(
     let text = files.text(parent).ok_or_else(unreadable)?;
     let file = files.parsed(parent).ok_or_else(unreadable)?;
     let line = format!("pub(crate) mod {stem};");
-    let last_module = file
+    let modules = file
         .items
         .iter()
         .filter(|item| item.kind == Kind::Mod && !item.inline)
@@ -787,21 +957,32 @@ fn declare_module(
                 .iter()
                 .any(|(start, end)| item.start < *end && item.end > *start)
         })
-        .map(|item| item.end)
-        .max();
-    let (at, inserted) = match last_module {
-        Some(end) => {
-            let at = text::line_end(&text, end);
-            let gap = if at == text.len() && !text.ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
-            (at, format!("{gap}{line}\n"))
+        .collect::<Vec<_>>();
+    let spans = modules
+        .iter()
+        .map(|item| (item.start, item.end))
+        .collect::<Vec<_>>();
+    let insertions = match line_groups(&text, &spans, excluded).pop() {
+        Some(group) => {
+            // rustfmt sorts a run of `mod` declarations by name unless one carries attributes.
+            let plain = modules
+                .iter()
+                .filter(|item| group.contains(&(item.start, item.end)))
+                .all(|item| item.start == item.head);
+            let next = modules.iter().find(|item| {
+                plain
+                    && group.contains(&(item.start, item.end))
+                    && item.name.as_deref().is_some_and(|name| name > stem)
+            });
+            let last = group.last().map_or(0, |span| span.1);
+            let (at, gap) = run_insertion(&text, next.map(|item| item.start), last);
+            vec![(at, format!("{gap}{line}\n"))]
         }
         None => import_insertion(&text, &file, excluded, std::slice::from_ref(&line)),
     };
-    planned.edits.insert(parent, &text, at, &inserted);
+    for (at, inserted) in insertions {
+        planned.edits.insert(parent, &text, at, &inserted);
+    }
     planned.adjustments.push(format!(
         "created {} and declared `{line}` in {parent}",
         request.to
@@ -822,9 +1003,8 @@ fn private_member_risk(request: &Request<'_>, moving: &Moving, planned: &mut Pla
     let named = text::words(&code).into_iter().any(|(offset, word)| {
         let member = members.contains(word) && text::before(&code, offset) == Before::Member;
         let built = word == request.name
-            && code
-                .get(offset + word.len()..)
-                .is_some_and(|rest| rest.trim_start().starts_with(['{', '(']));
+            && text::before(&code, offset) != Before::Member
+            && text::builds(&code, offset, word);
         member || built
     });
     let indexed = members

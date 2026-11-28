@@ -140,6 +140,9 @@ pub(super) struct Item {
     pub(super) impl_target: Option<ImplTarget>,
     /// Fields (or tuple indices) and inherent methods only the declaring module can reach.
     pub(super) private_members: Vec<String>,
+    /// Names an item macro invocation (`thread_local!`, `lazy_static!`) declares, which `syn`
+    /// does not see as items.
+    pub(super) declares: Vec<String>,
 }
 
 /// A `use` tree, as written.
@@ -512,8 +515,12 @@ fn item_of(source: &str, item: &syn::Item) -> Item {
         inline: false,
         impl_target: None,
         private_members: Vec::new(),
+        declares: Vec::new(),
     };
     match item {
+        syn::Item::Macro(inner) if inner.ident.is_none() => {
+            found.declares = macro_declares(source.get(start..end).unwrap_or_default());
+        }
         syn::Item::Struct(inner) => found.private_members = fields_private(&inner.fields),
         syn::Item::Union(inner) => {
             found.private_members = inner
@@ -532,6 +539,37 @@ fn item_of(source: &str, item: &syn::Item) -> Item {
         _ => {}
     }
     found
+}
+
+/// The names an item macro invocation declares the way `static`, `const`, `fn`, `struct`,
+/// `enum`, `union`, `type`, `trait` and `mod` declare them: `COUNTER` in
+/// `thread_local! { static COUNTER: Cell<u32> = .. }` or `lazy_static! { static ref X: T = .. }`.
+fn macro_declares(invocation: &str) -> Vec<String> {
+    let code = crate::lexical::code_only("item.rs", invocation);
+    let words = super::text::words(&code);
+    let mut declared = Vec::new();
+    let mut expecting = false;
+    let mut previous_end = 0;
+    for (offset, word) in words {
+        let adjacent = code
+            .get(previous_end..offset)
+            .is_some_and(|gap| gap.trim().is_empty());
+        if expecting && adjacent {
+            if matches!(word, "ref" | "mut" | "fn") {
+                previous_end = offset + word.len();
+                continue;
+            }
+            if !declared.iter().any(|name| name == word) {
+                declared.push(word.to_owned());
+            }
+        }
+        expecting = matches!(
+            word,
+            "static" | "const" | "fn" | "struct" | "enum" | "union" | "type" | "trait" | "mod"
+        );
+        previous_end = offset + word.len();
+    }
+    declared
 }
 
 /// The first byte at or after `offset` that is not whitespace or a comment.
@@ -593,7 +631,23 @@ fn collect_uses(source: &str, items: &[syn::Item], scope: &mut Vec<String>, foun
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Tree, Vis, parse};
+    use super::{Kind, Tree, Vis, macro_declares, parse};
+
+    #[test]
+    fn an_item_macro_declares_its_statics() {
+        let file = parse(
+            "thread_local! {\n    static COUNTER: Cell<u32> = const { Cell::new(0) };\n    pub static ref_NAME: u8 = 1;\n}\nlazy_static! { static ref TABLE: Vec<u8> = vec![]; }\n",
+        )
+        .expect("parses");
+        let declared = file
+            .items
+            .iter()
+            .flat_map(|item| item.declares.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(declared, ["COUNTER", "ref_NAME", "TABLE"]);
+        assert!(file.items.iter().all(|item| item.kind == Kind::Macro));
+        assert_eq!(macro_declares("my_macro!(Foo, Bar);"), Vec::<String>::new());
+    }
 
     #[test]
     fn a_const_fn_is_named_by_its_identifier() {

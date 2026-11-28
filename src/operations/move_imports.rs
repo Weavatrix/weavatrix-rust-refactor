@@ -2,7 +2,8 @@
 //!
 //! A file whose import named the symbol from its old file is retargeted at the new one, keeping
 //! its alias and its `import`/`export ... from` form; the destination's own import of it goes,
-//! because the declaration lives there now. An `export * from` of the old file is recorded rather
+//! because the declaration lives there now — unless it imported it under an alias, which then
+//! imports from the destination itself. An `export * from` of the old file is recorded rather
 //! than edited: whatever reached the symbol through it stops reaching it, and the move cannot be
 //! complete. New import lines follow the file's own quote and semicolon style.
 //!
@@ -170,7 +171,13 @@ fn retarget(
     let end = semicolon_end(source, import.span.end);
     let statement = source.get(import.span.start..end)?;
     let sole = sole_binding(import, origin.name);
-    let (start, end, after) = if file == origin.to_file {
+    // The destination still calls an alias it imported (`import { helper as h }`): the alias
+    // stays, imported from the destination itself, which an ES module may do.
+    let aliased = import
+        .bindings
+        .iter()
+        .any(|binding| binding.imported == origin.name && binding.local != origin.name);
+    let (start, end, after) = if file == origin.to_file && !aliased {
         let local = import
             .bindings
             .iter()

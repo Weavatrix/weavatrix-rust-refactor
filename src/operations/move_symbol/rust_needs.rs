@@ -3,18 +3,32 @@
 //! The moved code names three kinds of thing it does not declare: items its old module declares
 //! (siblings), names the old module imported, and everything else (locals, prelude, macros by
 //! path). Only top-level items read with `syn` count as siblings, so `const fn seed` is `seed`
-//! and a `let` in another function is nothing. A sibling the destination cannot see — private to
-//! the old module, or a `macro_rules!` whose scope is textual — refuses the move: importing it
-//! would not compile. Every import the destination gains is checked against what it already
-//! binds, because a second binding of one name does not compile either.
+//! and a `let` in another function is nothing; a parameter or `let` named like a sibling and
+//! never called is a local, not a use of the sibling. A sibling the destination cannot see —
+//! private to the old module, a `macro_rules!` whose scope is textual, a static an item macro
+//! (`thread_local!`) declares — refuses the move: importing it would not compile. Private
+//! members and `crate::` paths are checked in [`super::rust_private`]. Every import the
+//! destination gains is checked against what it already binds, because a second binding of one
+//! name does not compile either; and a destination that glob-imports another item of the moved
+//! name would have that name silently re-pointed at the moved item.
 
 use super::Request;
 use super::rust::{Layout, Moving};
+use super::rust_globs::Globs;
 use super::rust_items::{Kind, Leaf, RustFile};
 use super::rust_modules::{self, Files, rust_path};
 use super::text;
 use blazingly_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// What one Rust move reads from: the request, where it happens, the old file and what moves.
+pub(super) struct Context<'c, 'r> {
+    pub(super) request: &'c Request<'r>,
+    pub(super) layout: &'c Layout,
+    pub(super) source: &'c RustFile,
+    pub(super) moving: &'c Moving,
+    pub(super) globs: &'c Globs,
+}
 
 /// What the destination binds at top level, by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,25 +62,31 @@ struct Carry {
 
 /// The `use` lines the destination needs, or the refusal that explains why it cannot have them.
 pub(super) fn needs(
-    request: &Request<'_>,
-    layout: &Layout,
+    context: &Context<'_, '_>,
     files: &mut Files<'_>,
-    source: &RustFile,
-    moving: &Moving,
     destination: Option<&RustFile>,
 ) -> Result<Needs, Value> {
+    let Context {
+        request,
+        layout,
+        source,
+        moving,
+        ..
+    } = *context;
     let bound = destination
         .map(|file| bindings(file, &layout.to.path))
         .unwrap_or_default();
     collision(request, layout, &bound)?;
-    let used = text::free_names(&moving.code)
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+    if destination.is_some() {
+        glob_collision(context, files)?;
+    }
+    let used = text::rust_free_names(&moving.code);
     let mut found = Findings::default();
     let mut carried = siblings(request, layout, source, moving, &used, &mut found);
     carried.extend(imports(
         request, layout, files, source, moving, &used, &mut found,
     ));
+    super::rust_private::check(context, files, &mut found.blocked, &mut found.uncertain);
     let Findings { blocked, uncertain } = found;
     let mut needs = Needs {
         lines: Vec::new(),
@@ -147,6 +167,46 @@ fn collision(
     ))
 }
 
+/// The destination glob-imports a module that supplies another item of the moved name: the
+/// moved item, declared there, would shadow it, and every bare use of the name in the
+/// destination would quietly switch to the moved item.
+fn glob_collision(context: &Context<'_, '_>, files: &mut Files<'_>) -> Result<(), Value> {
+    let Context {
+        request,
+        layout,
+        globs,
+        ..
+    } = *context;
+    let mut ours = layout.from.path.clone();
+    ours.push(request.name.to_owned());
+    let old = globs.closure(&layout.from.path);
+    let mut clashes = Vec::new();
+    for target in globs.targets_of(&layout.to.path) {
+        if old.contains(&target) || target == layout.to.path {
+            continue;
+        }
+        if globs.supplies_other(files, layout, &target, request.name, &ours) {
+            clashes.push(json!({
+                "file": request.to,
+                "glob": format!("{}::*", rust_path(&target)),
+                "name": request.name,
+            }));
+        }
+    }
+    if clashes.is_empty() {
+        return Ok(());
+    }
+    Err(request.refuse(
+        "CONFLICT",
+        format!(
+            "{} glob-imports another `{}`; declaring the moved item there would shadow it, and \
+             every bare `{}` in {} would silently mean the moved item instead",
+            request.to, request.name, request.name, request.to
+        ),
+        clashes,
+    ))
+}
+
 fn bindings(file: &RustFile, module: &[String]) -> BTreeMap<String, Bound> {
     let mut bound = BTreeMap::new();
     let local = |name: &str| {
@@ -204,6 +264,19 @@ fn siblings(
     let mut carried = Vec::new();
     let macros = macro_calls(&moving.code);
     for item in &source.items {
+        if item.kind == Kind::Macro && item.name.is_none() {
+            for declared in item.declares.iter().filter(|name| used.contains(*name)) {
+                blocked.push(json!({
+                    "name": declared,
+                    "reason": format!(
+                        "`{declared}` is declared inside an item macro (such as thread_local! or \
+                         lazy_static!) of {}; its path and visibility cannot be proven from {}",
+                        request.from, request.to
+                    ),
+                }));
+            }
+            continue;
+        }
         let Some(name) = item.name.as_deref() else {
             continue;
         };
@@ -290,6 +363,7 @@ fn imports(
             .any(|item| item.name.as_deref() == Some(name) && item.kind != Kind::Use)
     };
     let methods = text::calls_methods(&moving.code);
+    let old_code = crate::lexical::code_only(request.from, request.source);
     let mut carried = Vec::new();
     let mut trait_candidates = Vec::new();
     for import in source.top_uses() {
@@ -325,7 +399,7 @@ fn imports(
                 continue;
             };
             if !used.contains(binding) {
-                if methods && trait_like(layout, files, &leaf, absolute.as_deref()) {
+                if methods && may_be_trait(layout, files, &leaf, absolute.as_deref(), &old_code) {
                     trait_candidates.push(full(&leaf).join("::"));
                 }
                 continue;
@@ -371,6 +445,90 @@ pub(super) fn trait_like(
     let name = leaf.name.as_str();
     name.ends_with("Ext") || METHOD_TRAITS.contains(&name)
 }
+
+/// Whether an import the moved code does not spell may be a trait its method calls need.
+///
+/// A name of this crate is looked up. Another crate's name cannot be: unless it is a type
+/// known not to be a trait, a capitalised name counts (`std::error::Error` serves
+/// `.source()`), so the plan says it may be needed instead of staying silent.
+fn may_be_trait(
+    layout: &Layout,
+    files: &mut Files<'_>,
+    leaf: &Leaf,
+    absolute: Option<&[String]>,
+    old_code: &str,
+) -> bool {
+    if trait_like(layout, files, leaf, absolute) {
+        return true;
+    }
+    let name = leaf.name.as_str();
+    absolute.is_none()
+        && name.starts_with(|first: char| first.is_ascii_uppercase())
+        && !NOT_TRAITS.contains(&name)
+        && !used_as_type(old_code, leaf.binding().unwrap_or(name))
+}
+
+/// Whether `code` uses `name` where only a type can stand: behind `&`, `->`, `<`, `(`, `[` or
+/// `,`, or with a capitalised associated item (`Kind::Variant`). Since edition 2021 a trait in
+/// type position needs `dyn`/`impl`, so such a name is not a trait.
+fn used_as_type(code: &str, name: &str) -> bool {
+    let statements = text::use_statements(code);
+    text::words(code).into_iter().any(|(offset, word)| {
+        if word != name
+            || text::before(code, offset) != text::Before::Other
+            || statements
+                .iter()
+                .any(|(start, end)| offset >= *start && offset < *end)
+        {
+            return false;
+        }
+        let head = code.get(..offset).unwrap_or_default().trim_end();
+        let rest = code.get(offset + word.len()..).unwrap_or_default();
+        let variant = rest.trim_start().strip_prefix("::").is_some_and(|tail| {
+            tail.trim_start()
+                .starts_with(|first: char| first.is_ascii_uppercase())
+        });
+        variant || head.ends_with(['&', '<', '(', '[', ',']) || head.ends_with("->")
+    })
+}
+
+/// Types of the standard library and common crates that are never imported for their methods.
+const NOT_TRAITS: [&str; 34] = [
+    "HashMap",
+    "HashSet",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "BinaryHeap",
+    "Vec",
+    "String",
+    "Box",
+    "Rc",
+    "Arc",
+    "Weak",
+    "Cell",
+    "RefCell",
+    "OnceCell",
+    "Mutex",
+    "RwLock",
+    "Path",
+    "PathBuf",
+    "OsStr",
+    "OsString",
+    "Duration",
+    "Instant",
+    "SystemTime",
+    "Ordering",
+    "Cow",
+    "PhantomData",
+    "File",
+    "Command",
+    "Value",
+    "Regex",
+    "Formatter",
+    "Range",
+    "NonNull",
+];
 
 /// Traits of the standard library and common crates that are imported for their methods.
 const METHOD_TRAITS: [&str; 24] = [

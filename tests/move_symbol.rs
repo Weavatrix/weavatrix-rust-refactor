@@ -827,8 +827,9 @@ fn imports_land_in_the_import_block_and_the_declaration_before_the_test_module()
         "{destination}"
     );
     let source = read(&root, "src/core.rs");
+    // The re-export sorts into the import block where rustfmt puts it.
     assert!(
-        source.starts_with("use crate::util::add;\npub use crate::caller::helper;\n"),
+        source.starts_with("pub use crate::caller::helper;\nuse crate::util::add;\n"),
         "{source}"
     );
     assert!(!source.contains("\n\n\n"), "{source:?}");
