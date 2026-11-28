@@ -10,16 +10,21 @@
 //!
 //! The swap preserves behaviour only when the kept body means the same thing at every site, so a
 //! copy stays, with a `kept` row saying why, when:
-//! * it compiles into another crate (`tests/a.rs` and `tests/b.rs` are two crates) or under
-//!   other `cfg` attributes;
+//! * it compiles into another crate (`tests/a.rs` and `tests/b.rs` are two crates, and a `src/`
+//!   file `src/main.rs` also declares with `mod` is in two) or under other `cfg` attributes;
 //! * its module cannot name the kept copy (a private module on the way);
-//! * a name in the body resolves to another item in its module (`LIMIT` declared in each);
+//! * a name in the body resolves to another item in its module (`LIMIT` declared in each, or
+//!   possibly declared by an item-level `include!`);
+//! * the body calls a method and the two modules bring different traits into scope;
+//! * the body expands a macro that reads where it is compiled (`module_path!`, `file!`,
+//!   `line!`, `include_str!`), or a macro whose expansion this plan cannot see;
 //! * an attribute binds it (`#[test]`), it is exported, or its body can load code dynamically;
 //! * no graph edge reaches it — unused copies stay for `remove_duplicates`.
 //!
 //! The kept copy is the first by place that the others can reach. Methods stay for
-//! `share_method_body`. Trait imports, which decide what a method call in the body resolves to,
-//! are not compared, so the plan stays `PARTIAL`. The plan is not written here.
+//! `share_method_body`. Whether an import names a trait is read from its name (`UpperCamelCase`
+//! may, a well-known standard type does not), so the plan stays `PARTIAL`. The plan is not
+//! written here.
 
 use super::edits::{self, ByteEdit};
 use super::name_net::binding;
@@ -79,6 +84,8 @@ struct Site {
     reachable: Reachable,
     /// The whitespace in front of the declaration's first line.
     indent: String,
+    /// The file's line ending, so an import over several lines keeps it.
+    newline: &'static str,
     /// The entry point or framework binding that calls this copy without naming it.
     binding: Option<String>,
 }
@@ -104,10 +111,11 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
         Err(refusal) => return refusal,
     };
     let twins = declarations(state);
+    let layout = rust_scope::Layout::new(state);
     let mut kept = Vec::new();
     let mut families = Vec::new();
     for members in groups(&twins, selected.as_deref()) {
-        consider(state, &twins, &members, &mut families, &mut kept);
+        consider(&layout, state, &twins, &members, (&mut families, &mut kept));
     }
     if selected.is_none() {
         method_hints(&twins, &mut kept);
@@ -149,7 +157,7 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
         "deleted": deleted,
         "kept": kept,
         "plan": plan,
-        "warnings": ["TRAIT_IMPORTS_NOT_COMPARED"],
+        "warnings": ["TRAIT_IMPORTS_MATCHED_BY_NAME"],
         "next": NEXT,
     })
 }
@@ -342,11 +350,11 @@ fn groups(twins: &[Twin], only: Option<&str>) -> Vec<Vec<usize>> {
 
 /// Plans one family of identical functions: one plan per crate and `cfg` that holds several.
 fn consider(
+    layout: &rust_scope::Layout<'_>,
     state: &RepositoryState,
     twins: &[Twin],
     members: &[usize],
-    families: &mut Vec<Family>,
-    kept: &mut Vec<Value>,
+    (families, kept): (&mut Vec<Family>, &mut Vec<Value>),
 ) {
     let functions = members
         .iter()
@@ -367,7 +375,7 @@ fn consider(
     }
     let mut partitions = BTreeMap::<(String, String), Vec<(usize, Site)>>::new();
     for index in functions {
-        match site_of(state, &twins[index]) {
+        match site_of(layout, state, &twins[index]) {
             Ok(site) => partitions
                 .entry((site.place.krate.clone(), site.cfg.clone()))
                 .or_default()
@@ -392,11 +400,15 @@ fn consider(
     }
 }
 
-fn site_of(state: &RepositoryState, twin: &Twin) -> Result<Site, String> {
+fn site_of(
+    layout: &rust_scope::Layout<'_>,
+    state: &RepositoryState,
+    twin: &Twin,
+) -> Result<Site, String> {
     let source = read_source(state.root(), &twin.file)
         .ok_or("the file is missing, too large, or not valid UTF-8")?;
     let parsed = syn::parse_file(&source).map_err(|_| "the file does not parse".to_owned())?;
-    let (place, items) = rust_scope::place_at(state, &twin.file, &parsed, twin.start).ok_or(
+    let (place, items) = rust_scope::place_at(layout, &twin.file, &parsed, twin.start).ok_or(
         "the file's crate or module path is not known: a #[path] or pub(in ..) module, a missing \
          module declaration, or a file several crates may include",
     )?;
@@ -441,13 +453,18 @@ fn site_of(state: &RepositoryState, twin: &Twin) -> Result<Site, String> {
         .to_owned();
     let leading = source.get(twin.leading..twin.start).unwrap_or_default();
     Ok(Site {
-        scope: Scope::of(place.path(), items),
+        scope: Scope::of(place.path(), items).in_edition(layout.modern(&place)),
         place,
         cfg: cfg.join("\n"),
         cfg_lines,
         visibility,
         reachable,
         indent,
+        newline: if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        },
         binding: binding(&twin.label, leading),
     })
 }
@@ -641,7 +658,7 @@ fn import_text(site: &Site, path: &str) -> String {
     let mut text = String::new();
     for line in &site.cfg_lines {
         text.push_str(line);
-        text.push('\n');
+        text.push_str(site.newline);
         text.push_str(&site.indent);
     }
     text.push_str(&site.visibility);

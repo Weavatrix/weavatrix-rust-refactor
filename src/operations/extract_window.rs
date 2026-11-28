@@ -8,14 +8,23 @@
 //! * a value the window defines is returned whenever later code in the function may read it —
 //!   a macro argument (`vec![total]`, `assert_eq!(total, ..)`) or a format capture (`"{total}"`)
 //!   counts — so a shadowing binding is never silently dropped;
-//! * a binding from outside the window is passed by value when it is `Copy` or dead after the
-//!   window, by `&` or `&mut` when the function reads it afterwards (`&mut` when it is declared
-//!   `mut` and the window calls methods on it), and the window stays when that is not enough;
-//! * a free name with no written type, a type that names the function's generics, lifetimes or
-//!   `Self`, an item declared inside the function, a `self` read, and a borrowed output keep the
-//!   window;
-//! * the helper goes at the end of the first copy's file. Every other copy's module must reach
-//!   it, and every name in the window must mean the same item there as in the helper's module.
+//! * a binding from outside the window is passed by value when it is `Copy`, or dead after the
+//!   window and free of an observable `Drop`; by `&` or `&mut` when the function reads it
+//!   afterwards, a borrow taken before the window may still point into it, or dropping it in the
+//!   helper would run its `Drop` early (`&mut` when it is declared `mut` and the window calls
+//!   methods on it); the window stays when none of these is safe — a field moved out of a
+//!   binding read later, a value borrowed and moved;
+//! * a binding the window creates and does not hand back must be free of an observable `Drop`
+//!   (a guard would be released when the helper returns), and the function's tail expression is
+//!   never part of a window;
+//! * a free name with no written type — a parameter or `let` shadowed by a destructuring or
+//!   `let .. else` pattern, or by a macro statement, counts — a type that names the function's
+//!   generics, lifetimes or `Self`, an item declared inside the function, a `self` read, and a
+//!   borrowed output keep the window;
+//! * the helper carries the `cfg` of the function and of its `impl`, and goes at the end of the
+//!   first copy's file that every other copy's module can reach, where every name in the window
+//!   must mean the same item, and every trait a method call may resolve through must be in scope
+//!   alike.
 
 use super::edits::{self, ByteEdit};
 use super::rust_scope::{self, Place, Scope};
@@ -48,12 +57,58 @@ const COPY_TYPES: [&str; 18] = [
     "bool", "char", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128",
     "isize", "f32", "f64", "()", "&str",
 ];
+/// Standard-library `Copy` types, as the module's imports resolve them.
+const STD_COPY_TYPES: [&str; 14] = [
+    "std::time::Duration",
+    "core::time::Duration",
+    "std::time::Instant",
+    "std::time::SystemTime",
+    "std::cmp::Ordering",
+    "core::cmp::Ordering",
+    "std::net::IpAddr",
+    "std::net::Ipv4Addr",
+    "std::net::Ipv6Addr",
+    "std::net::SocketAddr",
+    "core::net::IpAddr",
+    "core::net::Ipv4Addr",
+    "core::net::Ipv6Addr",
+    "core::net::SocketAddr",
+];
+/// Standard-library owned types whose `Drop` only frees memory, so when it runs is not
+/// observable. `prelude::String` is `String` resolved by no import or declaration.
+const STD_OWNED_TYPES: [&str; 5] = [
+    "prelude::String",
+    "std::string::String",
+    "alloc::string::String",
+    "std::path::PathBuf",
+    "std::ffi::OsString",
+];
+/// Standard macros that, as a statement, neither declare a binding nor leave a borrow alive.
+const PLAIN_MACROS: [&str; 15] = [
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "eprint",
+    "eprintln",
+    "format",
+    "print",
+    "println",
+    "vec",
+    "write",
+    "writeln",
+];
 
 struct Piece {
     start: usize,
     end: usize,
     text: String,
     stmt: syn::Stmt,
+    /// The function's tail expression: its value is the function's, so no window takes it.
+    tail: bool,
 }
 
 struct Fun {
@@ -96,12 +151,52 @@ struct Outer {
 enum Use {
     /// Read as a value: `x + 1`, `let y: T = x;`, an argument.
     Value,
+    /// A field read as a value where nothing shows it is `Copy`: `let name: String = x.name;`
+    /// moves the field out.
+    Part,
     /// A method receiver, directly or through fields: `x.len()`, `x.inner.push(1)`.
     Receiver,
-    /// A field or element read: `x.width`, `x[0]`.
+    /// A field or element read that copies or compares: `x.width` in a `u32` `let`, `x[0]`.
     Place,
     /// Borrowed: `&x`, `&mut x`.
     Borrow,
+}
+
+/// What a binding's written type shows about moving and dropping it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `Copy`: a primitive, a shared reference, a known standard type.
+    Copy,
+    /// `&mut T`, which a call reborrows.
+    ExclusiveRef,
+    /// Owned, and dropping it has no observable effect: `String`.
+    Inert,
+    /// Anything else: it may have a `Drop` that matters.
+    Opaque,
+}
+
+impl Kind {
+    fn of(ty: &str, scope: Option<&Scope>) -> Self {
+        if copy_type(ty, scope) {
+            Self::Copy
+        } else if ty.strip_prefix('&').is_some_and(reference_is_mut) {
+            Self::ExclusiveRef
+        } else if inert_type(ty, scope) {
+            Self::Inert
+        } else {
+            Self::Opaque
+        }
+    }
+}
+
+/// What the analysis knows about one outside binding the window reads.
+struct Crossing<'a> {
+    name: &'a str,
+    kind: Kind,
+    mutable: bool,
+    uses: &'a [Use],
+    read_later: bool,
+    borrowed_before: bool,
 }
 
 /// How a binding crosses into the helper.
@@ -208,7 +303,7 @@ pub(super) fn extract_window(state: &RepositoryState, arguments: &Value) -> Valu
         "completeness": "PARTIAL",
         "extracted": extracted,
         "plan": plan,
-        "warnings": ["EXPLICIT_TYPES_ONLY"],
+        "warnings": ["EXPLICIT_TYPES_ONLY", "TRAIT_IMPORTS_MATCHED_BY_NAME"],
         "next": NEXT,
     });
     report_kept(&mut answer, kept, focus.is_some());
@@ -310,6 +405,7 @@ fn functions(state: &RepositoryState) -> (Vec<Fun>, BTreeMap<String, Option<Modu
     }
     let mut found = Vec::new();
     let mut modules = BTreeMap::new();
+    let layout = rust_scope::Layout::new(state);
     for file in files {
         let Some(source) = read_source(state.root(), &file) else {
             continue;
@@ -320,8 +416,8 @@ fn functions(state: &RepositoryState) -> (Vec<Fun>, BTreeMap<String, Option<Modu
         let Ok(parsed) = syn::parse_file(&source) else {
             continue;
         };
-        let module = rust_scope::file_place(state, &file).map(|place| Module {
-            scope: Scope::of(place.path(), &parsed.items),
+        let module = rust_scope::file_place(&layout, &file).map(|place| Module {
+            scope: Scope::of(place.path(), &parsed.items).in_edition(layout.modern(&place)),
             place,
         });
         modules.insert(file.clone(), module);
@@ -337,11 +433,12 @@ fn spans_match_source(source: &str) -> bool {
     !source.starts_with("#!") || source.starts_with("#![")
 }
 
-/// Where a function was found: its file and the generics of its `impl`, if any.
+/// Where a function was found: its file, and the generics and `cfg` of its `impl`, if any.
 struct Origin<'a> {
     file: &'a str,
     source: &'a str,
     outer_generics: BTreeSet<String>,
+    outer_cfg: String,
 }
 
 fn collect_items(file: &str, source: &str, items: &[syn::Item], found: &mut Vec<Fun>) {
@@ -352,14 +449,19 @@ fn collect_items(file: &str, source: &str, items: &[syn::Item], found: &mut Vec<
                     file,
                     source,
                     outer_generics: BTreeSet::new(),
+                    outer_cfg: String::new(),
                 };
                 push_fun(&origin, &func.sig, &func.attrs, &func.block, found);
             }
             syn::Item::Impl(block) => {
+                let Some(outer_cfg) = cfg_text(source, &block.attrs) else {
+                    continue;
+                };
                 let origin = Origin {
                     file,
                     source,
                     outer_generics: generics_of(&block.generics),
+                    outer_cfg,
                 };
                 for inner in &block.items {
                     if let syn::ImplItem::Fn(func) = inner {
@@ -392,13 +494,19 @@ fn push_fun(
     found: &mut Vec<Fun>,
 ) {
     let source = origin.source;
-    let Some(cfg) = cfg_text(source, attrs) else {
+    let Some(own_cfg) = cfg_text(source, attrs) else {
         return;
     };
+    let cfg = [origin.outer_cfg.as_str(), own_cfg.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut stmts = Vec::new();
     let mut body_items = BTreeSet::new();
     let mut body_uses = false;
-    for stmt in &block.stmts {
+    let count = block.stmts.len();
+    for (index, stmt) in block.stmts.iter().enumerate() {
         if let syn::Stmt::Item(item) = stmt {
             match body_item(item) {
                 BodyItem::Named(name) => {
@@ -420,6 +528,7 @@ fn push_fun(
             end: range.end,
             text: text.to_owned(),
             stmt: stmt.clone(),
+            tail: index + 1 == count && yields_value(stmt),
         });
     }
     let mut generics = origin.outer_generics.clone();
@@ -435,6 +544,18 @@ fn push_fun(
         body_uses,
         stmts,
     });
+}
+
+/// Whether a block's last statement is its value: an expression or a macro without `;`.
+const fn yields_value(stmt: &syn::Stmt) -> bool {
+    matches!(
+        stmt,
+        syn::Stmt::Expr(_, None)
+            | syn::Stmt::Macro(syn::StmtMacro {
+                semi_token: None,
+                ..
+            })
+    )
 }
 
 /// What an item inside a function body means for a helper outside it.
@@ -485,6 +606,9 @@ fn runs(funs: &[Fun]) -> BTreeMap<String, Vec<Site>> {
     let mut index = BTreeMap::<&str, Vec<(usize, usize)>>::new();
     for (fun_index, fun) in funs.iter().enumerate() {
         for (stmt_index, piece) in fun.stmts.iter().enumerate() {
+            if piece.tail {
+                continue;
+            }
             index
                 .entry(piece.text.as_str())
                 .or_default()
@@ -526,6 +650,8 @@ fn extend_run(
     let mut length = 0_usize;
     while start.saturating_add(length) < funs[left].stmts.len()
         && other.saturating_add(length) < funs[right].stmts.len()
+        && !funs[left].stmts[start + length].tail
+        && !funs[right].stmts[other + length].tail
         && funs[left].stmts[start + length].text == funs[right].stmts[other + length].text
     {
         length += 1;
@@ -604,8 +730,16 @@ fn prepare(
         return Err("the span overlaps another copy".to_owned());
     }
     let mut facts = Vec::new();
+    let mut early_drop = None;
     for site in &sites {
-        facts.push(analyze(&funs[site.fun], site.from, site.to)?);
+        let fun = &funs[site.fun];
+        let scope = modules
+            .get(&fun.file)
+            .and_then(Option::as_ref)
+            .map(|module| &module.scope);
+        let (fact, dropped) = analyze(fun, site.from, site.to, scope)?;
+        facts.push(fact);
+        early_drop = early_drop.or(dropped);
     }
     if facts.iter().any(|fact| *fact != facts[0]) {
         return Err(
@@ -617,14 +751,17 @@ fn prepare(
     for site in &ordered {
         foreign_names(&funs[site.fun], &typed)?;
     }
-    let prefix = reachable(funs, modules, &ordered, &facts[0], &typed)?;
+    let (helper_file, prefix) = placement(funs, modules, &ordered, &facts[0], &typed)?;
+    if let Some(reason) = early_drop {
+        return Err(reason);
+    }
     build_window(
         state,
         funs,
         text,
         &ordered,
         &facts[0],
-        prefix.as_deref(),
+        (&helper_file, prefix.as_deref()),
         taken,
     )
 }
@@ -749,20 +886,48 @@ fn member(text: &str, start: usize) -> bool {
     }
 }
 
-/// Checks every copy shares one crate with the helper's file, reaches it, and reads every name
-/// in the window the way the helper's module does. Returns the path that names the helper's
-/// module from the other files, or `None` when every copy is in the helper's file.
+/// The file the helper goes into — the first copy's file every other copy can share it from —
+/// and the path that names its module from the other files, or `None` when every copy is in
+/// that file. When no file can host it, the first file's reason.
+fn placement(
+    funs: &[Fun],
+    modules: &BTreeMap<String, Option<Module>>,
+    ordered: &[Site],
+    facts: &Facts,
+    typed: &str,
+) -> Result<(String, Option<String>), String> {
+    let mut files = Vec::<&String>::new();
+    for site in ordered {
+        let file = &funs[site.fun].file;
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    if let [only] = files.as_slice() {
+        return Ok(((*only).clone(), None));
+    }
+    let mut first_refusal = None;
+    for home in files {
+        match reachable(funs, modules, ordered, facts, typed, home) {
+            Ok(prefix) => return Ok((home.clone(), Some(prefix))),
+            Err(reason) => {
+                first_refusal.get_or_insert(reason);
+            }
+        }
+    }
+    Err(first_refusal.unwrap_or_else(|| "the copies have no file in common".to_owned()))
+}
+
+/// Checks every copy shares one crate with `home_file`, reaches it, and reads every name in the
+/// window the way its module does. Returns the path that names the helper's module.
 fn reachable(
     funs: &[Fun],
     modules: &BTreeMap<String, Option<Module>>,
     ordered: &[Site],
     facts: &Facts,
     typed: &str,
-) -> Result<Option<String>, String> {
-    let home_file = &funs[ordered[0].fun].file;
-    if ordered.iter().all(|site| funs[site.fun].file == *home_file) {
-        return Ok(None);
-    }
+    home_file: &str,
+) -> Result<String, String> {
     let Some(Some(home)) = modules.get(home_file) else {
         return Err(format!(
             "the crate or module path of {home_file} is not known"
@@ -797,16 +962,28 @@ fn reachable(
             ));
         }
     }
-    Ok(Some(home.place.path_text()))
+    Ok(home.place.path_text())
 }
 
-fn analyze(fun: &Fun, from: usize, to: usize) -> Result<Facts, String> {
+/// What crosses into and out of the helper for one copy, and why the helper would drop a value
+/// the window creates earlier than the function did, if it would. That refusal is reported only
+/// after the more specific ones (a generic, a name meaning another item).
+fn analyze(
+    fun: &Fun,
+    from: usize,
+    to: usize,
+    scope: Option<&Scope>,
+) -> Result<(Facts, Option<String>), String> {
     let env = outer_bindings(fun, from);
     let mut walk = Walk {
         env: &env,
+        scope,
         introduced: Vec::new(),
+        lets: Vec::new(),
+        copies: BTreeMap::new(),
         uses: BTreeMap::new(),
         order: Vec::new(),
+        copying: false,
     };
     for piece in fun.stmts.iter().take(to).skip(from) {
         walk.stmt(&piece.stmt)?;
@@ -826,20 +1003,28 @@ fn analyze(fun: &Fun, from: usize, to: usize) -> Result<Facts, String> {
         let Some(ty) = outer.ty.clone() else {
             return Err(UNTYPED.to_owned());
         };
-        let uses = walk.uses.get(name).map_or(&[][..], Vec::as_slice);
-        let pass = pass_for(
+        let crossing = Crossing {
             name,
-            &ty,
-            outer.mutable,
-            uses,
-            reads(&fun.file, later, name),
-        )?;
+            kind: Kind::of(&ty, scope),
+            mutable: outer.mutable,
+            uses: walk.uses.get(name).map_or(&[][..], Vec::as_slice),
+            read_later: reads(&fun.file, later, name),
+            borrowed_before: borrowed_before(fun, from, name, scope),
+        };
+        let pass = pass_for(&crossing)?;
         params.push(Param {
             name: name.clone(),
             ty,
             pass,
         });
     }
+    let outputs = outputs(fun, &walk, later)?;
+    let dropped = walk.dropped_in_helper(&outputs).err();
+    Ok((Facts { params, outputs }, dropped))
+}
+
+/// The values the window defines that later code may read, which the helper returns.
+fn outputs(fun: &Fun, walk: &Walk<'_>, later: &str) -> Result<Vec<Output>, String> {
     let mut outputs = Vec::new();
     for (name, ty, mutable) in &walk.introduced {
         if !reads(&fun.file, later, name) {
@@ -861,10 +1046,12 @@ fn analyze(fun: &Fun, from: usize, to: usize) -> Result<Facts, String> {
             mutable: *mutable,
         });
     }
-    Ok(Facts { params, outputs })
+    Ok(outputs)
 }
 
-/// The typed parameters and the simple `let` bindings before the window.
+/// The typed parameters and the simple `let` bindings before the window. A name a destructuring
+/// or `let .. else` pattern binds, or a macro statement may bind, loses its type: it may no
+/// longer be the parameter or `let` that wrote one.
 fn outer_bindings(fun: &Fun, from: usize) -> BTreeMap<String, Outer> {
     let mut env = BTreeMap::new();
     for input in &fun.signature.inputs {
@@ -883,60 +1070,182 @@ fn outer_bindings(fun: &Fun, from: usize) -> BTreeMap<String, Outer> {
         );
     }
     for piece in fun.stmts.iter().take(from) {
-        if let Some((name, ty, mutable)) = simple_let(&piece.stmt) {
-            env.insert(name, Outer { ty, mutable });
+        match &piece.stmt {
+            syn::Stmt::Local(local) => {
+                if let Some((name, ty, mutable)) = simple_let(&piece.stmt) {
+                    env.insert(name, Outer { ty, mutable });
+                } else {
+                    let mut names = BTreeSet::new();
+                    rust_scope::pattern_names(&local.pat, &mut names);
+                    for name in names {
+                        env.insert(
+                            name,
+                            Outer {
+                                ty: None,
+                                mutable: false,
+                            },
+                        );
+                    }
+                }
+            }
+            syn::Stmt::Macro(statement) if !plain_macro(&statement.mac) => {
+                let words = rust_scope::words(&fun.file, &piece.text);
+                for name in words.free.iter().chain(words.bound.iter()) {
+                    if let Some(outer) = env.get_mut(name) {
+                        outer.ty = None;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     env
 }
 
-/// How the helper must take `name`, or why no way is safe.
-fn pass_for(
-    name: &str,
-    ty: &str,
-    mutable: bool,
-    uses: &[Use],
-    read_later: bool,
-) -> Result<Pass, String> {
-    let mutating = mutable
-        && uses
+fn plain_macro(mac: &syn::Macro) -> bool {
+    mac.path
+        .get_ident()
+        .is_some_and(|ident| PLAIN_MACROS.contains(&ident.to_string().as_str()))
+}
+
+/// Whether a statement before the window may have left a borrow of `name` alive: one that
+/// mentions it and is not a `let` of an owned primitive or `String`, nor a printing macro. A
+/// `let` that binds `name` again starts over.
+fn borrowed_before(fun: &Fun, from: usize, name: &str, scope: Option<&Scope>) -> bool {
+    let (Some(first), Some(window)) = (fun.stmts.first(), fun.stmts.get(from)) else {
+        return true;
+    };
+    let Some(prefix) = fun.source.get(first.start..window.start) else {
+        return true;
+    };
+    let mentions = crate::lexical::occurrences(&fun.file, prefix, name)
+        .into_iter()
+        .filter(|found| found.context.is_code() && !member(prefix, found.start))
+        .map(|found| first.start + found.start)
+        .collect::<Vec<_>>();
+    let mut borrowed = false;
+    for piece in fun.stmts.iter().take(from) {
+        if mentions
             .iter()
-            .any(|how| matches!(how, Use::Receiver | Use::Borrow));
-    if is_copy(ty) {
-        return match (mutating, read_later) {
-            (false, _) => Ok(Pass::Value),
-            (true, false) => Ok(Pass::ValueMut),
-            (true, true) => Err(format!(
-                "the window may mutate `{name}` through a method or a borrow, and `{name}` is read after it"
-            )),
-        };
+            .any(|at| (piece.start..piece.end).contains(at))
+            && !holds_no_borrow(&piece.stmt, scope)
+        {
+            borrowed = true;
+        }
+        if let syn::Stmt::Local(local) = &piece.stmt {
+            let mut names = BTreeSet::new();
+            rust_scope::pattern_names(&local.pat, &mut names);
+            if names.contains(name) {
+                borrowed = false;
+            }
+        }
     }
-    if ty.strip_prefix('&').is_some_and(reference_is_mut) {
-        return Ok(Pass::Value);
+    borrowed
+}
+
+/// A statement whose result cannot hold a borrow: a `let` of an owned primitive or `String`, or
+/// a printing or asserting macro.
+fn holds_no_borrow(stmt: &syn::Stmt, scope: Option<&Scope>) -> bool {
+    match stmt {
+        syn::Stmt::Local(_) => simple_let(stmt)
+            .and_then(|(_, ty, _)| ty)
+            .is_some_and(|ty| !ty.starts_with('&') && inert_type(&ty, scope)),
+        syn::Stmt::Macro(statement) => {
+            statement.semi_token.is_some() && plain_macro(&statement.mac)
+        }
+        _ => false,
     }
-    if !read_later {
-        return Ok(if mutable { Pass::ValueMut } else { Pass::Value });
+}
+
+/// How the helper must take a binding, or why no way is safe.
+fn pass_for(crossing: &Crossing<'_>) -> Result<Pass, String> {
+    let name = crossing.name;
+    let has = |wanted: &[Use]| crossing.uses.iter().any(|how| wanted.contains(how));
+    let mutating = crossing.mutable && has(&[Use::Receiver, Use::Borrow]);
+    match crossing.kind {
+        Kind::Copy => {
+            return match (mutating, crossing.read_later) {
+                (false, _) => Ok(Pass::Value),
+                (true, false) => Ok(Pass::ValueMut),
+                (true, true) => Err(format!(
+                    "the window may mutate `{name}` through a method or a borrow, and `{name}` is read after it"
+                )),
+            };
+        }
+        Kind::ExclusiveRef => return Ok(Pass::Value),
+        Kind::Inert | Kind::Opaque => {}
     }
-    if uses
+    let shares = crossing
+        .uses
         .iter()
-        .all(|how| matches!(how, Use::Receiver | Use::Place))
-    {
-        return Ok(if mutable {
+        .all(|how| matches!(how, Use::Receiver | Use::Place));
+    let by_reference = || {
+        if crossing.mutable && has(&[Use::Receiver]) {
             Pass::Exclusive
         } else {
             Pass::Shared
-        });
+        }
+    };
+    if crossing.read_later || crossing.borrowed_before {
+        if !shares {
+            return Err(format!(
+                "ownership of `{name}` is unclear: it is read after the window or borrowed before it, and the window moves or borrows it"
+            ));
+        }
+        if crossing.borrowed_before && crossing.mutable && has(&[Use::Receiver]) {
+            return Err(format!(
+                "the window may mutate `{name}` through a method while a borrow taken before the window is alive"
+            ));
+        }
+        return Ok(by_reference());
+    }
+    let owned = if mutating {
+        Pass::ValueMut
+    } else {
+        Pass::Value
+    };
+    if crossing.kind == Kind::Inert {
+        return Ok(owned);
+    }
+    if shares {
+        return Ok(by_reference());
+    }
+    if has(&[Use::Value]) && !has(&[Use::Part, Use::Borrow]) {
+        return Ok(owned);
     }
     Err(format!(
-        "ownership of `{name}` is unclear: it is read after the window, and the window moves or borrows it"
+        "the helper would own `{name}` and drop it when it returns, earlier than the function did, and `{name}` may have a `Drop`"
     ))
 }
 
-fn is_copy(ty: &str) -> bool {
-    match ty.strip_prefix('&') {
-        Some(rest) => !reference_is_mut(rest),
-        None => COPY_TYPES.contains(&ty),
+/// Whether a written type is `Copy`: a primitive, a shared reference, or a standard type the
+/// module's imports resolve.
+fn copy_type(ty: &str, scope: Option<&Scope>) -> bool {
+    if let Some(rest) = ty.strip_prefix('&') {
+        return !reference_is_mut(rest);
     }
+    COPY_TYPES.contains(&ty)
+        || standard_path(ty, scope).is_some_and(|path| STD_COPY_TYPES.contains(&path.as_str()))
+}
+
+/// Whether dropping a value of a written type has no observable effect: it is `Copy`, or a
+/// standard owned type whose `Drop` only frees memory.
+fn inert_type(ty: &str, scope: Option<&Scope>) -> bool {
+    copy_type(ty, scope)
+        || standard_path(ty, scope).is_some_and(|path| STD_OWNED_TYPES.contains(&path.as_str()))
+}
+
+/// The path a type name resolves to without its leading `::`: `std::time::Duration`, or
+/// `prelude::String` for a name nothing in the module declares or imports.
+fn standard_path(ty: &str, scope: Option<&Scope>) -> Option<String> {
+    if ty.contains("::") {
+        return Some(ty.trim_start_matches("::").to_owned());
+    }
+    let meaning = scope?.meaning(ty);
+    if let Some(path) = meaning.strip_prefix("::") {
+        return Some(path.to_owned());
+    }
+    (meaning == "the prelude or an extern crate").then(|| format!("prelude::{ty}"))
 }
 
 /// Whether the text after a reference's `&` (`'a mut T`, `mut T`, `T`) is mutable.
@@ -980,41 +1289,126 @@ fn binding(pat: &syn::Pat) -> Option<(String, Option<String>, bool)> {
 /// What a window reads from outside it and binds itself, statement by statement.
 struct Walk<'a> {
     env: &'a BTreeMap<String, Outer>,
+    scope: Option<&'a Scope>,
     introduced: Vec<(String, Option<String>, bool)>,
+    /// Every `let` of the window in order, and whether its value provably has no observable
+    /// `Drop`.
+    lets: Vec<(String, bool)>,
+    /// Whether each binding the window introduced so far is provably `Copy`.
+    copies: BTreeMap<String, bool>,
     uses: BTreeMap<String, Vec<Use>>,
     order: Vec<String>,
+    /// The value being read is `Copy` (a `let` typed so, a cast, a comparison), so a field
+    /// read copies it rather than moving it out.
+    copying: bool,
 }
 
 impl Walk<'_> {
     fn stmt(&mut self, stmt: &syn::Stmt) -> Result<(), String> {
         match stmt {
-            syn::Stmt::Local(local) => {
-                if local
-                    .init
-                    .as_ref()
-                    .is_some_and(|init| init.diverge.is_some())
-                {
-                    return Err("the window leaves the function".to_owned());
-                }
-                if let Some(init) = &local.init {
-                    self.expr(&init.expr, Use::Value)?;
-                }
-                let Some((name, ty, mutable)) = binding(&local.pat) else {
-                    return Err("the window is not straight-line".to_owned());
-                };
-                if let Some(existing) = self.introduced.iter_mut().find(|item| item.0 == name) {
-                    existing.1 = ty;
-                    existing.2 = mutable;
-                } else {
-                    self.introduced.push((name, ty, mutable));
-                }
-                Ok(())
-            }
-            syn::Stmt::Expr(expr, _) => self.expr(expr, Use::Value),
+            syn::Stmt::Local(local) => self.local(local),
+            syn::Stmt::Expr(expr, _) => self.copying_expr(false, expr, Use::Value),
             syn::Stmt::Item(_) | syn::Stmt::Macro(_) => {
                 Err("the window is not straight-line".to_owned())
             }
         }
+    }
+
+    fn local(&mut self, local: &syn::Local) -> Result<(), String> {
+        if local
+            .init
+            .as_ref()
+            .is_some_and(|init| init.diverge.is_some())
+        {
+            return Err("the window leaves the function".to_owned());
+        }
+        let bound = binding(&local.pat);
+        let written = bound.as_ref().and_then(|(_, ty, _)| ty.clone());
+        let copy_written = written
+            .as_deref()
+            .is_some_and(|ty| copy_type(ty, self.scope));
+        if let Some(init) = &local.init {
+            self.copying_expr(copy_written, &init.expr, Use::Value)?;
+        }
+        let Some((name, ty, mutable)) = bound else {
+            return Err("the window is not straight-line".to_owned());
+        };
+        let copy = match &written {
+            Some(_) => copy_written,
+            None => local
+                .init
+                .as_ref()
+                .is_some_and(|init| self.copy_expr(&init.expr)),
+        };
+        let inert = copy
+            || written
+                .as_deref()
+                .is_some_and(|ty| inert_type(ty, self.scope));
+        self.copies.insert(name.clone(), copy);
+        self.lets.push((name.clone(), inert));
+        if let Some(existing) = self.introduced.iter_mut().find(|item| item.0 == name) {
+            existing.1 = ty;
+            existing.2 = mutable;
+        } else {
+            self.introduced.push((name, ty, mutable));
+        }
+        Ok(())
+    }
+
+    /// Refuses a binding the window creates, does not hand back, and that may run a `Drop`
+    /// with an effect: the helper would drop it when it returns instead of where the function
+    /// did (a lock guard released early).
+    fn dropped_in_helper(&self, outputs: &[Output]) -> Result<(), String> {
+        for (index, (name, inert)) in self.lets.iter().enumerate() {
+            let last = !self.lets[index + 1..]
+                .iter()
+                .any(|(other, _)| other == name);
+            let returned = last && outputs.iter().any(|output| output.name == *name);
+            if !inert && !returned {
+                return Err(format!(
+                    "`{name}` is created in the window and may have a `Drop`; the helper would drop it when it returns, earlier than the function did"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an expression's value is provably `Copy`: literals, casts, comparisons, and
+    /// arithmetic over `Copy` bindings.
+    fn copy_expr(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Lit(_) | syn::Expr::Cast(_) => true,
+            syn::Expr::Paren(inner) => self.copy_expr(&inner.expr),
+            syn::Expr::Unary(inner) => {
+                !matches!(inner.op, syn::UnOp::Deref(_)) && self.copy_expr(&inner.expr)
+            }
+            syn::Expr::Binary(binary) if compares(&binary.op) => true,
+            syn::Expr::Binary(binary) => {
+                !assigns(&binary.op)
+                    && self.copy_expr(&binary.left)
+                    && self.copy_expr(&binary.right)
+            }
+            syn::Expr::Path(path) if path.qself.is_none() => {
+                path.path.get_ident().is_some_and(|ident| {
+                    let name = ident.to_string();
+                    if self.introduced.iter().any(|item| item.0 == name) {
+                        return self.copies.get(&name).copied().unwrap_or(false);
+                    }
+                    self.env
+                        .get(&name)
+                        .and_then(|outer| outer.ty.as_deref())
+                        .is_some_and(|ty| copy_type(ty, self.scope))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn copying_expr(&mut self, copying: bool, expr: &syn::Expr, how: Use) -> Result<(), String> {
+        let saved = std::mem::replace(&mut self.copying, copying);
+        let result = self.expr(expr, how);
+        self.copying = saved;
+        result
     }
 
     fn expr(&mut self, expr: &syn::Expr, how: Use) -> Result<(), String> {
@@ -1023,12 +1417,12 @@ impl Walk<'_> {
             syn::Expr::Paren(inner) => self.expr(&inner.expr, how),
             syn::Expr::Reference(inner) => self.expr(&inner.expr, Use::Borrow),
             syn::Expr::Unary(inner) => self.expr(&inner.expr, Use::Value),
-            syn::Expr::Cast(inner) => self.expr(&inner.expr, Use::Value),
+            syn::Expr::Cast(inner) => self.copying_expr(true, &inner.expr, Use::Value),
             syn::Expr::Field(field) => {
-                let base = if how == Use::Receiver {
-                    Use::Receiver
-                } else {
-                    Use::Place
+                let base = match how {
+                    Use::Receiver => Use::Receiver,
+                    Use::Value | Use::Part if !self.copying => Use::Part,
+                    _ => Use::Place,
                 };
                 self.expr(&field.base, base)
             }
@@ -1037,16 +1431,20 @@ impl Walk<'_> {
                 if assigns(&binary.op) {
                     self.outer_write(&binary.left)?;
                 }
-                self.expr(&binary.left, Use::Value)?;
-                self.expr(&binary.right, Use::Value)
+                let copying = self.copying
+                    || compares(&binary.op)
+                    || (assigns(&binary.op) && self.copy_expr(&binary.left));
+                self.copying_expr(copying, &binary.left, Use::Value)?;
+                self.copying_expr(copying, &binary.right, Use::Value)
             }
             syn::Expr::Assign(assign) => {
                 self.outer_write(&assign.left)?;
-                self.expr(&assign.right, Use::Value)
+                let copying = self.copy_expr(&assign.left);
+                self.copying_expr(copying, &assign.right, Use::Value)
             }
             syn::Expr::Index(index) => {
                 self.expr(&index.expr, Use::Place)?;
-                self.expr(&index.index, Use::Value)
+                self.copying_expr(false, &index.index, Use::Value)
             }
             syn::Expr::MethodCall(call) => {
                 if is_self(&call.receiver) {
@@ -1054,15 +1452,15 @@ impl Walk<'_> {
                 }
                 self.expr(&call.receiver, Use::Receiver)?;
                 for argument in &call.args {
-                    self.expr(argument, Use::Value)?;
+                    self.copying_expr(false, argument, Use::Value)?;
                 }
                 Ok(())
             }
             syn::Expr::Tuple(tuple) => self.values(&tuple.elems),
             syn::Expr::Array(array) => self.values(&array.elems),
             syn::Expr::Repeat(repeat) => {
-                self.expr(&repeat.expr, Use::Value)?;
-                self.expr(&repeat.len, Use::Value)
+                self.copying_expr(false, &repeat.expr, Use::Value)?;
+                self.copying_expr(false, &repeat.len, Use::Value)
             }
             syn::Expr::Return(_)
             | syn::Expr::Break(_)
@@ -1079,7 +1477,7 @@ impl Walk<'_> {
         exprs: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
     ) -> Result<(), String> {
         for expr in exprs {
-            self.expr(expr, Use::Value)?;
+            self.copying_expr(false, expr, Use::Value)?;
         }
         Ok(())
     }
@@ -1140,6 +1538,22 @@ fn is_self(expr: &syn::Expr) -> bool {
     matches!(expr, syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self"))
 }
 
+/// Comparisons and boolean operators: their operands are read by reference or are `bool`, and
+/// the result is a `bool`.
+const fn compares(op: &syn::BinOp) -> bool {
+    matches!(
+        op,
+        syn::BinOp::Eq(_)
+            | syn::BinOp::Ne(_)
+            | syn::BinOp::Lt(_)
+            | syn::BinOp::Le(_)
+            | syn::BinOp::Gt(_)
+            | syn::BinOp::Ge(_)
+            | syn::BinOp::And(_)
+            | syn::BinOp::Or(_)
+    )
+}
+
 const fn assigns(op: &syn::BinOp) -> bool {
     matches!(
         op,
@@ -1162,10 +1576,10 @@ fn build_window(
     body: &str,
     ordered: &[Site],
     facts: &Facts,
-    prefix: Option<&str>,
+    (helper_file, prefix): (&str, Option<&str>),
     taken: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Window, String> {
-    let helper_file = funs[ordered[0].fun].file.clone();
+    let helper_file = helper_file.to_owned();
     let Some(source) = read_source(state.root(), &helper_file) else {
         return Err("the edit does not parse".to_owned());
     };
@@ -1198,14 +1612,14 @@ fn build_window(
     } else {
         format!("{}\n", funs[ordered[0].fun].cfg)
     };
+    let mut appended = helper_text(&cfg, files.len() > 1, &helper, facts, body);
+    if source.contains("\r\n") {
+        appended = appended.replace('\n', "\r\n");
+    }
     edits
         .entry(helper_file.clone())
         .or_default()
-        .push(ByteEdit::new(
-            source.len(),
-            source.len(),
-            helper_text(&cfg, files.len() > 1, &helper, facts, body),
-        ));
+        .push(ByteEdit::new(source.len(), source.len(), appended));
     if !files_parse(state, &edits) {
         return Err("the edit does not parse".to_owned());
     }
@@ -1418,9 +1832,22 @@ fn site_row(fun: &Fun, site: &Site, reason: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pass, Use, extract_window, pass_for};
+    use super::{Crossing, Kind, Pass, Use, extract_window, pass_for};
     use crate::test_support::fixture_state;
     use blazingly_json::{Value, json};
+
+    /// How a binding of a type that is `Copy`, inert, or neither, crosses into the helper.
+    fn pass(ty: &str, mutable: bool, uses: &[Use], later: bool, before: bool) -> Option<Pass> {
+        let crossing = Crossing {
+            name: "x",
+            kind: Kind::of(ty, None),
+            mutable,
+            uses,
+            read_later: later,
+            borrowed_before: before,
+        };
+        pass_for(&crossing).ok()
+    }
 
     #[test]
     fn a_repository_without_a_window_plans_nothing() {
@@ -1445,19 +1872,41 @@ mod tests {
 
     #[test]
     fn copy_values_pass_by_value_and_owned_values_read_later_pass_by_reference() {
-        let value = pass_for("n", "u32", false, &[Use::Value], true);
-        assert!(matches!(value, Ok(Pass::Value)));
-        let shared = pass_for("name", "String", false, &[Use::Receiver], true);
-        assert!(matches!(shared, Ok(Pass::Shared)));
-        let exclusive = pass_for("buf", "String", true, &[Use::Receiver], true);
-        assert!(matches!(exclusive, Ok(Pass::Exclusive)));
-        let dead = pass_for("name", "String", false, &[Use::Value], false);
-        assert!(matches!(dead, Ok(Pass::Value)));
-        let moved = pass_for("name", "String", false, &[Use::Value], true);
-        assert!(moved.is_err());
-        let mutated_copy = pass_for("n", "u32", true, &[Use::Receiver], true);
-        assert!(mutated_copy.is_err());
-        let reference = pass_for("out", "&mut String", false, &[Use::Receiver], true);
-        assert!(matches!(reference, Ok(Pass::Value)));
+        let value = pass("u32", false, &[Use::Value], true, false);
+        assert!(matches!(value, Some(Pass::Value)));
+        let shared = pass("String", false, &[Use::Receiver], true, false);
+        assert!(matches!(shared, Some(Pass::Shared)));
+        let exclusive = pass("String", true, &[Use::Receiver], true, false);
+        assert!(matches!(exclusive, Some(Pass::Exclusive)));
+        let dead = pass("String", false, &[Use::Value], false, false);
+        assert!(matches!(dead, Some(Pass::Value)));
+        let moved = pass("String", false, &[Use::Value], true, false);
+        assert!(moved.is_none());
+        let mutated_copy = pass("u32", true, &[Use::Receiver], true, false);
+        assert!(mutated_copy.is_none());
+        let reference = pass("&mut String", false, &[Use::Receiver], true, false);
+        assert!(matches!(reference, Some(Pass::Value)));
+    }
+
+    #[test]
+    fn a_borrow_taken_before_the_window_keeps_the_binding_with_the_caller() {
+        let read = pass("String", false, &[Use::Receiver], false, true);
+        assert!(matches!(read, Some(Pass::Shared)));
+        let moved = pass("String", false, &[Use::Value], false, true);
+        assert!(moved.is_none());
+        let mutated = pass("String", true, &[Use::Receiver], false, true);
+        assert!(mutated.is_none());
+    }
+
+    #[test]
+    fn a_value_that_may_have_a_drop_stays_owned_by_the_caller() {
+        let guard = pass("Guard", false, &[Use::Receiver], false, false);
+        assert!(matches!(guard, Some(Pass::Shared)));
+        let moved_on = pass("Guard", false, &[Use::Value], false, false);
+        assert!(matches!(moved_on, Some(Pass::Value)));
+        let field_moved = pass("Guard", false, &[Use::Part], false, false);
+        assert!(field_moved.is_none());
+        let field_moved_read_later = pass("Person", false, &[Use::Part], true, false);
+        assert!(field_moved_read_later.is_none());
     }
 }

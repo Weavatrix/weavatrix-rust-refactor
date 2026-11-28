@@ -15,13 +15,74 @@
 //!   a glob, or from outside every module (prelude, extern crate) — and [`disagreement`] names
 //!   the first word of a text that means different things in two scopes.
 //!
+//! * `x.bump()` is `Double::bump` where `Double` is imported and `Triple::bump` where `Triple`
+//!   is. When a text calls a method or an associated function, the traits each module brings
+//!   into scope — imports that may name a trait, `as _` imports, globs, traits declared there —
+//!   must be the same.
+//! * `module_path!()`, `file!()`, `line!()` and the `include*!` macros expand to where they are
+//!   compiled, and a macro this crate cannot see may expand to them.
+//! * `src/util.rs` is in the library, but `src/main.rs` may also compile it with `mod util;`.
+//!   Such a file, and every file when a crate root has a `#[path]` module, is not placed.
+//!
 //! Every answer leans to "different": a name an item-level macro may declare, a macro found by
 //! textual scope, or a `self::` / `super::` path counts as a disagreement between two modules.
 
 use crate::evidence::read_source;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::spanned::Spanned;
 use weavatrix_rust::RepositoryState;
+
+/// Macros that expand to where they are compiled: two modules never read them the same way.
+const LOCATION_MACROS: [&str; 7] = [
+    "module_path",
+    "file",
+    "line",
+    "column",
+    "include",
+    "include_str",
+    "include_bytes",
+];
+
+/// Item-level macros whose declarations are named in their own tokens.
+const DECLARING_MACROS: [&str; 2] = ["thread_local", "lazy_static"];
+
+/// Standard-library types an import may name that are not traits, so importing one never
+/// changes what a method call resolves to.
+const STD_TYPES: [&str; 32] = [
+    "Arc",
+    "BTreeMap",
+    "BTreeSet",
+    "BinaryHeap",
+    "Box",
+    "Cell",
+    "Command",
+    "Cow",
+    "Duration",
+    "Entry",
+    "File",
+    "HashMap",
+    "HashSet",
+    "Instant",
+    "LinkedList",
+    "Mutex",
+    "OnceCell",
+    "OnceLock",
+    "Ordering",
+    "OsStr",
+    "OsString",
+    "Path",
+    "PathBuf",
+    "PhantomData",
+    "Rc",
+    "RefCell",
+    "RwLock",
+    "String",
+    "SystemTime",
+    "Vec",
+    "VecDeque",
+    "Weak",
+];
 
 /// Macros every module sees the same way: the standard library's.
 const STD_MACROS: [&str; 33] = [
@@ -130,8 +191,68 @@ pub(super) struct FileModule {
     pub path: Vec<String>,
 }
 
+/// A repository's crate layout, read once per plan: which `src/` files a crate root other than
+/// the library may compile too.
+pub(super) struct Layout<'a> {
+    state: &'a RepositoryState,
+    /// Per package: the file modules `src/main.rs` declares, or `None` when some crate root has
+    /// a `#[path]` module or does not parse, so no `src/` file is placed.
+    others: RefCell<BTreeMap<String, Option<BTreeSet<String>>>>,
+    /// Per package: whether its manifest names edition 2021 or later.
+    editions: RefCell<BTreeMap<String, bool>>,
+}
+
+impl<'a> Layout<'a> {
+    pub(super) fn new(state: &'a RepositoryState) -> Self {
+        Self {
+            state,
+            others: RefCell::new(BTreeMap::new()),
+            editions: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    /// Whether the crate of `place` is edition 2021 or later, where a trait never stands as a
+    /// bare type: a name used as one is a type.
+    pub(super) fn modern(&self, place: &Place) -> bool {
+        let mut editions = self.editions.borrow_mut();
+        *editions.entry(place.package.clone()).or_insert_with(|| {
+            read_source(self.state.root(), &format!("{}Cargo.toml", place.package))
+                .is_some_and(|manifest| modern_manifest(&manifest))
+        })
+    }
+
+    /// Whether a crate root other than `root` may compile `src/<first>` too.
+    fn included_elsewhere(&self, package: &str, root: &str, first: &str) -> bool {
+        let mut others = self.others.borrow_mut();
+        others
+            .entry(package.to_owned())
+            .or_insert_with(|| other_roots(self.state, package, root))
+            .as_ref()
+            .is_none_or(|declared| declared.contains(first))
+    }
+}
+
+/// Whether a manifest's `[package]` names an edition of 2021 or later; an inherited or missing
+/// edition (2015) is not.
+fn modern_manifest(manifest: &str) -> bool {
+    manifest.lines().any(|line| {
+        let Some(value) = line.trim().strip_prefix("edition") else {
+            return false;
+        };
+        let Some(value) = value.trim_start().strip_prefix('=') else {
+            return false;
+        };
+        value
+            .trim()
+            .trim_matches('"')
+            .parse::<u32>()
+            .is_ok_and(|year| year >= 2021)
+    })
+}
+
 /// The crate and module of `file`, or `None` when the layout does not say.
-pub(super) fn file_module(state: &RepositoryState, file: &str) -> Option<FileModule> {
+pub(super) fn file_module(layout: &Layout<'_>, file: &str) -> Option<FileModule> {
+    let state = layout.state;
     let normalized = file.replace('\\', "/");
     let stem = normalized.strip_suffix(".rs")?;
     let parts = stem.split('/').collect::<Vec<_>>();
@@ -145,7 +266,7 @@ pub(super) fn file_module(state: &RepositoryState, file: &str) -> Option<FileMod
             package.push('/');
         }
         if exists(state, &format!("{package}Cargo.toml")) {
-            return target(state, &package, part, &parts[index + 1..]);
+            return target(layout, &package, part, &parts[index + 1..]);
         }
     }
     None
@@ -164,7 +285,7 @@ fn crate_root(package: &str, krate: &str, root: String) -> FileModule {
     }
 }
 
-fn target(state: &RepositoryState, package: &str, kind: &str, rest: &[&str]) -> Option<FileModule> {
+fn target(layout: &Layout<'_>, package: &str, kind: &str, rest: &[&str]) -> Option<FileModule> {
     let file = |tail: &str| format!("{package}{kind}/{tail}.rs");
     match (kind, rest) {
         ("src", ["lib"]) => Some(crate_root(package, "lib", file("lib"))),
@@ -180,7 +301,7 @@ fn target(state: &RepositoryState, package: &str, kind: &str, rest: &[&str]) -> 
             file(&format!("bin/{name}/main")),
         )),
         ("src", ["bin", ..]) | (_, []) => None,
-        ("src", modules) => library_module(state, package, modules),
+        ("src", modules) => library_module(layout, package, modules),
         (_, [name]) => Some(crate_root(package, &format!("{kind}:{name}"), file(name))),
         (_, [name, "main"]) => Some(crate_root(
             package,
@@ -191,7 +312,8 @@ fn target(state: &RepositoryState, package: &str, kind: &str, rest: &[&str]) -> 
     }
 }
 
-fn library_module(state: &RepositoryState, package: &str, modules: &[&str]) -> Option<FileModule> {
+fn library_module(layout: &Layout<'_>, package: &str, modules: &[&str]) -> Option<FileModule> {
+    let state = layout.state;
     let lib = format!("{package}src/lib.rs");
     let main = format!("{package}src/main.rs");
     let (krate, root) = if exists(state, &lib) {
@@ -205,11 +327,91 @@ fn library_module(state: &RepositoryState, package: &str, modules: &[&str]) -> O
     if modules.is_empty() || !modules.iter().all(|module| is_ident(module)) {
         return None;
     }
+    if layout.included_elsewhere(package, &root, modules[0]) {
+        return None;
+    }
     let mut module = crate_root(package, krate, root);
     module
         .path
         .extend(modules.iter().map(|segment| (*segment).to_owned()));
     Some(module)
+}
+
+/// The file modules `src/main.rs` declares when it is not `root`, or `None` when a binary, test,
+/// example or bench root has a `#[path]` module or does not parse: it may compile any file.
+fn other_roots(state: &RepositoryState, package: &str, root: &str) -> Option<BTreeSet<String>> {
+    let main = format!("{package}src/main.rs");
+    let mut roots = vec![main.clone()];
+    for directory in ["src/bin", "tests", "examples", "benches"] {
+        roots.extend(rust_files(state, &format!("{package}{directory}")));
+    }
+    let mut declared = BTreeSet::new();
+    for other in roots.into_iter().filter(|other| other != root) {
+        let Some(source) = read_source(state.root(), &other) else {
+            continue;
+        };
+        if !source.contains("mod") {
+            continue;
+        }
+        let parsed = syn::parse_file(&source).ok()?;
+        if has_path_module(&parsed.items) {
+            return None;
+        }
+        if other == main {
+            declared.extend(parsed.items.iter().filter_map(|item| match item {
+                syn::Item::Mod(module) if module.content.is_none() => {
+                    Some(module.ident.to_string())
+                }
+                _ => None,
+            }));
+        }
+    }
+    Some(declared)
+}
+
+/// The `.rs` files directly in `directory` and its `name/main.rs` roots.
+fn rust_files(state: &RepositoryState, directory: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(state.root().join(directory)) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if path.is_dir() {
+            let main = format!("{directory}/{name}/main.rs");
+            if exists(state, &main) {
+                files.push(main);
+            }
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(format!("{directory}/{name}"));
+        }
+    }
+    files
+}
+
+/// Whether `items`, inline modules included, hold a `#[path]` module.
+fn has_path_module(items: &[syn::Item]) -> bool {
+    items.iter().any(|item| {
+        let syn::Item::Mod(module) = item else {
+            return false;
+        };
+        module.attrs.iter().any(|attribute| {
+            attribute.path().is_ident("path")
+                || (attribute.path().is_ident("cfg_attr")
+                    && contains_word(&quote_attribute(attribute), "path"))
+        }) || module
+            .content
+            .as_ref()
+            .is_some_and(|(_, inner)| has_path_module(inner))
+    })
+}
+
+fn quote_attribute(attribute: &syn::Attribute) -> String {
+    match &attribute.meta {
+        syn::Meta::List(list) => list.tokens.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn is_ident(word: &str) -> bool {
@@ -240,6 +442,8 @@ struct Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Place {
     pub krate: String,
+    /// The package directory, empty or ending in `/`.
+    package: String,
     steps: Vec<Step>,
 }
 
@@ -285,13 +489,13 @@ impl Place {
 /// The module that holds byte `offset` of `file`: the file's module, then every inline
 /// `mod name { ... }` around the offset. Also returns that module's own items.
 pub(super) fn place_at<'a>(
-    state: &RepositoryState,
+    layout: &Layout<'_>,
     file: &str,
     parsed: &'a syn::File,
     offset: usize,
 ) -> Option<(Place, &'a [syn::Item])> {
-    let module = file_module(state, file)?;
-    let mut steps = file_steps(state, &module)?;
+    let module = file_module(layout, file)?;
+    let mut steps = file_steps(layout.state, &module)?;
     let mut path = module.path.clone();
     let mut items = parsed.items.as_slice();
     'descend: loop {
@@ -320,6 +524,7 @@ pub(super) fn place_at<'a>(
     Some((
         Place {
             krate: module.krate,
+            package: module.package,
             steps,
         },
         items,
@@ -327,11 +532,12 @@ pub(super) fn place_at<'a>(
 }
 
 /// The module of a whole file, for an item appended at its end.
-pub(super) fn file_place(state: &RepositoryState, file: &str) -> Option<Place> {
-    let module = file_module(state, file)?;
-    let steps = file_steps(state, &module)?;
+pub(super) fn file_place(layout: &Layout<'_>, file: &str) -> Option<Place> {
+    let module = file_module(layout, file)?;
+    let steps = file_steps(layout.state, &module)?;
     Some(Place {
         krate: module.krate,
+        package: module.package,
         steps,
     })
 }
@@ -435,6 +641,16 @@ pub(super) struct Scope {
     globs: BTreeSet<String>,
     /// The tokens of item-level macro invocations: any name in them may be declared there.
     macro_text: String,
+    /// An item-level macro (`include!`, a crate's own macro) may declare any name here.
+    opaque: bool,
+    /// What may bring a trait into scope here — imports that may name one, `as _` imports,
+    /// globs, declared traits, opaque macros — each with the name an import is known by, which
+    /// a use as a bare type clears.
+    traits: BTreeMap<String, Option<String>>,
+    /// Names the module's items use as a bare type: `x: Value`, `-> Vec<Graph>`.
+    types: BTreeSet<String>,
+    /// Edition 2021 or later, where a trait never stands as a bare type.
+    modern: bool,
 }
 
 impl Scope {
@@ -447,6 +663,7 @@ impl Scope {
         let mut leaves = Vec::new();
         for item in items {
             scope.note(item, &mut leaves);
+            item_types(item, &mut scope.types);
         }
         let first = leaves
             .iter()
@@ -457,6 +674,13 @@ impl Scope {
             .collect::<BTreeMap<_, _>>();
         for leaf in &leaves {
             let target = scope.normalize(&leaf.path, leaf.absolute, Some(&first));
+            if leaf.glob {
+                scope.traits.insert(format!("use {target}::*"), None);
+            } else if may_name_a_trait(leaf, &target) {
+                scope
+                    .traits
+                    .insert(format!("use {target}"), leaf.alias.clone());
+            }
             match &leaf.alias {
                 _ if leaf.glob => {
                     scope.globs.insert(target);
@@ -467,7 +691,41 @@ impl Scope {
                 None => {}
             }
         }
+        if scope.opaque {
+            let here = scope.path.join("::");
+            scope.traits.insert(
+                format!("whatever an item-level macro in {here} brings"),
+                None,
+            );
+        }
         scope
+    }
+
+    /// The same scope, knowing whether its crate is edition 2021 or later.
+    pub(super) const fn in_edition(mut self, modern: bool) -> Self {
+        self.modern = modern;
+        self
+    }
+
+    /// What may bring a trait into scope here: an import its module uses as a bare type, in
+    /// edition 2021 or later, names a type instead.
+    fn possible_traits(&self) -> BTreeSet<&str> {
+        self.traits
+            .iter()
+            .filter(|(_, name)| {
+                !(self.modern && name.as_ref().is_some_and(|name| self.types.contains(name)))
+            })
+            .map(|(entry, _)| entry.as_str())
+            .collect()
+    }
+
+    /// The first thing that may bring a trait into scope in one of the two modules but not the
+    /// other, or `None` when both bring the same.
+    fn trait_difference(&self, other: &Self) -> Option<String> {
+        let (mine, theirs) = (self.possible_traits(), other.possible_traits());
+        mine.symmetric_difference(&theirs)
+            .next()
+            .map(|entry| (*entry).to_owned())
     }
 
     fn note(&mut self, item: &syn::Item, leaves: &mut Vec<Leaf>) {
@@ -478,14 +736,24 @@ impl Scope {
             syn::Item::Mod(item) => Some(&item.ident),
             syn::Item::Static(item) => Some(&item.ident),
             syn::Item::Struct(item) => Some(&item.ident),
-            syn::Item::Trait(item) => Some(&item.ident),
-            syn::Item::TraitAlias(item) => Some(&item.ident),
+            syn::Item::Trait(item) => {
+                self.declare_trait(&item.ident);
+                Some(&item.ident)
+            }
+            syn::Item::TraitAlias(item) => {
+                self.declare_trait(&item.ident);
+                Some(&item.ident)
+            }
             syn::Item::Type(item) => Some(&item.ident),
             syn::Item::Union(item) => Some(&item.ident),
             syn::Item::Macro(item) => {
                 if item.ident.is_none() {
                     self.macro_text.push_str(&item.mac.tokens.to_string());
                     self.macro_text.push(' ');
+                    let declaring = item.mac.path.segments.last().is_some_and(|segment| {
+                        DECLARING_MACROS.contains(&segment.ident.to_string().as_str())
+                    });
+                    self.opaque |= !declaring;
                 }
                 item.ident.as_ref()
             }
@@ -517,6 +785,7 @@ impl Scope {
                         other => {
                             self.macro_text.push_str(&quote_tokens(other));
                             self.macro_text.push(' ');
+                            self.opaque = true;
                             false
                         }
                     };
@@ -535,6 +804,7 @@ impl Scope {
             syn::Item::Verbatim(tokens) => {
                 self.macro_text.push_str(&tokens.to_string());
                 self.macro_text.push(' ');
+                self.opaque = true;
                 None
             }
             _ => None,
@@ -542,6 +812,11 @@ impl Scope {
         if let Some(name) = name {
             self.declared.insert(name.to_string());
         }
+    }
+
+    fn declare_trait(&mut self, name: &syn::Ident) {
+        let here = self.path.join("::");
+        self.traits.insert(format!("trait {here}::{name}"), None);
     }
 
     fn normalize(
@@ -591,6 +866,7 @@ impl Scope {
     pub(super) fn is_item(&self, name: &str) -> bool {
         self.declared.contains(name)
             || self.imports.contains_key(name)
+            || self.opaque
             || contains_word(&self.macro_text, name)
     }
 
@@ -601,6 +877,12 @@ impl Scope {
         }
         if let Some(path) = self.imports.get(name) {
             return path.clone();
+        }
+        if self.opaque {
+            return format!(
+                "an item an item-level macro (`include!` or one this plan cannot expand) may declare in {}",
+                self.path.join("::")
+            );
         }
         if contains_word(&self.macro_text, name) {
             return format!("an item a macro may declare in {}", self.path.join("::"));
@@ -618,6 +900,171 @@ impl Scope {
     pub(super) fn path(&self) -> &[String] {
         &self.path
     }
+}
+
+/// Collects the names an item uses as a bare type: in signatures, fields, `impl` self types,
+/// aliases, constants, and typed `let`s at the top of function bodies. A generic parameter of
+/// the item is not the module's name and is left out; inline modules are their own scope and
+/// are skipped.
+fn item_types(item: &syn::Item, names: &mut BTreeSet<String>) {
+    let mut found = BTreeSet::new();
+    let generics = match item {
+        syn::Item::Fn(function) => {
+            function_types(&function.sig, &function.block, &mut found);
+            Some(&function.sig.generics)
+        }
+        syn::Item::Impl(block) => {
+            type_names(&block.self_ty, &mut found);
+            for inner in &block.items {
+                match inner {
+                    syn::ImplItem::Fn(function) => {
+                        function_types(&function.sig, &function.block, &mut found);
+                    }
+                    syn::ImplItem::Const(constant) => type_names(&constant.ty, &mut found),
+                    syn::ImplItem::Type(alias) => type_names(&alias.ty, &mut found),
+                    _ => {}
+                }
+            }
+            Some(&block.generics)
+        }
+        syn::Item::Struct(declaration) => {
+            field_types(&declaration.fields, &mut found);
+            Some(&declaration.generics)
+        }
+        syn::Item::Enum(declaration) => {
+            for variant in &declaration.variants {
+                field_types(&variant.fields, &mut found);
+            }
+            Some(&declaration.generics)
+        }
+        syn::Item::Type(alias) => {
+            type_names(&alias.ty, &mut found);
+            Some(&alias.generics)
+        }
+        syn::Item::Const(constant) => {
+            type_names(&constant.ty, &mut found);
+            None
+        }
+        syn::Item::Static(constant) => {
+            type_names(&constant.ty, &mut found);
+            None
+        }
+        _ => None,
+    };
+    if let Some(generics) = generics {
+        forget_generics(generics, &mut found);
+    }
+    names.extend(found);
+}
+
+/// The types of a function's signature and its top-level typed `let`s, less its own generics.
+fn function_types(signature: &syn::Signature, block: &syn::Block, names: &mut BTreeSet<String>) {
+    let mut found = BTreeSet::new();
+    for input in &signature.inputs {
+        if let syn::FnArg::Typed(typed) = input {
+            type_names(&typed.ty, &mut found);
+        }
+    }
+    if let syn::ReturnType::Type(_, ty) = &signature.output {
+        type_names(ty, &mut found);
+    }
+    block_types(block, &mut found);
+    forget_generics(&signature.generics, &mut found);
+    names.extend(found);
+}
+
+fn forget_generics(generics: &syn::Generics, names: &mut BTreeSet<String>) {
+    for parameter in &generics.params {
+        match parameter {
+            syn::GenericParam::Type(item) => {
+                names.remove(&item.ident.to_string());
+            }
+            syn::GenericParam::Const(item) => {
+                names.remove(&item.ident.to_string());
+            }
+            syn::GenericParam::Lifetime(_) => {}
+        }
+    }
+}
+
+/// The types of a block's top-level typed `let`s, less any item the block declares itself;
+/// nothing when the block imports names of its own.
+fn block_types(block: &syn::Block, names: &mut BTreeSet<String>) {
+    let mut found = BTreeSet::new();
+    let mut local_items = Scope::default();
+    let mut imports = Vec::new();
+    for stmt in &block.stmts {
+        match stmt {
+            syn::Stmt::Local(local) => {
+                if let syn::Pat::Type(typed) = &local.pat {
+                    type_names(&typed.ty, &mut found);
+                }
+            }
+            syn::Stmt::Item(item) => local_items.note(item, &mut imports),
+            _ => {}
+        }
+    }
+    if imports.is_empty() {
+        found.retain(|name| !local_items.is_item(name));
+        names.extend(found);
+    }
+}
+
+fn field_types(fields: &syn::Fields, names: &mut BTreeSet<String>) {
+    for field in fields {
+        type_names(&field.ty, names);
+    }
+}
+
+/// The single-segment paths a type spells as types, its generic arguments included. A trait
+/// object (`dyn Trait`) or an `impl Trait` names traits, not types, and is skipped.
+fn type_names(ty: &syn::Type, names: &mut BTreeSet<String>) {
+    match ty {
+        syn::Type::Path(path) if path.qself.is_none() => {
+            if let [only] = path.path.segments.iter().collect::<Vec<_>>().as_slice() {
+                names.insert(only.ident.to_string());
+            }
+            for segment in &path.path.segments {
+                if let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments {
+                    for argument in &arguments.args {
+                        if let syn::GenericArgument::Type(inner) = argument {
+                            type_names(inner, names);
+                        }
+                    }
+                }
+            }
+        }
+        syn::Type::Reference(inner) => type_names(&inner.elem, names),
+        syn::Type::Slice(inner) => type_names(&inner.elem, names),
+        syn::Type::Array(inner) => type_names(&inner.elem, names),
+        syn::Type::Ptr(inner) => type_names(&inner.elem, names),
+        syn::Type::Paren(inner) => type_names(&inner.elem, names),
+        syn::Type::Group(inner) => type_names(&inner.elem, names),
+        syn::Type::Tuple(tuple) => {
+            for element in &tuple.elems {
+                type_names(element, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether an import may bring a trait into scope: `as _`, or an `UpperCamelCase` name that is
+/// not one of the standard library's well-known types. A lower-case name is a module, a
+/// function or a macro; an upper-case one a constant.
+fn may_name_a_trait(leaf: &Leaf, target: &str) -> bool {
+    if leaf.alias.is_none() {
+        return true;
+    }
+    let Some(name) = leaf.path.last() else {
+        return false;
+    };
+    let camel =
+        name.chars().next().is_some_and(char::is_uppercase) && name.chars().any(char::is_lowercase);
+    let standard = ["::std::", "::core::", "::alloc::"]
+        .iter()
+        .any(|root| target.starts_with(root));
+    camel && !(standard && STD_TYPES.contains(&name.as_str()))
 }
 
 fn quote_tokens(item: &syn::ForeignItem) -> String {
@@ -725,6 +1172,11 @@ pub(super) struct Words {
     pub bound: BTreeSet<String>,
     /// Macros invoked as `name!`.
     pub macros: BTreeSet<String>,
+    /// Macros invoked through a path, `log::info!`: the last segment.
+    pub path_macros: BTreeSet<String>,
+    /// Whether the text calls a method (`x.bump()`) or an associated function of a type
+    /// (`Unit::new()`), which the traits in scope may resolve.
+    pub methods: bool,
     /// Whether the text names its module relatively: `self::`, `super::`, or `Self`.
     pub relative: bool,
 }
@@ -771,10 +1223,19 @@ fn note_word(
 ) {
     let before = significant_before(code, start);
     let after = significant_after(code, end);
+    let call = after[0] == Some('(') || (after[0] == Some(':') && after[1] == Some(':'));
     if before[0] == Some('.') && before[1] != Some('.') {
+        found.methods |= call;
         return;
     }
     if before[0] == Some(':') && before[1] == Some(':') {
+        if after[0] == Some('!') && after[1] != Some('=') {
+            found.path_macros.insert(word.to_owned());
+        } else if after[0] == Some('(') {
+            found.methods |= segment_before(code, start).is_none_or(|segment| {
+                segment.starts_with(char::is_uppercase) || PRIMITIVES.contains(&segment.as_str())
+            });
+        }
         return;
     }
     let path_root = after[0] == Some(':') && after[1] == Some(':');
@@ -803,6 +1264,28 @@ fn note_word(
     }
 }
 
+/// The path segment in front of the `::` that precedes `start`, or `None` when it is not a
+/// plain identifier (`Vec::<u8>::new`, `<T as Trait>::f`).
+fn segment_before(code: &[char], start: usize) -> Option<String> {
+    let skip_space = |at: &mut usize| {
+        while *at > 0 && code[*at - 1].is_whitespace() {
+            *at -= 1;
+        }
+    };
+    let mut at = start;
+    skip_space(&mut at);
+    at = at.checked_sub(2)?;
+    if code.get(at..at + 2) != Some(&[':', ':'][..]) {
+        return None;
+    }
+    skip_space(&mut at);
+    let end = at;
+    while at > 0 && (code[at - 1].is_alphanumeric() || code[at - 1] == '_') {
+        at -= 1;
+    }
+    (at < end).then(|| code[at..end].iter().collect())
+}
+
 fn significant_before(code: &[char], start: usize) -> [Option<char>; 2] {
     let mut found = code[..start]
         .iter()
@@ -826,8 +1309,32 @@ pub(super) fn disagreement(
     words: &Words,
     own: &str,
 ) -> Option<String> {
+    if let Some(name) = words
+        .macros
+        .iter()
+        .chain(words.path_macros.iter())
+        .find(|name| LOCATION_MACROS.contains(&name.as_str()))
+    {
+        return Some(format!(
+            "macro `{name}!` expands to where each copy is compiled, so the copies differ"
+        ));
+    }
     if kept.path == other.path {
         return None;
+    }
+    if let Some(name) = words.path_macros.iter().next() {
+        return Some(format!(
+            "macro `{name}!` is invoked through a path and expands to code this plan cannot see, which may read its module (`module_path!`, `file!`)"
+        ));
+    }
+    if words.methods
+        && let Some(difference) = kept.trait_difference(other)
+    {
+        return Some(format!(
+            "a method call may resolve through another trait: `{difference}` is in scope in only one of `{}` and `{}`",
+            kept.path.join("::"),
+            other.path.join("::")
+        ));
     }
     if words.relative {
         return Some(
@@ -860,10 +1367,13 @@ pub(super) fn disagreement(
                 other.path.join("::")
             ));
         }
-        if !kept.is_item(name) && !STD_MACROS.contains(&name.as_str()) {
-            return Some(format!(
-                "macro `{name}!` is found by textual scope, which differs between the modules"
-            ));
+        if !STD_MACROS.contains(&name.as_str()) {
+            let reason = if kept.is_item(name) {
+                "expands to code this plan cannot see, which may read its module (`module_path!`, `file!`)"
+            } else {
+                "is found by textual scope, which differs between the modules"
+            };
+            return Some(format!("macro `{name}!` {reason}"));
         }
     }
     None
@@ -891,10 +1401,19 @@ pub(super) fn signature_names(signature: &syn::Signature) -> BTreeSet<String> {
     names
 }
 
-fn pattern_names(pattern: &syn::Pat, names: &mut BTreeSet<String>) {
+/// Every name a pattern binds.
+pub(super) fn pattern_names(pattern: &syn::Pat, names: &mut BTreeSet<String>) {
     match pattern {
         syn::Pat::Ident(item) => {
             names.insert(item.ident.to_string());
+            if let Some((_, inner)) = &item.subpat {
+                pattern_names(inner, names);
+            }
+        }
+        syn::Pat::Or(item) => {
+            for case in &item.cases {
+                pattern_names(case, names);
+            }
         }
         syn::Pat::Type(item) => pattern_names(&item.pat, names),
         syn::Pat::Reference(item) => pattern_names(&item.pat, names),
@@ -988,6 +1507,88 @@ mod tests {
             "fn f(ready: bool) -> bool {\n    if !ready {\n        return !ready;\n    }\n    ready\n}",
         );
         assert!(found.macros.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_method_call_needs_the_same_traits_in_scope() {
+        let call = words("src/a.rs", "fn grow(x: u32) -> u32 {\n    x.bump() + 1\n}");
+        assert!(call.methods, "{call:?}");
+        let plain = words("src/a.rs", "fn grow(x: u32) -> u32 {\n    x + 1\n}");
+        assert!(!plain.methods, "{plain:?}");
+        let double = scope("crate::alpha", "use crate::traits::Double;\n");
+        let triple = scope("crate::beta", "use crate::traits::Triple as _;\n");
+        let reason = disagreement(&double, &triple, &call, "grow").expect("disagrees");
+        assert!(reason.contains("another trait"), "{reason}");
+        assert_eq!(disagreement(&double, &triple, &plain, "grow"), None);
+        let same = scope("crate::gamma", "use super::traits::Double;\n");
+        assert_eq!(disagreement(&double, &same, &call, "grow"), None);
+        let declared = scope(
+            "crate::delta",
+            "trait Double {\n    fn bump(self) -> u32;\n}\n",
+        );
+        let bare = scope("crate::epsilon", "");
+        assert!(disagreement(&declared, &bare, &call, "grow").is_some());
+    }
+
+    #[test]
+    fn an_import_used_as_a_bare_type_is_not_a_trait_in_a_modern_edition() {
+        let call = words("src/a.rs", "fn grow(x: u32) -> u32 {\n    x.bump() + 1\n}");
+        let typed =
+            "use crate::shapes::Shape;\n\npub fn area(shape: &Shape) -> u32 {\n    shape.0\n}\n";
+        let alpha = scope("crate::alpha", typed).in_edition(true);
+        let beta = scope("crate::beta", "").in_edition(true);
+        assert_eq!(disagreement(&alpha, &beta, &call, "grow"), None);
+        let old = scope("crate::alpha", typed).in_edition(false);
+        assert!(disagreement(&old, &beta, &call, "grow").is_some());
+        let generic = "use crate::shapes::Shape;\n\npub fn area<Shape>(shape: Shape) -> Shape {\n    shape\n}\n";
+        let shadowed = scope("crate::alpha", generic).in_edition(true);
+        assert!(disagreement(&shadowed, &beta, &call, "grow").is_some());
+        let standard = scope("crate::gamma", "use std::collections::HashMap;\n");
+        assert_eq!(disagreement(&standard, &beta, &call, "grow"), None);
+    }
+
+    #[test]
+    fn location_macros_and_unseen_macros_disagree() {
+        let alpha = scope("crate::alpha", "");
+        let beta = scope("crate::beta", "");
+        for text in [
+            "fn f() -> &'static str {\n    module_path!()\n}",
+            "fn f() -> u32 {\n    line!()\n}",
+            "fn f() -> &'static str {\n    include_str!(\"data.txt\")\n}",
+        ] {
+            let found = words("src/a.rs", text);
+            assert!(disagreement(&alpha, &beta, &found, "f").is_some(), "{text}");
+        }
+        let path = words("src/a.rs", "fn f() {\n    log::info!(\"x\");\n}");
+        assert!(path.path_macros.contains("info"), "{path:?}");
+        assert!(disagreement(&alpha, &beta, &path, "f").is_some());
+        let imported = words("src/a.rs", "fn f() {\n    info!(\"x\");\n}");
+        let with_log = scope("crate::alpha", "use log::info;\n");
+        let with_log_too = scope("crate::beta", "use log::info;\n");
+        assert!(disagreement(&with_log, &with_log_too, &imported, "f").is_some());
+    }
+
+    #[test]
+    fn an_item_level_include_may_declare_any_name() {
+        let found = words("src/a.rs", "fn cap(x: u32) -> u32 {\n    x + LIMIT\n}");
+        let alpha = scope("crate::alpha", "include!(\"alpha_consts.rs\");\n");
+        let beta = scope("crate::beta", "include!(\"beta_consts.rs\");\n");
+        let reason = disagreement(&alpha, &beta, &found, "cap").expect("disagrees");
+        assert!(reason.contains("LIMIT"), "{reason}");
+        let local = scope(
+            "crate::gamma",
+            "thread_local! {\n    static SEEN: u32 = 0;\n}\n",
+        );
+        let plain = scope("crate::delta", "");
+        assert_eq!(disagreement(&local, &plain, &found, "cap"), None);
+    }
+
+    #[test]
+    fn an_associated_function_of_a_type_counts_as_a_method_call() {
+        let assoc = words("src/a.rs", "fn f() -> Unit {\n    Unit::new()\n}");
+        assert!(assoc.methods, "{assoc:?}");
+        let module = words("src/a.rs", "fn f() -> u32 {\n    crate::alpha::base()\n}");
+        assert!(!module.methods, "{module:?}");
     }
 
     #[test]
