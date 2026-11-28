@@ -2,35 +2,75 @@
 //!
 //! The plan only ever edits indexed files. A manifest, a lock file, a text note or a source file
 //! the indexer could not read still holds text the caller may mean to change — a version bump
-//! that misses `Cargo.toml` is not "complete". Those files are searched here and reported by
-//! name, never edited, so a plan that leaves them behind says `PARTIAL`.
+//! that misses `Cargo.toml` or `.cargo/config.toml` is not "complete". Those files are searched
+//! here and reported by name, never edited, so a plan that leaves them behind says `PARTIAL`.
 //!
-//! The walk skips dot-directories (`.git`, `.weavatrix`, editor and tool state), `target`,
-//! `node_modules` and `__pycache__`, and the plain names, root-anchored paths and `*.ext`
-//! patterns of the root `.gitignore`. A file that is not UTF-8 or is over the read limit is
-//! taken to be binary, unless the scanner selected it as a source file — then it is a source
-//! nobody could read, and reported as such.
+//! The walk skips version-control and tool state (`.git`, `.hg`, `.svn`, `.weavatrix`, at any
+//! depth), build output (`target`, `node_modules`) and the caches and environments tools
+//! regenerate (`.venv`, `.mypy_cache`, `.next`, ...). Other dot-directories and dotfiles are
+//! searched. Of the root `.gitignore` it applies plain names, root-anchored paths and `*.ext`
+//! patterns, except a rule a `!` negation could override: over-reporting a file keeps a plan
+//! `PARTIAL`, hiding one would make it wrongly `COMPLETE`. A file with a NUL byte near its start
+//! is binary and skipped; any other file is searched, as UTF-8 or, when it is not (a Latin-1
+//! `.properties` file), with its other bytes replaced. A file too large to search is reported.
 
 use super::sites::{in_scope, is_reserved};
 use crate::evidence::read_source;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use weavatrix_rust::RepositoryState;
 
 /// Directory entries the walk visits before it stops and says so.
 const MAX_ENTRIES: usize = 100_000;
 
-/// Directory names never walked, wherever they are.
-const SKIPPED_DIRECTORIES: [&str; 3] = ["target", "node_modules", "__pycache__"];
+/// The largest file outside the index the walk searches; a larger text file is reported.
+const MAX_OUTSIDE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// How many leading bytes decide whether a file is binary.
+const BINARY_PROBE: usize = 8_000;
+
+/// Names never walked, wherever they are, compared without case.
+const SKIPPED_NAMES: [&str; 28] = [
+    ".git",
+    ".hg",
+    ".svn",
+    ".weavatrix",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    ".tox",
+    ".nox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".gradle",
+    ".cache",
+    ".idea",
+    ".vs",
+    ".yarn",
+    ".pnpm-store",
+    ".terraform",
+    ".dart_tool",
+    ".angular",
+    ".docusaurus",
+];
 
 /// What lies outside the index.
 #[derive(Debug, Default)]
 pub(super) struct Outside {
     /// Files with at least one match, and how many.
     pub matched: Vec<(String, usize)>,
-    /// Source files the scanner selected that are not indexed and could not be read.
+    /// Files that could not be searched: source files the scanner selected and could not read,
+    /// and text files too large or unreadable.
     pub unreadable: Vec<String>,
     /// The walk stopped at [`MAX_ENTRIES`] before seeing every file.
     pub truncated: bool,
@@ -74,8 +114,10 @@ pub(super) fn collect(
         if indexed.contains(path.as_str()) || seen.contains(&path) {
             continue;
         }
-        if let Some(source) = read_source(state.root(), &path) {
-            record(&mut outside, regex, &path, &source);
+        match read_text(state.root(), &path) {
+            Text::Readable(source) => record(&mut outside, regex, &path, &source),
+            Text::Unsearched => outside.unreadable.push(path),
+            Text::Binary | Text::Gone => {}
         }
     }
     outside.matched.sort();
@@ -91,6 +133,51 @@ fn record(outside: &mut Outside, regex: &Regex, path: &str, source: &str) {
     if matches > 0 {
         outside.matched.push((path.to_owned(), matches));
     }
+}
+
+/// One file outside the index, as the search sees it.
+enum Text {
+    Readable(String),
+    Binary,
+    /// Too large to search, or present and unreadable.
+    Unsearched,
+    /// Gone since the walk listed it.
+    Gone,
+}
+
+fn read_text(root: &Path, path: &str) -> Text {
+    let full = root.join(path);
+    let Ok(metadata) = fs::metadata(&full) else {
+        return Text::Gone;
+    };
+    if metadata.len() > MAX_OUTSIDE_BYTES {
+        let mut head = [0_u8; BINARY_PROBE];
+        let read = fs::File::open(&full).and_then(|mut file| file.read(&mut head));
+        return match read {
+            Ok(length) if is_binary(head.get(..length).unwrap_or_default()) => Text::Binary,
+            _ => Text::Unsearched,
+        };
+    }
+    let Ok(bytes) = fs::read(&full) else {
+        return Text::Unsearched;
+    };
+    if is_binary(&bytes) {
+        return Text::Binary;
+    }
+    Text::Readable(
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    )
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_PROBE).any(|byte| *byte == 0)
+}
+
+fn skipped(name: &str) -> bool {
+    SKIPPED_NAMES
+        .iter()
+        .any(|skipped| skipped.eq_ignore_ascii_case(name))
 }
 
 struct Walk<'a> {
@@ -124,11 +211,11 @@ impl Walk<'_> {
                 let Ok(kind) = entry.file_type() else {
                     continue;
                 };
-                if name.starts_with('.') || kind.is_symlink() || self.ignore.matches(&path, &name) {
+                if skipped(&name) || kind.is_symlink() || self.ignore.matches(&path, &name) {
                     continue;
                 }
                 if kind.is_dir() {
-                    if self.descends(&path, &name) {
+                    if self.descends(&path) {
                         pending.push((entry.path(), path));
                     }
                 } else if kind.is_file() && in_scope(&path, self.prefix) {
@@ -139,63 +226,117 @@ impl Walk<'_> {
         files
     }
 
-    fn descends(&self, path: &str, name: &str) -> bool {
-        !SKIPPED_DIRECTORIES.contains(&name)
-            && self.prefix.is_none_or(|prefix| {
-                path.starts_with(prefix) || prefix.starts_with(&format!("{path}/"))
-            })
+    fn descends(&self, path: &str) -> bool {
+        self.prefix.is_none_or(|prefix| {
+            path.starts_with(prefix) || prefix.starts_with(&format!("{path}/"))
+        })
+    }
+}
+
+/// One `.gitignore` rule a walk can apply exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Rule {
+    /// A plain name, at any depth.
+    Name(String),
+    /// A path from the root.
+    Anchored(String),
+    /// `*.ext`, at any depth.
+    Suffix(String),
+}
+
+impl Rule {
+    /// The rule a line spells, or `None` for a glob this walk cannot apply exactly (the file
+    /// is then searched).
+    fn parse(line: &str) -> Option<Self> {
+        let pattern = line.trim_start_matches("**/").trim_end_matches('/');
+        if let Some(suffix) = pattern.strip_prefix('*')
+            && suffix.starts_with('.')
+            && !suffix.contains(['*', '?', '[', '/'])
+        {
+            return Some(Self::Suffix(suffix.to_owned()));
+        }
+        if pattern.is_empty() || pattern.contains(['*', '?', '[']) {
+            return None;
+        }
+        Some(if let Some(anchored) = pattern.strip_prefix('/') {
+            Self::Anchored(anchored.to_owned())
+        } else if pattern.contains('/') {
+            Self::Anchored(pattern.to_owned())
+        } else {
+            Self::Name(pattern.to_owned())
+        })
+    }
+
+    fn excludes(&self, path: &str, name: &str) -> bool {
+        match self {
+            Self::Name(ignored) => ignored == name,
+            Self::Suffix(suffix) => name.ends_with(suffix.as_str()),
+            Self::Anchored(anchored) => {
+                path == anchored
+                    || path
+                        .strip_prefix(anchored.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        }
+    }
+
+    /// Whether the negation `!negation` (no glob) could re-include a path this rule excludes.
+    /// Git cannot re-include a file whose parent directory is excluded, so only a rule that
+    /// excludes the negated path itself is overridden.
+    fn overridden_by(&self, negation: &str) -> bool {
+        let floating = !negation.contains('/');
+        let anchored = negation.trim_start_matches('/');
+        let name = anchored.rsplit('/').next().unwrap_or(anchored);
+        self.excludes(anchored, name)
+            || (floating
+                && matches!(self, Self::Anchored(path) if path.rsplit('/').next() == Some(name)))
     }
 }
 
 /// The part of the root `.gitignore` a walk can apply without a full matcher.
 #[derive(Debug, Default)]
 struct RootIgnore {
-    names: Vec<String>,
-    anchored: Vec<String>,
-    suffixes: Vec<String>,
+    rules: Vec<Rule>,
 }
 
 impl RootIgnore {
     fn load(root: &Path) -> Self {
-        let mut ignore = Self::default();
-        let Some(text) = read_source(root, ".gitignore") else {
-            return ignore;
-        };
+        read_source(root, ".gitignore").map_or_else(Self::default, |text| Self::parse(&text))
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut rules = Vec::new();
+        let mut negations = Vec::new();
         for line in text.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with(['#', '!']) {
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let pattern = line.trim_start_matches("**/").trim_end_matches('/');
-            if let Some(suffix) = pattern.strip_prefix('*')
-                && suffix.starts_with('.')
-                && !suffix.contains(['*', '?', '[', '/'])
-            {
-                ignore.suffixes.push(suffix.to_owned());
-            } else if pattern.is_empty() || pattern.contains(['*', '?', '[']) {
-                // A glob this walk cannot apply exactly; the file is searched.
-            } else if let Some(anchored) = pattern.strip_prefix('/') {
-                ignore.anchored.push(anchored.to_owned());
-            } else if pattern.contains('/') {
-                ignore.anchored.push(pattern.to_owned());
-            } else {
-                ignore.names.push(pattern.to_owned());
+            if let Some(negation) = line.strip_prefix('!') {
+                let negation = negation.trim_start_matches("**/").trim_end_matches('/');
+                if !negation.is_empty() {
+                    negations.push(negation.to_owned());
+                }
+            } else if let Some(rule) = Rule::parse(line) {
+                rules.push(rule);
             }
         }
-        ignore
+        // A glob negation could re-include almost anything: apply no rule at all.
+        if negations
+            .iter()
+            .any(|negation| negation.contains(['*', '?', '[']))
+        {
+            return Self::default();
+        }
+        rules.retain(|rule| {
+            !negations
+                .iter()
+                .any(|negation| rule.overridden_by(negation))
+        });
+        Self { rules }
     }
 
     fn matches(&self, path: &str, name: &str) -> bool {
-        self.names.iter().any(|ignored| ignored == name)
-            || self
-                .suffixes
-                .iter()
-                .any(|suffix| name.ends_with(suffix.as_str()))
-            || self.anchored.iter().any(|anchored| {
-                path == anchored
-                    || path
-                        .strip_prefix(anchored.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
+        self.rules.iter().any(|rule| rule.excludes(path, name))
     }
 }
 
@@ -216,7 +357,7 @@ fn walk_files(root: &Path, prefix: Option<&str>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RootIgnore, walk_files};
+    use super::{RootIgnore, Text, read_text, walk_files};
     use crate::test_support::{fixture_repository, remove_fixture_path};
 
     #[test]
@@ -232,12 +373,27 @@ mod tests {
                 ("scratch/tmp.txt", "x"),
                 ("target/debug/out.txt", "x"),
                 (".weavatrix/worktree/undo.json", "x"),
+                ("child/.weavatrix/worktree/undo.json", "x"),
+                ("child/.git/HEAD", "x"),
+                (".venv/lib/site.py", "x"),
+                (".cargo/config.toml", "x"),
+                (".github/workflows/ci.yml", "x"),
+                (".env.example", "x"),
             ],
         );
         let files = walk_files(&root, None);
         assert_eq!(
             files,
-            vec!["Cargo.toml".to_owned(), "notes/a.txt".to_owned()]
+            [
+                ".cargo/config.toml",
+                ".env.example",
+                ".github/workflows/ci.yml",
+                ".gitignore",
+                "Cargo.toml",
+                "notes/a.txt",
+            ]
+            .map(str::to_owned)
+            .to_vec()
         );
         assert_eq!(
             walk_files(&root, Some("notes/")),
@@ -248,14 +404,46 @@ mod tests {
 
     #[test]
     fn an_unsupported_glob_is_not_applied() {
-        let ignore = RootIgnore {
-            names: vec!["build".to_owned()],
-            anchored: vec!["docs/gen".to_owned()],
-            suffixes: vec![".log".to_owned()],
-        };
+        let ignore = RootIgnore::parse("build\ndocs/gen\n*.log\nsrc/*.tmp\n");
         assert!(ignore.matches("a/build", "build"));
         assert!(ignore.matches("docs/gen/x.md", "x.md"));
         assert!(!ignore.matches("docs/general.md", "general.md"));
         assert!(ignore.matches("x/y.log", "y.log"));
+        assert!(!ignore.matches("src/a.tmp", "a.tmp"));
+    }
+
+    #[test]
+    fn a_rule_a_negation_could_override_is_not_applied() {
+        let ignore =
+            RootIgnore::parse("*.txt\nlogs\nconfig/local.toml\n!requirements.txt\n!local.toml\n");
+        assert!(!ignore.matches("requirements.txt", "requirements.txt"));
+        assert!(
+            !ignore.matches("scratch.txt", "scratch.txt"),
+            "the whole *.txt rule goes"
+        );
+        assert!(!ignore.matches("config/local.toml", "local.toml"));
+        assert!(
+            ignore.matches("logs", "logs"),
+            "a rule no negation touches stays"
+        );
+        let glob = RootIgnore::parse("*.txt\nlogs\n!keep-*\n");
+        assert!(
+            !glob.matches("logs", "logs"),
+            "a glob negation turns every rule off"
+        );
+    }
+
+    #[test]
+    fn a_latin1_file_is_text_and_a_nul_byte_makes_a_file_binary() {
+        let root = fixture_repository("bulk-outside-read", &[("a.txt", "x")]);
+        std::fs::write(root.join("latin.properties"), b"probe.title=Caf\xe9\n").expect("latin");
+        std::fs::write(root.join("image.bin"), b"\x89PNG\x00\x00probe.title").expect("binary");
+        assert!(matches!(
+            read_text(&root, "latin.properties"),
+            Text::Readable(text) if text.starts_with("probe.title=Caf")
+        ));
+        assert!(matches!(read_text(&root, "image.bin"), Text::Binary));
+        assert!(matches!(read_text(&root, "missing.txt"), Text::Gone));
+        remove_fixture_path(&root);
     }
 }

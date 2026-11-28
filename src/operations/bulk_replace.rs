@@ -3,7 +3,7 @@
 //! Two stages on purpose. The first returns every code occurrence with a stable id and changes
 //! nothing. Comments and strings are included only when `include_trivia` is set, so a replace
 //! does not quietly edit a literal or a comment; code inside an interpolation (`${x}`,
-//! `f"{x}"`, a Rust format capture inside a macro invocation) is code and is always included.
+//! `f"{x}"`, a Rust format capture in a format string) is code and is always included.
 //! The second stage takes the ids the caller chose, or an exact count of everything, and only
 //! then produces a plan.
 //!
@@ -13,16 +13,23 @@
 //! and did not plan keeps it `PARTIAL` and is reported by name:
 //!
 //! * a listing cut short by the batch cap — the plan carries the first batch, `remaining` says
-//!   how many are left, and a call after the apply lists the next batch;
+//!   how many are left, and a call after the apply lists the next batch. When the replacement
+//!   matches the pattern again, a new scan would list the edited sites too, so the batch ends at
+//!   a file boundary and the rest is reached file by file; a single file over the cap is
+//!   `BLOCKED` until the pattern stops matching its replacement;
 //! * a match that covers code and also a string or comment (`let s = "a"; // b` for
-//!   `let s = .*`) — it is neither edited nor dropped silently;
+//!   `let s = .*`), a `{name}` in a Rust string handed to a macro that may or may not format
+//!   it, and a match in a file the lexer could not read with confidence — none is edited, and
+//!   none is dropped silently;
 //! * an indexed file that could not be read, and a file outside the index (`Cargo.toml`, a
 //!   lock file, a source the indexer could not read) that matches.
 //!
 //! The pattern runs over whole files, so it can match across lines; `^` and `$` anchor at every
 //! line, as they did when the scan went line by line, and `s` lets `.` cross a line end.
 
+mod classify;
 mod outside;
+mod rust_format;
 mod sites;
 
 use crate::plan::PlanBuilder;
@@ -94,11 +101,14 @@ fn check_template(regex: &Regex, template: &str) -> Result<(), Value> {
         }
         let (name, next) = match bytes.get(index + 1) {
             Some(b'$') => (None, index + 2),
+            // `${}` names the group "", which no pattern defines: it expands to nothing.
             Some(b'{') => template[index + 2..]
                 .find('}')
                 .map_or((None, index + 1), |close| {
-                    let name = &template[index + 2..index + 2 + close];
-                    ((!name.is_empty()).then_some(name), index + 3 + close)
+                    (
+                        Some(&template[index + 2..index + 2 + close]),
+                        index + 3 + close,
+                    )
                 }),
             _ => {
                 let length = bytes[index + 1..]
@@ -119,7 +129,9 @@ fn check_template(regex: &Regex, template: &str) -> Result<(), Value> {
 
 fn unknown_group(name: &str) -> Value {
     let digits = name.bytes().take_while(u8::is_ascii_digit).count();
-    let advice = if digits > 0 && digits < name.len() {
+    let advice = if name.is_empty() {
+        "`${}` names no group; remove it".to_owned()
+    } else if digits > 0 && digits < name.len() {
         format!(
             "write `${{{}}}{}` for group {} followed by text",
             &name[..digits],
@@ -211,7 +223,7 @@ pub(super) fn bulk_replace(state: &RepositoryState, arguments: &Value) -> Value 
     };
     let files = sites::indexed_files(state);
     let prefix = request.prefix.as_deref();
-    let found = sites::collect(
+    let mut found = sites::collect(
         state,
         &files,
         &Request {
@@ -224,17 +236,20 @@ pub(super) fn bulk_replace(state: &RepositoryState, arguments: &Value) -> Value 
     );
     let outside = outside::collect(state, &request.regex, prefix, &files);
     // When the replacement matches the pattern again, a fresh scan after the apply would list
-    // the edited sites as the next batch.
+    // the edited sites as the next batch. The batch then ends at a file boundary, so every file
+    // past it holds only unedited sites; a single file over the cap cannot be batched at all.
     let rematches = found.capped()
         && found
             .occurrences
             .iter()
             .any(|occurrence| request.regex.is_match(&occurrence.after));
+    let overflow = rematches && !found.close_at_file_boundary();
     let scan = Scan {
         found: &found,
         outside: &outside,
         prefix,
         rematches,
+        overflow,
     };
     if found.total == 0 || found.occurrences.is_empty() {
         return scan.empty();
@@ -254,6 +269,8 @@ struct Scan<'a> {
     prefix: Option<&'a str>,
     /// A listed replacement matches the pattern itself, so "scan again" is no continuation.
     rematches: bool,
+    /// `rematches`, and the one listed file holds more matches than a batch carries.
+    overflow: bool,
 }
 
 impl Scan<'_> {
@@ -426,11 +443,16 @@ impl Scan<'_> {
     /// How a caller reaches the matches past a capped listing.
     fn continuation(&self) -> String {
         let remaining = self.found.total - self.found.occurrences.len();
-        if self.rematches {
+        if self.overflow {
+            self.overflow_reason()
+        } else if self.rematches {
             format!(
                 "after the apply, reach the {remaining} occurrence(s) left with path_prefix set \
-                 to the files in unlistedFiles: the replacement matches the pattern itself, so a \
-                 new scan of the whole scope would list the edited sites again"
+                 to one file of unlistedFiles at a time. This batch ends at a file boundary, so \
+                 those files hold only unedited sites; a new scan of the whole scope would list \
+                 the edited sites again, because the replacement matches the pattern. A pattern \
+                 that does not match its replacement (word boundaries, more context) reaches \
+                 them all with one call instead"
             )
         } else {
             format!(
@@ -440,11 +462,47 @@ impl Scan<'_> {
         }
     }
 
+    /// Why a batch of the one file the listing stopped inside cannot be planned.
+    fn overflow_reason(&self) -> String {
+        let found = self.found;
+        let listed = found.occurrences.len();
+        let file = found
+            .occurrences
+            .first()
+            .map(|occurrence| occurrence.file.as_str())
+            .unwrap_or_default();
+        let in_file = listed + found.unlisted.get(file).copied().unwrap_or_default();
+        format!(
+            "{file} alone holds {in_file} matches, more than one plan carries ({listed}), and the \
+             replacement matches the pattern: after a first batch no new scan could tell the \
+             edited sites from the ones left, so a plan of every match is BLOCKED. Use a pattern \
+             that does not match its replacement (word boundaries, more context), or select \
+             occurrence_ids to plan part of the file knowingly"
+        )
+    }
+
+    /// A plan of every match, refused: see [`Self::overflow_reason`].
+    fn overflowing(&self) -> Value {
+        self.with_evidence(json!({
+            "status": "BLOCKED",
+            "reason": format!("{}. Nothing was planned.", self.overflow_reason()),
+            "total": self.found.total,
+            "listed": self.found.occurrences.len(),
+            "warnings": ["REPLACEMENT_MATCHES_PATTERN"],
+        }))
+    }
+
     fn preview(&self) -> Value {
         let found = self.found;
         let listed = found.occurrences.len();
         let capped = found.capped();
-        let next = if capped {
+        let next = if self.overflow {
+            format!(
+                "only the first {listed} of {} occurrences are listed. {}.",
+                found.total,
+                self.overflow_reason()
+            )
+        } else if capped {
             format!(
                 "only the first {listed} of {} occurrences are listed. expected_count={} plans \
                  this batch as a PARTIAL plan; {}.",
@@ -465,6 +523,9 @@ impl Scan<'_> {
             "occurrences": found.occurrences.iter().map(occurrence_json).collect::<Vec<_>>(),
             "next": next,
         });
+        if self.rematches {
+            answer["warnings"] = json!(["REPLACEMENT_MATCHES_PATTERN"]);
+        }
         with_batch(&mut answer, found);
         self.with_evidence(answer)
     }
@@ -480,6 +541,9 @@ impl Scan<'_> {
             let expected = expected.unwrap_or_default();
             if expected != found.total as u64 {
                 return count_mismatch(expected, found);
+            }
+            if self.overflow {
+                return self.overflowing();
             }
             found.occurrences.iter().collect()
         };
@@ -503,6 +567,10 @@ impl Scan<'_> {
         }
         if selection.is_some() {
             // A selection is exactly what the caller chose; what it leaves out is its choice.
+            let mut warnings = vec!["INDEXED_FILES_ONLY"];
+            if self.rematches {
+                warnings.push("REPLACEMENT_MATCHES_PATTERN");
+            }
             return json!({
                 "status": "PLANNED",
                 "completeness": "COMPLETE",
@@ -511,7 +579,7 @@ impl Scan<'_> {
                 "scannedFiles": found.scanned,
                 "plan": builder.build(),
                 "uncertainReferences": [],
-                "warnings": ["INDEXED_FILES_ONLY"],
+                "warnings": warnings,
                 "next": "apply with apply_edit_plan (preview -> confirm)",
             });
         }
@@ -712,7 +780,9 @@ mod tests {
         ] {
             assert!(check_template(&regex, good).is_ok(), "{good}");
         }
-        for bad in ["$1_src", "$3", "${3}", "$verbs", "${nope}"] {
+        for bad in [
+            "$1_src", "$3", "${3}", "$verbs", "${nope}", "x${}y", "${ 1}",
+        ] {
             assert!(check_template(&regex, bad).is_err(), "{bad}");
         }
     }

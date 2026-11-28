@@ -329,8 +329,11 @@ fn python_fstring_conversions_specs_prefixes_and_nested_quotes_are_code() {
     );
 }
 
+// One file holds more matches than a batch carries, and the replacement matches the pattern:
+// after a first batch no scan could tell the edited sites from the rest, so a plan of every
+// match is refused rather than planned as a first batch with no way to the remainder.
 #[test]
-fn a_capped_batch_whose_replacement_rematches_is_partial_and_warned() {
+fn a_single_file_over_the_cap_whose_replacement_rematches_is_blocked() {
     let mut many = String::from("pub fn many() -> u32 {\n    let mut t = 0;\n");
     for _ in 0..2_050 {
         many.push_str("    t += old(1);\n");
@@ -351,7 +354,8 @@ fn a_capped_batch_whose_replacement_rematches_is_partial_and_warned() {
             json!(number(&preview, "total")),
         ),
     );
-    assert_eq!(text(&planned, "completeness"), "PARTIAL", "{planned:?}");
+    assert_eq!(text(&planned, "status"), "BLOCKED", "{planned:?}");
+    assert!(planned.get("plan").is_none(), "{planned:?}");
     let warnings = planned
         .get("warnings")
         .and_then(Value::as_array)
