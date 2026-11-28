@@ -7,6 +7,7 @@
 //! comment never counts.
 
 use crate::evidence::read_source;
+use crate::lexical::RepoOccurrence;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -49,6 +50,7 @@ pub(super) struct Sources<'a> {
     root: &'a Path,
     text: BTreeMap<String, Option<Rc<str>>>,
     code: BTreeMap<String, Option<Rc<str>>>,
+    names: BTreeMap<String, Rc<[RepoOccurrence]>>,
 }
 
 impl<'a> Sources<'a> {
@@ -57,7 +59,20 @@ impl<'a> Sources<'a> {
             root,
             text: BTreeMap::new(),
             code: BTreeMap::new(),
+            names: BTreeMap::new(),
         }
+    }
+
+    /// Every occurrence of `name` in the repository's indexed files, scanned once.
+    pub(super) fn occurrences(
+        &mut self,
+        state: &RepositoryState,
+        name: &str,
+    ) -> Rc<[RepoOccurrence]> {
+        self.names
+            .entry(name.to_owned())
+            .or_insert_with(|| Rc::from(crate::lexical::repository_occurrences(state, name).0))
+            .clone()
     }
 
     /// The file's text, or `None` when it is missing, too large or not UTF-8.
@@ -96,6 +111,18 @@ pub(super) fn indentation_scoped(path: &str) -> bool {
 
 pub(super) fn is_rust(path: &str) -> bool {
     matches!(language_of(path), Some(Language::Rust))
+}
+
+pub(super) fn is_python(path: &str) -> bool {
+    matches!(language_of(path), Some(Language::Python))
+}
+
+/// JavaScript or TypeScript, in any of their module flavours.
+pub(super) fn is_script(path: &str) -> bool {
+    matches!(
+        language_of(path),
+        Some(Language::JavaScript | Language::TypeScript)
+    )
 }
 
 fn column(source: &str, offset: usize) -> usize {
@@ -214,29 +241,6 @@ pub(super) fn module_name(file: &str) -> Option<String> {
     (!parent.is_empty() && parent != "src").then(|| parent.to_owned())
 }
 
-/// The module a Rust `use` item imports the name from, when its head shows it plainly:
-/// `use crate::g::` or `use crate::g::{other, ` give `g`. A head that leaves the path ambiguous
-/// (`use crate::{other::x, `) gives [`Qualifier::Unknown`].
-pub(super) fn use_module(head: &str) -> Qualifier {
-    let Some(last) = head.rfind("::") else {
-        return Qualifier::Unknown;
-    };
-    let after = head[last + 2..].trim_start();
-    let plain = after.is_empty()
-        || after.strip_prefix('{').is_some_and(|group| {
-            group
-                .chars()
-                .all(|character| character.is_alphanumeric() || "_, \t\r\n".contains(character))
-        });
-    if !plain {
-        return Qualifier::Unknown;
-    }
-    match qualifier(head, last + 2) {
-        Qualifier::Path(segment) => Qualifier::Path(segment),
-        _ => Qualifier::Unknown,
-    }
-}
-
 /// A glob import that can bring another module's copy into this file under its bare name.
 ///
 /// With `own_module_declares` — a kept copy is an item of this file's own module — Rust
@@ -265,34 +269,6 @@ pub(super) fn imports_a_glob(path: &str, code: &str, own_module_declares: bool) 
         });
     }
     false
-}
-
-/// The head of the Rust `use` item the offset sits in (`use crate::g::{`), if it sits in one.
-///
-/// A name inside a grouped import (`use crate::g::{util, other};`) is preceded by `{` or `,`,
-/// not by its path, so the path has to be read from the item's start.
-pub(super) fn rust_use_head(code: &str, offset: usize) -> Option<&str> {
-    let item_start = code[..offset]
-        .rfind([';', '}'])
-        .map_or(0, |index| index + 1);
-    let mut head = code[item_start..offset].trim_start();
-    while let Some(rest) = head.strip_prefix("#[") {
-        let close = rest.find(']')?;
-        head = rest[close + 1..].trim_start();
-    }
-    if let Some(rest) = head.strip_prefix("pub") {
-        let rest = rest.trim_start();
-        head = match rest.strip_prefix('(') {
-            Some(inner) => inner[inner.find(')')? + 1..].trim_start(),
-            None => rest,
-        };
-    }
-    let after = head.strip_prefix("use")?;
-    after
-        .starts_with(|character: char| {
-            character.is_whitespace() || character == ':' || character == '{'
-        })
-        .then_some(head)
 }
 
 /// Removes the blank-line gap a deleted declaration leaves, on top of
@@ -373,24 +349,7 @@ fn blank_run_after(source: &str, end: usize) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Qualifier, imports_a_glob, module_name, qualifier, rust_use_head, same_block, tidy_span,
-        use_module,
-    };
-
-    #[test]
-    fn a_use_item_shows_its_module_only_when_the_path_is_plain() {
-        assert_eq!(
-            use_module("use crate::side_g::"),
-            Qualifier::Path("side_g".to_owned())
-        );
-        assert_eq!(
-            use_module("use crate::side_g::{other, "),
-            Qualifier::Path("side_g".to_owned())
-        );
-        assert_eq!(use_module("use crate::{other::x, "), Qualifier::Unknown);
-        assert_eq!(use_module("use util"), Qualifier::Unknown);
-    }
+    use super::{Qualifier, imports_a_glob, module_name, qualifier, same_block, tidy_span};
 
     fn span_of(source: &str, needle: &str) -> (usize, usize) {
         let start = source.find(needle).expect("needle");
@@ -424,18 +383,6 @@ mod tests {
         assert!(imports_a_glob("src/a.rs", "use crate::g::*;\n", true));
         assert!(imports_a_glob("a.py", "from g import *\n", true));
         assert!(!imports_a_glob("a.py", "from g import util\n", false));
-    }
-
-    #[test]
-    fn a_grouped_use_item_is_read_from_its_start() {
-        let code = "fn a() {}\npub(crate) use crate::g::{\n    util,\n};\n";
-        let at = code.find("util").expect("util");
-        assert_eq!(
-            rust_use_head(code, at).map(|head| head.contains("g::")),
-            Some(true)
-        );
-        let call = "fn a() {\n    util();\n}\n";
-        assert_eq!(rust_use_head(call, call.find("util").expect("util")), None);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! `remove_duplicates` against the repositories that broke it.
 //!
-//! Each case is a copy the planner used to delete although something still needed it â€” a call
+//! Each case is a copy the planner used to delete although something still needed it — a call
 //! inside a macro, a callback, an `export { x }` clause, a static initializer, a `#[test]`
-//! attribute, a `#[cfg]` twin â€” or a deletion that left its attributes, docs or blank lines
+//! attribute, a `#[cfg]` twin — or a deletion that left its attributes, docs or blank lines
 //! behind. A plan is applied through the real write path and, for Rust, the result is compiled.
 
 use blazingly_json::{Value, json};

@@ -1,24 +1,29 @@
 //! Plan removal of exact duplicate functions and methods.
 //!
 //! Two declarations are one family when their source, including the name, is the same bytes.
-//! The same text under different attached attributes (`#[cfg(windows)]` against
-//! `#[cfg(not(windows))]`, `#[inline]` against nothing) is two different items, never a family.
+//! The same text under different attached attributes or decorators (`#[cfg(windows)]` against
+//! `#[cfg(not(windows))]`, `#[inline]` against nothing) is two different items, never a family;
+//! a comment or a doc comment above one copy does not make it a different item.
 //!
 //! A copy goes in one of two ways, and only when nothing can tell the difference:
 //!
 //! * **Same scope.** Two copies directly in one block are one name: every reference resolves to
-//!   whichever stays. The first stays; later ones go, used or not.
+//!   whichever stays. The first stays; later ones go, used or not — unless something calls each
+//!   copy without naming it (several Go `init` functions in one file all run).
 //! * **Unused elsewhere.** A copy in another block, file or module goes only when no graph edge
-//!   targets it, nothing binds it (`main`, `#[test]`, `@app.route`), it is not exported, its body
-//!   loads nothing dynamically, and the repository-wide name net finds no occurrence of its name
-//!   — in a macro argument, a callback, an `export { name }`, a string, a comment — that a copy
-//!   which stays does not explain ([`usage`]). A method on another type is never such a copy:
-//!   trait impls, overrides and framework protocols call it without naming it.
+//!   targets it, nothing binds it (`main`, `#[test]`, `@app.route`, Go `init`, a pytest `test_*`),
+//!   it is not exported, its body loads nothing dynamically, and the repository-wide name net
+//!   finds no occurrence of its name — in a macro argument, a callback, an `export { name }`, an
+//!   import inside a function or a test module, a string, a comment — that a copy which stays
+//!   does not explain ([`usage`]). A method on another type is never such a copy: trait impls,
+//!   overrides and framework protocols call it without naming it.
 //!
-//! The deletion removes the attached attributes, decorators and docs with the body, and the gap
-//! it leaves. Each file is parsed after its deletions; a result that does not parse is not
-//! planned. Every copy that stays says why. The plan is not written here.
+//! The deletion removes whole lines: the attached attributes, decorators and docs with the
+//! body, a trailing comment or member separator, and the gap it leaves. A copy that shares a
+//! line with other code stays. Each file is parsed after its deletions; a result that does not
+//! parse is not planned. Every copy that stays says why. The plan is not written here.
 
+mod imports;
 mod members;
 mod scope;
 mod usage;
@@ -206,7 +211,7 @@ impl Planner<'_, '_> {
                     members[0],
                     format!(
                         "not a removable duplicate: the same text under different attached \
-                         attributes, decorators or docs (here: {shown}) is a different item"
+                         attributes or decorators (here: {shown}) is a different item"
                     ),
                 );
             }
@@ -332,6 +337,7 @@ impl Planner<'_, '_> {
                 family: &family_decls,
                 kept: &kept,
                 modules: self.modules,
+                state,
             };
             let rest = usage::unexplained(&net, &scope, self.sources);
             if rest.is_clear() {
@@ -413,9 +419,9 @@ fn file_spans(
     file: &str,
     indexes: &[usize],
 ) -> Result<Vec<(usize, usize)>, &'static str> {
-    let source = sources
-        .text(file)
-        .ok_or("the file can no longer be read, so the deletion cannot be checked")?;
+    let (Some(source), Some(code)) = (sources.text(file), sources.code(file)) else {
+        return Err("the file can no longer be read, so the deletion cannot be checked");
+    };
     let mut spans = Vec::new();
     for index in indexes {
         let decl = &decls[*index];
@@ -428,6 +434,7 @@ fn file_spans(
         }) {
             return Err("the span overlaps another copy");
         }
+        let span = whole_lines(&source, &code, span)?;
         spans.push(tidy_span(file, &source, span));
     }
     spans.sort_unstable();
@@ -452,6 +459,54 @@ fn file_spans(
         Ok(merged)
     } else {
         Err("removing it would leave a file that does not parse")
+    }
+}
+
+/// The removal span widened to whole lines, or why it cannot be.
+///
+/// The parse gate only balances brackets outside Rust, so a deletion has to leave whole lines
+/// by construction. A copy that shares its first line with other code cannot go without cutting
+/// that line. After its last byte a trailing comment goes with it, and so does a single `,` or
+/// `;` — the separator after a JavaScript object-literal member, which would otherwise stay
+/// behind as a line of its own that no parser accepts. Any other code there keeps the copy.
+fn whole_lines(
+    source: &str,
+    code: &str,
+    (start, end): (usize, usize),
+) -> Result<(usize, usize), &'static str> {
+    let at_line_start = |offset: usize| {
+        offset == 0
+            || source
+                .get(..offset)
+                .is_some_and(|before| before.ends_with('\n'))
+    };
+    if !at_line_start(start) {
+        return Err(
+            "the copy shares its first line with other code, so it cannot be removed \
+                    as whole lines",
+        );
+    }
+    if end >= source.len() || at_line_start(end) {
+        return Ok((start, end));
+    }
+    let line_end = source
+        .get(end..)
+        .and_then(|rest| rest.find('\n'))
+        .map_or(source.len(), |index| end + index + 1);
+    let Some(rest) = code.get(end..line_end).map(str::trim) else {
+        return Err("the declaration no longer matches the file");
+    };
+    let rest = rest
+        .strip_prefix(',')
+        .or_else(|| rest.strip_prefix(';'))
+        .unwrap_or(rest);
+    if rest.trim().is_empty() {
+        Ok((start, line_end))
+    } else {
+        Err(
+            "other code follows the copy on its last line, so it cannot be removed as whole \
+             lines",
+        )
     }
 }
 
@@ -596,6 +651,24 @@ mod tests {
             Some("NO_EDITS"),
             "{answer:?}"
         );
+    }
+
+    #[test]
+    fn a_deletion_takes_whole_lines_or_nothing() {
+        let span = |source: &str, needle: &str| {
+            let start = source.find(needle).expect("needle");
+            let code = crate::lexical::code_only("a.mjs", source);
+            super::whole_lines(source, &code, (start, start + needle.len()))
+        };
+        let member = "    size() {\n        return 4\n    }";
+        let object = format!("const box = {{\n    a: 1,\n{member},\n    b: 2,\n}}\n");
+        let (from, to) = span(&object, member).expect("whole lines");
+        assert_eq!(&object[from..to], format!("{member},\n"));
+        let commented = format!("{member} // why\n");
+        assert_eq!(span(&commented, member), Ok((0, commented.len())));
+        assert!(span(&format!("{member}, other: 1\n"), member).is_err());
+        let shared = format!("x, {}\n", member.trim_start());
+        assert!(span(&shared, member.trim_start()).is_err());
     }
 
     #[test]
