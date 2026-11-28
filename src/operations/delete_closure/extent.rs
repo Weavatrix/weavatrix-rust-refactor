@@ -107,7 +107,12 @@ pub(super) fn declaration(
     if language_of(file) == Some(Language::Rust) {
         let widened = rust_modifiers_start(source, range.start);
         if widened < range.start {
-            range = range_from(source, file, widened);
+            range = range_from(source, file, widened).ok_or_else(|| {
+                format!(
+                    "the modifiers of `{name}` at {file}:{line} could not be measured, so its \
+                     extent is not proven"
+                )
+            })?;
         }
     }
     if !range.end_proven {
@@ -132,11 +137,25 @@ pub(super) fn declaration(
         end: trailing_end(source, file, range.end),
         ..range
     };
-    let Some((start, end)) = removal_span(source, &widened) else {
+    let Some((mut start, end)) = removal_span(source, &widened) else {
         return Err(format!(
             "the removal range of `{name}` at {file}:{line} could not be proven"
         ));
     };
+    // With more code after it on the line, `trailing_end` already took the separator and the
+    // spaces after it, and `removal_span` takes the blanks before a mid-line declaration too:
+    // both together glue the code on either side (`{ seed() {}, other() {} }` would become
+    // `{other() {} }`). The blanks before the declaration stay.
+    if start < range.leading
+        && source
+            .get(range.end..widened.end)
+            .is_some_and(|tail| tail.ends_with([' ', '\t']))
+        && source
+            .get(start..range.leading)
+            .is_some_and(|gap| !gap.contains('\n') && gap.trim().is_empty())
+    {
+        start = range.leading;
+    }
     let head = source.get(range.start..range.end).unwrap_or_default();
     let mut words = head.split_whitespace();
     let default_export = words.next() == Some("export") && words.next() == Some("default");

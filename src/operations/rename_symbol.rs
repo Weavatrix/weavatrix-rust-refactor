@@ -52,34 +52,6 @@ fn is_identifier(name: &str) -> bool {
             .all(|character| character.is_alphanumeric() || character == '_')
 }
 
-/// Exact lines the graph proves reference this symbol, grouped by file.
-///
-/// Current edges carry the reference expression's own span, including module-level calls that
-/// have no enclosing symbol. Older/fallback edges may carry only a source symbol; those are
-/// widened to that declaration's proven body without turning an unbounded guess into evidence.
-pub(super) fn referencing_lines(
-    state: &RepositoryState,
-    id: &str,
-) -> BTreeMap<String, BTreeSet<u32>> {
-    let mut by_file: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
-    for edge in state.graph().edges() {
-        if !is_use(&edge.kind) || edge.target.as_str() != id {
-            continue;
-        }
-        if let Some(span) = edge.provenance.span.as_ref() {
-            by_file
-                .entry(span.file.clone())
-                .or_default()
-                .insert(span.start.line);
-            continue;
-        }
-        if let Some((file, from, to)) = widened(state, edge.source.as_str()) {
-            by_file.entry(file).or_default().extend(from..=to);
-        }
-    }
-    by_file
-}
-
 /// The proven body lines of the symbol `source`, for an edge that carries no span of its own.
 fn widened(state: &RepositoryState, source: &str) -> Option<(String, u32, u32)> {
     let node = state

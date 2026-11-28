@@ -480,6 +480,20 @@ fn whole_lines(
                 .get(..offset)
                 .is_some_and(|before| before.ends_with('\n'))
     };
+    // `removal_span` keeps the indentation when code (a `,`) follows the copy on its last line;
+    // only indentation before the copy still means the copy owns its first line.
+    let line_start = source
+        .get(..start)
+        .and_then(|before| before.rfind('\n'))
+        .map_or(0, |index| index + 1);
+    let start = if source
+        .get(line_start..start)
+        .is_some_and(|indent| indent.trim().is_empty())
+    {
+        line_start
+    } else {
+        start
+    };
     if !at_line_start(start) {
         return Err(
             "the copy shares its first line with other code, so it cannot be removed \
