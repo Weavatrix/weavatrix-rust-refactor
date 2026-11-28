@@ -281,8 +281,9 @@ fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: 
     };
     // The token is bound to the plan, and the plan was just recomputed from the current graph.
     // A batch whose sites moved therefore fails here rather than writing something else.
-    // The lock is already held, so a busy repository does not spend the token.
-    if let Some(refusal) = tokens.consume(presented, &envelope, root) {
+    // The lock is already held, so a busy repository does not spend the token, and neither do
+    // arguments that plan something else: the previewed batch can still be applied with it.
+    if let Some(refusal) = tokens.consume_matching(presented, &envelope, root) {
         return refusal;
     }
     let tree = match Worktree::open(root) {

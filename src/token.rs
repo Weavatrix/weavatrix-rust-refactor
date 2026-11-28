@@ -212,6 +212,38 @@ impl TokenStore {
         }
         None
     }
+
+    /// Consumes a confirmation like [`Self::consume`], except that a live token presented with
+    /// a plan other than the one it previewed is refused *without* being spent.
+    ///
+    /// A mismatch means the caller sent different arguments, not a forged confirmation: the
+    /// token can only ever apply the plan it fingerprints, so keeping it lets the previewed
+    /// plan still be applied instead of forcing a fresh preview.
+    pub fn consume_matching(
+        &self,
+        presented: Option<&str>,
+        plan: &EditPlan,
+        repository: &Path,
+    ) -> Option<Value> {
+        let mismatched = presented.is_some_and(|presented| {
+            self.0.lock().ok().is_some_and(|issued| {
+                issued.get(presented).is_some_and(|token| {
+                    token.expires_at > now()
+                        && token.repository == repository.display().to_string()
+                        && token.fingerprint != fingerprint(plan)
+                })
+            })
+        });
+        if mismatched {
+            return Some(json!({
+                "status": "TOKEN_PLAN_MISMATCH",
+                "reason": "these arguments plan something other than the previewed plan; the \
+                           confirmation proves the previewed one and stays valid for it. \
+                           Nothing was written.",
+            }));
+        }
+        self.consume(presented, plan, repository)
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +299,22 @@ mod tests {
         let token = store.issue(&plan("two"), repository);
         let refusal = store.consume(Some(&token.value), &plan("three"), repository);
         assert_eq!(status(refusal.as_ref()), Some("TOKEN_PLAN_MISMATCH"));
+    }
+
+    #[test]
+    fn a_mismatched_plan_leaves_the_token_for_the_previewed_one() {
+        let store = TokenStore::default();
+        let repository = Path::new("/repo");
+        let token = store.issue(&plan("two"), repository);
+        let refusal = store.consume_matching(Some(&token.value), &plan("three"), repository);
+        assert_eq!(status(refusal.as_ref()), Some("TOKEN_PLAN_MISMATCH"));
+        assert!(
+            store
+                .consume_matching(Some(&token.value), &plan("two"), repository)
+                .is_none()
+        );
+        let replay = store.consume_matching(Some(&token.value), &plan("two"), repository);
+        assert_eq!(status(replay.as_ref()), Some("TOKEN_UNKNOWN"));
     }
 
     #[test]

@@ -1,17 +1,26 @@
 //! What a rename has to prove beyond its own sites.
 //!
-//! * **The new name is free.** A declaration with that name in the same scope (E0428, a
-//!   duplicate `def`), an import of it into a file that will bind the renamed symbol (E0255, a
-//!   shadowed import), or any binding or use of it inside a function that calls the symbol (the
-//!   renamed call is captured by the local) — each is a `CONFLICT` naming the site. In a batch,
-//!   a name that another rename moves away is not in the way, and two renames may share a new
-//!   name when nothing puts them in one scope.
+//! * **The new name is free.** Checked scope by scope, not file by file: a declaration with that
+//!   name beside the symbol (E0428, a duplicate `def`); an item or import of it in any module —
+//!   inline `mod` blocks included — that the rename binds it in (E0255); a binding around a
+//!   renamed reference, in any enclosing function, block or module, or an item shadowing the glob
+//!   the reference resolves through (the renamed call is captured, `CAPTURE`); and an existing
+//!   use of the new name that resolves to the prelude, a builtin or a global in a module the
+//!   rename binds it in (it would silently call the renamed symbol, `SHADOWS`). Each is a
+//!   `CONFLICT` naming the site; Rust scopes are read by [`super::rename_paths`], Python and
+//!   JavaScript ones by [`super::rename_scripts`]. A field, key, keyword argument or member of
+//!   that name binds nothing and is not in the way. In a batch, a name that another rename moves
+//!   away is not in the way, and two renames may share a new name when nothing puts them in one
+//!   scope.
 //! * **Nothing else uses the old name.** Every indexed file is read for the old name. An
-//!   occurrence in code that neither a planned site, another symbol's declaration, nor a graph
-//!   edge to another symbol explains is an uncertain reference, and the plan stays `PARTIAL`.
+//!   occurrence in code that neither a planned site, another symbol's declaration, a graph edge
+//!   to another symbol, nor a scope proving it names something else (a local, a field, another
+//!   module's item) explains is an uncertain reference, and the plan stays `PARTIAL`.
 //! * **Imports are the declaring module's.** An `import` or re-export line is a site only when
-//!   it imports from the declaring file — a graph import edge on that statement, or a Python
-//!   module path that names the file — never because the line merely contains the name.
+//!   it imports from the declaring file or a module proven to re-export it — a graph import edge
+//!   on that statement, or a Python module path that names the file — never because the line
+//!   merely contains the name. A renamed call is kept only in a file whose own binding of the
+//!   name is renamed with it.
 
 use super::name_net::{Explained, NameNet};
 use super::rename_symbol::{Rename, Role, Scope};
@@ -258,75 +267,198 @@ fn is_python(path: &str) -> bool {
     has_extension(path, &["py", "pyi"])
 }
 
+/// What the import statements of script files prove.
+#[derive(Default)]
+pub(super) struct ImportSites {
+    /// (file, byte offset, binds-in-file-scope) of each proven name.
+    pub sites: Vec<(String, usize, bool)>,
+    /// Python files that `from <module> import *` the symbol.
+    pub stars: Vec<String>,
+    /// The declaring file and every file proven to re-export the symbol under its own name.
+    pub targets: BTreeSet<String>,
+}
+
+/// One script file read for its import statements.
+struct ScriptSource<'a> {
+    path: &'a str,
+    source: &'a str,
+    imports: Vec<super::rename_scripts::Import>,
+}
+
 /// `import` and re-export sites of `name` in JavaScript, TypeScript and Python files that import
-/// it from `declaring`, as (file, byte offset, binds-in-file-scope).
+/// it from `declaring` — directly, or through a module that re-exports it.
 ///
-/// A statement qualifies when the graph edges it to the declaring file (its import edge starts on
-/// the statement's line), or — Python, whose nested project roots the graph often cannot link —
+/// A statement qualifies when the graph edges it to a target file (its import edge starts on the
+/// statement's line), or — Python, whose nested project roots the graph often cannot link —
 /// when its module path names exactly that file and no other. Within the statement, the name
-/// before `as` is renamed and an alias after `as` is not.
+/// before `as` is renamed and an alias after `as` is not. A statement that re-exports the name
+/// (`export { name } from`, or a Python module that imports it unaliased) makes its own file a
+/// target, so `from pkg import name` through `pkg/__init__.py` is proven too. A JavaScript default
+/// import whose local name is the symbol's, from the module whose default export it is, is
+/// renamed with its uses so the file stays consistent.
 pub(super) fn import_sites(
     state: &RepositoryState,
     declaring: &str,
     name: &str,
     sources: &BTreeMap<String, String>,
-) -> Vec<(String, usize, bool)> {
+) -> ImportSites {
+    let (edges, python_files) = import_edges(state);
+    let scripts = sources
+        .iter()
+        .filter(|(path, _)| is_script(path))
+        .filter_map(|(path, source)| {
+            let facts = weavatrix_parse::extract_path(path, source)?;
+            Some(ScriptSource {
+                path,
+                source,
+                imports: super::rename_scripts::imports(path, source, &facts),
+            })
+        })
+        .collect::<Vec<_>>();
+    let default_export = sources
+        .get(declaring)
+        .is_some_and(|source| super::rename_scripts::default_export(declaring, source, name));
+    let mut found = ImportSites {
+        targets: BTreeSet::from([declaring.to_owned()]),
+        ..ImportSites::default()
+    };
+    let mut done: BTreeSet<(String, usize)> = BTreeSet::new();
+    loop {
+        let mut grew = false;
+        for script in &scripts {
+            let python = is_python(script.path);
+            for import in &script.imports {
+                if done.contains(&(script.path.to_owned(), import.start)) {
+                    continue;
+                }
+                let line = (script.path.to_owned(), import.line);
+                let edged_to = |target: &String| {
+                    edges.get(target).is_some_and(|lines| lines.contains(&line))
+                        || (python
+                            && python_names(&import.specifier, script.path, target, &python_files))
+                };
+                if !found.targets.iter().any(edged_to) {
+                    continue;
+                }
+                if import.star {
+                    done.insert((script.path.to_owned(), import.start));
+                    if python {
+                        found.stars.push(script.path.to_owned());
+                        grew |= found.targets.insert(script.path.to_owned());
+                    }
+                    continue;
+                }
+                let named = import.bindings.iter().any(|(imported, _)| imported == name);
+                let default = !python
+                    && default_export
+                    && edged_to(&declaring.to_owned())
+                    && import
+                        .bindings
+                        .iter()
+                        .any(|(imported, local)| imported == "default" && local == name);
+                if !named && !default {
+                    continue;
+                }
+                done.insert((script.path.to_owned(), import.start));
+                grew |= record_import(script, import, name, &mut found);
+            }
+        }
+        if !grew {
+            return found;
+        }
+    }
+}
+
+/// Import statements by the file they import, as (importing file, statement line).
+type ImportEdges = BTreeMap<String, BTreeSet<(String, u32)>>;
+
+/// Import and re-export edges by the file they lead to, and every indexed Python file.
+fn import_edges(state: &RepositoryState) -> (ImportEdges, Vec<String>) {
     let graph = state.graph();
-    let target = format!("file:{declaring}");
-    let declaring_file = graph
+    let file_ids = graph
         .nodes()
         .iter()
-        .find(|node| node.kind == NodeKind::File && node.label == declaring)
-        .map_or(target, |node| node.id.as_str().to_owned());
-    let mut edged: BTreeSet<(String, u32)> = BTreeSet::new();
+        .filter(|node| node.kind == NodeKind::File)
+        .map(|node| (node.id.as_str().to_owned(), node.label.replace('\\', "/")))
+        .collect::<BTreeMap<_, _>>();
+    let mut edges = ImportEdges::new();
     for edge in graph.edges() {
-        if !matches!(edge.kind, EdgeKind::Imports | EdgeKind::ReExports)
-            || edge.target.as_str() != declaring_file
+        if !matches!(edge.kind, EdgeKind::Imports | EdgeKind::ReExports) {
+            continue;
+        }
+        let target = edge.target.as_str();
+        let label = file_ids
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| target.strip_prefix("file:").unwrap_or(target).to_owned());
+        if let Some(span) = edge.provenance.span.as_ref() {
+            edges
+                .entry(label)
+                .or_default()
+                .insert((span.file.replace('\\', "/"), span.start.line));
+        }
+    }
+    let python_files = file_ids
+        .values()
+        .filter(|label| is_python(label))
+        .cloned()
+        .collect::<Vec<_>>();
+    (edges, python_files)
+}
+
+/// Records the occurrences of `name` in one proven import statement. Returns whether the
+/// statement re-exports the name, making its file a new target.
+fn record_import(
+    script: &ScriptSource<'_>,
+    import: &super::rename_scripts::Import,
+    name: &str,
+    found: &mut ImportSites,
+) -> bool {
+    let python = is_python(script.path);
+    let mut grew = false;
+    for occurrence in occurrences(script.path, script.source, name) {
+        if !occurrence.context.is_code()
+            || occurrence.start < import.start
+            || occurrence.end > import.end
+            || word_before(script.source, occurrence.start) == "as"
         {
             continue;
         }
-        if let Some(span) = edge.provenance.span.as_ref() {
-            edged.insert((span.file.replace('\\', "/"), span.start.line));
+        let aliased = word_after(script.source, occurrence.end) == "as";
+        let binds = !import.reexport && !aliased;
+        found
+            .sites
+            .push((script.path.to_owned(), occurrence.start, binds));
+        if !aliased && (import.reexport || (python && binds)) {
+            grew |= found.targets.insert(script.path.to_owned());
         }
     }
-    let python_files = graph
-        .nodes()
-        .iter()
-        .filter(|node| node.kind == NodeKind::File && is_python(&node.label))
-        .map(|node| node.label.replace('\\', "/"))
-        .collect::<Vec<_>>();
+    grew
+}
+
+/// Unqualified references in script files whose own binding of the name is not renamed with
+/// them: a `require` destructuring, an import the graph resolved through but nothing here proves.
+/// Renaming the call alone would leave it naming nothing, so it is left to the repository net.
+pub(super) fn unbound_references(
+    declaring: &str,
+    bound: &BTreeSet<super::rename_paths::ModuleKey>,
+    sources: &BTreeMap<String, String>,
+    planned: &BTreeMap<String, BTreeMap<usize, Role>>,
+) -> Vec<(String, usize)> {
     let mut found = Vec::new();
-    for (path, source) in sources {
-        if !is_script(path) {
+    for (path, sites) in planned {
+        if !is_script(path) || path == declaring || bound.contains(&(path.clone(), Vec::new())) {
             continue;
         }
-        let Some(facts) = weavatrix_parse::extract_path(path, source) else {
+        let Some(source) = sources.get(path) else {
             continue;
         };
-        for import in &facts.imports {
-            let proven = edged.contains(&(path.clone(), import.span.line))
-                || (is_python(path)
-                    && python_names(&import.specifier, path, declaring, &python_files));
-            if !proven
-                || !import
-                    .bindings
-                    .iter()
-                    .any(|binding| binding.imported == name)
-            {
-                continue;
-            }
-            for occurrence in occurrences(path, source, name) {
-                if !occurrence.context.is_code()
-                    || occurrence.start < import.span.start
-                    || occurrence.end > import.span.end
-                    || word_before(source, occurrence.start) == "as"
-                {
-                    continue;
-                }
-                let binds = !import.reexport && word_after(source, occurrence.end) != "as";
-                found.push((path.clone(), occurrence.start, binds));
-            }
-        }
+        found.extend(
+            sites
+                .iter()
+                .filter(|(offset, role)| **role == Role::Reference && !qualified(source, **offset))
+                .map(|(offset, _)| (path.clone(), *offset)),
+        );
     }
     found
 }
@@ -375,10 +507,12 @@ pub(super) fn scope_sites(
         let rival_declaration = facts.declarations.iter().any(|declaration| {
             declaration.name == name && !inside(&own, declaration.span.start, declaration.span.end)
         });
-        let rival_import = facts.imports.iter().any(|import| {
-            import.bindings.iter().any(|binding| binding.local == name)
-                && !inside(&imported, import.span.start, import.span.end)
-        });
+        let rival_import = super::rename_scripts::imports(path, source, &facts)
+            .iter()
+            .any(|import| {
+                import.bindings.iter().any(|(_, local)| local == name)
+                    && !inside(&imported, import.start, import.end)
+            });
         if rival_declaration || rival_import {
             continue;
         }
@@ -544,7 +678,8 @@ fn moved_away(renames: &[Rename], name: &str) -> BTreeSet<(String, usize)> {
         .collect()
 }
 
-/// Files where the old name is bound, in the file's own scope, to the renamed symbol.
+/// Files where the old name is bound, in the file's own scope, to the renamed symbol: by its
+/// declaration, an unaliased import, or a glob or star import that reaches it.
 fn binding_files(rename: &Rename, scope: &Scope) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
     if scope.module_level && !scope.method {
@@ -558,7 +693,138 @@ fn binding_files(rename: &Rename, scope: &Scope) -> BTreeSet<String> {
             files.insert(file.clone());
         }
     }
+    files.extend(
+        scope
+            .explicit
+            .iter()
+            .chain(&scope.globbed)
+            .map(|(file, _)| file.clone()),
+    );
     files
+}
+
+fn is_rust(path: &str) -> bool {
+    has_extension(path, &["rs"])
+}
+
+/// Unqualified references a rename plans, by file.
+fn references(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+) -> BTreeMap<String, Vec<usize>> {
+    let mut found = BTreeMap::new();
+    for (file, sites) in &rename.planned {
+        let Some((source, _)) = files.get(state, file) else {
+            continue;
+        };
+        let offsets = sites
+            .iter()
+            .filter(|(offset, role)| *role == Role::Reference && !qualified(source, *offset))
+            .map(|(offset, _)| *offset)
+            .collect::<Vec<_>>();
+        if !offsets.is_empty() {
+            found.insert(file.clone(), offsets);
+        }
+    }
+    found
+}
+
+/// Turns a clash found by the Rust or script scope checks into a conflict entry.
+fn clash_entry(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+    clash: &super::rename_paths::Clash,
+) -> Value {
+    let line = files
+        .get(state, &clash.file)
+        .map_or(0, |(source, _)| line_of(source, clash.offset));
+    conflict(
+        clash.kind,
+        &clash.file,
+        u32::try_from(line).unwrap_or(u32::MAX),
+        rename,
+        &clash.reason,
+    )
+}
+
+/// The Rust scopes around every renamed reference and every module the rename binds the new
+/// name in (see [`super::rename_paths::clashes`]).
+fn rust_conflicts(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+    scope: &Scope,
+    away: &BTreeSet<(String, usize)>,
+    found: &mut Vec<Value>,
+) {
+    let references = references(state, files, rename);
+    let mut sources = BTreeMap::new();
+    for path in references
+        .keys()
+        .chain(scope.explicit.iter().map(|(file, _)| file))
+        .chain(scope.globbed.iter().map(|(file, _)| file))
+    {
+        if let Some((source, _)) = files.get(state, path) {
+            sources.insert(path.clone(), source.clone());
+        }
+    }
+    let request = super::rename_paths::NewName {
+        old: &rename.old_name,
+        new: &rename.new_name,
+        namespaces: scope.namespaces,
+        references: &references,
+        explicit: &scope.explicit,
+        globbed: &scope.globbed,
+        away,
+    };
+    for clash in super::rename_paths::clashes(state, &request, &sources) {
+        found.push(clash_entry(state, files, rename, &clash));
+    }
+}
+
+/// The function and module scopes of every script file the rename touches or binds the new name
+/// in (see [`super::rename_scripts::clashes`]).
+fn script_conflicts(
+    state: &RepositoryState,
+    files: &mut Files,
+    rename: &Rename,
+    bound: &BTreeSet<String>,
+    away: &BTreeSet<(String, usize)>,
+    found: &mut Vec<Value>,
+) {
+    let references = references(state, files, rename);
+    let paths = references
+        .keys()
+        .chain(bound)
+        .filter(|path| is_script(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for path in paths {
+        let Some((source, facts)) = files.get(state, &path) else {
+            continue;
+        };
+        let moved = away
+            .iter()
+            .filter(|(file, _)| *file == path)
+            .map(|(_, offset)| *offset)
+            .collect::<BTreeSet<_>>();
+        let file = super::rename_scripts::ScriptFile {
+            path: &path,
+            source,
+            facts,
+            old: &rename.old_name,
+            new: &rename.new_name,
+            references: references.get(&path).map_or(&[], Vec::as_slice),
+            binds: bound.contains(&path),
+            away: &moved,
+        };
+        let clashes = super::rename_scripts::clashes(&file);
+        for clash in &clashes {
+            found.push(clash_entry(state, files, rename, clash));
+        }
+    }
 }
 
 fn conflict(kind: &str, file: &str, line: u32, rename: &Rename, reason: &str) -> Value {
@@ -586,17 +852,25 @@ pub(super) fn conflicts(state: &RepositoryState, renames: &[Rename]) -> Vec<Valu
             sibling_methods(state, rename, scope, renames, &mut found);
             continue;
         }
+        if is_rust(&scope.declaring) {
+            rust_conflicts(state, &mut files, rename, scope, &away, &mut found);
+            continue;
+        }
         let mut bound = binding_files(rename, scope);
         let open = module_level_references(state, &mut files, rename);
         bound.extend(open);
         for file in &bound {
             file_scope(state, &mut files, rename, scope, file, &away, &mut found);
         }
-        captures(state, &mut files, rename, &away, &mut found);
+        script_conflicts(state, &mut files, rename, &bound, &away, &mut found);
     }
     found.extend(batch_collisions(renames));
     let mut seen = BTreeSet::new();
-    found.retain(|entry| seen.insert(format!("{entry:?}")));
+    found.retain(|entry| {
+        let key = ["kind", "file", "line", "symbol", "from"]
+            .map(|field| format!("{:?}", entry.get(field)));
+        seen.insert(key)
+    });
     found
 }
 
@@ -727,19 +1001,17 @@ fn file_scope(
     let Some((source, facts)) = files.get(state, file) else {
         return;
     };
-    for import in &facts.imports {
+    for import in super::rename_scripts::imports(file, source, facts) {
         if !import
             .bindings
             .iter()
-            .any(|binding| binding.local == rename.new_name)
+            .any(|(_, local)| *local == rename.new_name)
         {
             continue;
         }
         let moved = occurrences(file, source, &rename.new_name)
             .iter()
-            .filter(|occurrence| {
-                occurrence.start >= import.span.start && occurrence.end <= import.span.end
-            })
+            .filter(|occurrence| occurrence.start >= import.start && occurrence.end <= import.end)
             .any(|occurrence| away.contains(&(file.to_owned(), occurrence.start)));
         if moved {
             continue;
@@ -747,7 +1019,7 @@ fn file_scope(
         found.push(conflict(
             "NAME_TAKEN",
             file,
-            import.span.line,
+            import.line,
             rename,
             &format!(
                 "`{}` is already imported into {file}, which would also bind the renamed `{}`",
@@ -817,61 +1089,6 @@ fn enclosing(
             (start <= offset && offset < end).then(|| (start, end, declaration.name.clone()))
         })
         .min_by_key(|(start, end, _)| end - start)
-}
-
-/// A binding or use of the new name inside a function that calls the symbol by its bare name.
-///
-/// After the rename the call `new(...)` would resolve to that local instead — or, for a use,
-/// the local's uses would resolve to the renamed symbol. Either way behaviour changes silently.
-fn captures(
-    state: &RepositoryState,
-    files: &mut Files,
-    rename: &Rename,
-    away: &BTreeSet<(String, usize)>,
-    found: &mut Vec<Value>,
-) {
-    for (file, sites) in &rename.planned {
-        let Some((source, facts)) = files.get(state, file) else {
-            continue;
-        };
-        let mut scopes = BTreeMap::new();
-        for (offset, role) in sites {
-            if *role != Role::Reference || qualified(source, *offset) {
-                continue;
-            }
-            if let Some((start, end, name)) = enclosing(file, source, facts, *offset) {
-                scopes.entry((start, end)).or_insert((name, *offset));
-            }
-        }
-        if scopes.is_empty() {
-            continue;
-        }
-        let taken = occurrences(file, source, &rename.new_name);
-        for ((start, end), (function, call)) in scopes {
-            for occurrence in taken.iter().filter(|occurrence| {
-                occurrence.context.is_code()
-                    && occurrence.start >= start
-                    && occurrence.end <= end
-                    && !qualified(source, occurrence.start)
-                    && !source[occurrence.end..].starts_with('!')
-                    && !away.contains(&(file.clone(), occurrence.start))
-            }) {
-                found.push(conflict(
-                    "CAPTURE",
-                    file,
-                    occurrence.line,
-                    rename,
-                    &format!(
-                        "`{}` is already bound or used inside `{function}`, which calls `{}` at \
-                         line {}; the renamed call would resolve to it",
-                        rename.new_name,
-                        rename.old_name,
-                        line_of(source, call)
-                    ),
-                ));
-            }
-        }
-    }
 }
 
 /// Two renames in one batch giving one new name to two symbols that share a scope or a file
@@ -949,6 +1166,9 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
                 for (offset, _) in sites {
                     explained.range(file, *offset, offset + name.len());
                 }
+            }
+            for (file, offset) in &rename.explained {
+                explained.range(file, *offset, offset + name.len());
             }
         }
         let (found, unreadable) = repository_occurrences(state, &name);

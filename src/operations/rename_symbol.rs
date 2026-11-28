@@ -2,19 +2,28 @@
 //!
 //! A site is renamed only when something proves it names this symbol: its declaration; a
 //! reference the graph resolved to it (the edge carries the reference's exact position); an
-//! `import` or re-export statement whose module is the declaring file; or a Rust path —
-//! `crate::a::name`, a leaf of `use super::{other, name}` — that resolves to the declaring module.
-//! The name is matched as a whole word in code, never inside a string or a comment, so
-//! `resolveTarget` never matches inside `resolveTargetPath` or `"call resolveTarget"`.
+//! `import` or re-export statement whose module is the declaring file or a module re-exporting
+//! it (a package `__init__`, a `pub use`, an `export { name } from`); a Python `__all__` entry;
+//! or a Rust path or bare name — `crate::a::name`, a leaf of `use super::{other, name}`, a call
+//! through `use super::*` — that the scopes around it resolve to the item. The name is matched
+//! as a whole word in code, never inside a string or a comment, so `resolveTarget` never matches
+//! inside `resolveTargetPath` or `"call resolveTarget"`.
+//!
+//! A graph edge is not enough on its own: a Rust bare name the scopes send elsewhere (a `let`, a
+//! block-level `use` of another module's item) is not renamed whatever edge lands on it, and a
+//! script call is renamed only in a file whose import or declaration of the name is renamed with
+//! it, so a file never ends up calling a name nothing binds.
 //!
 //! Completeness follows the evidence. Every indexed file is read for the old name; a code
-//! occurrence no proof explains — a call inside a macro, a function passed as a value, a method
-//! call the graph has no edge for, a consumer in a project root the graph could not link — is
-//! an uncertain reference and keeps the plan `PARTIAL`. The plan is `COMPLETE` only when that net
-//! is clear. No language server runs here, so no edit claims `EXACT_LSP`.
+//! occurrence no proof explains — a call inside a macro body nobody can parse, a method call
+//! the graph has no edge for, a consumer in a project root the graph could not link, a
+//! `require` destructuring — is an uncertain reference and keeps the plan `PARTIAL`. The plan is
+//! `COMPLETE` only when that net is clear. No language server runs here, so no edit claims
+//! `EXACT_LSP`.
 //!
 //! The new name is checked before anything is planned (see [`super::rename_checks`]): a clash
-//! in the same scope, with an import, or with a local binding around a call is a `CONFLICT`.
+//! in any scope the rename binds it in, a binding around a renamed reference, or an existing use
+//! it would shadow is a `CONFLICT`.
 
 use super::{rename_checks, rename_paths};
 use crate::coordinates::utf16_offset;
@@ -181,6 +190,13 @@ pub(super) struct Scope {
     pub method: bool,
     /// A function or method, whose name is never a path segment.
     pub callable: bool,
+    /// The namespaces the symbol's name lives in (Rust: a value, a type, or both).
+    pub namespaces: rename_paths::Namespaces,
+    /// Modules — a file and, in Rust, the inline `mod` path inside it — where the rename binds
+    /// the new name by the declaration or an unaliased import.
+    pub explicit: BTreeSet<rename_paths::ModuleKey>,
+    /// Modules that reach the symbol through a glob (`use a::*`) or star (`from a import *`).
+    pub globbed: BTreeSet<rename_paths::ModuleKey>,
 }
 
 /// Everything one rename resolved to, before any of it becomes an envelope.
@@ -200,6 +216,9 @@ pub(super) struct Rename {
     pub uncertain_count: usize,
     /// Whether the repository-wide net found nothing the plan leaves unexplained.
     pub complete: bool,
+    /// Occurrences of the old name the scopes prove name something else — a local binding,
+    /// another item, a field, a member — which the net does not hold against the plan.
+    pub explained: BTreeSet<(String, usize)>,
     /// `None` for a route or literal rewrite, which has no scope to check.
     pub scope: Option<Scope>,
 }
@@ -308,6 +327,7 @@ fn placed(
         uncertain: Vec::new(),
         uncertain_count: 0,
         complete: false,
+        explained: BTreeSet::new(),
         scope: None,
     })
 }
@@ -413,6 +433,7 @@ pub(super) fn sites(
         id: node.id.as_str().to_owned(),
         method: node.kind == NodeKind::Method,
         callable: matches!(node.kind, NodeKind::Function | NodeKind::Method),
+        namespaces: rename_paths::Namespaces::of(&node.kind),
         file,
         line: span.start.line,
         column: span.start.column,
@@ -426,6 +447,7 @@ struct Target {
     method: bool,
     /// A function or method: its name is never a path segment (`name::x`).
     callable: bool,
+    namespaces: rename_paths::Namespaces,
     file: String,
     line: u32,
     column: u32,
@@ -442,6 +464,7 @@ fn symbol_sites(
         id,
         method,
         callable,
+        namespaces,
         file,
         line,
         column,
@@ -480,16 +503,18 @@ fn symbol_sites(
     let (owner, module_level) = sources.get(&file).map_or((None, true), |source| {
         rename_checks::owner_of(&file, source, &old_name, line)
     });
-    if !method {
-        prove_by_scope(
-            state,
-            &file,
-            &old_name,
+    let binds = if method {
+        Binds::default()
+    } else {
+        let proving = Proving {
+            file: &file,
+            name: &old_name,
             module_level,
-            &sources,
-            &mut planned,
-        );
-    }
+            namespaces,
+            callable,
+        };
+        prove_by_scope(state, &proving, &sources, &mut planned)
+    };
     let mut found = Rename {
         old_name,
         new_name: new_name.to_owned(),
@@ -498,6 +523,7 @@ fn symbol_sites(
         uncertain: Vec::new(),
         uncertain_count: 0,
         complete: false,
+        explained: binds.other,
         scope: Some(Scope {
             id,
             declaring: file,
@@ -505,6 +531,9 @@ fn symbol_sites(
             module_level,
             method,
             callable,
+            namespaces,
+            explicit: binds.explicit,
+            globbed: binds.globbed,
         }),
     };
     for (path, roles) in planned {
@@ -534,30 +563,94 @@ fn symbol_sites(
     Ok(found)
 }
 
-/// Adds the sites a module-level item's name proves without a graph edge: imports and
-/// re-exports from the declaring file, Rust paths that resolve to its module, and bare calls in
-/// a scope whose only binding of the name is the item.
+/// The symbol a scope proof is for.
+struct Proving<'a> {
+    file: &'a str,
+    name: &'a str,
+    module_level: bool,
+    namespaces: rename_paths::Namespaces,
+    /// A function or method.
+    callable: bool,
+}
+
+/// Where a rename binds the new name, and which occurrences of the old one name something else.
+#[derive(Default)]
+struct Binds {
+    explicit: BTreeSet<rename_paths::ModuleKey>,
+    globbed: BTreeSet<rename_paths::ModuleKey>,
+    other: BTreeSet<(String, usize)>,
+}
+
+/// Records one proven site, keeping the stronger proof when two prove the same offset.
+fn add_site(
+    planned: &mut BTreeMap<String, BTreeMap<usize, Role>>,
+    path: String,
+    offset: usize,
+    role: Role,
+) {
+    let entry = planned
+        .entry(path)
+        .or_default()
+        .entry(offset)
+        .or_insert(role);
+    *entry = entry.strongest(role);
+}
+
+/// Drops a reference proof (never a declaration or an import) from the plan.
+fn drop_reference(
+    planned: &mut BTreeMap<String, BTreeMap<usize, Role>>,
+    path: &str,
+    offset: usize,
+) {
+    if let Some(sites) = planned.get_mut(path)
+        && sites.get(&offset) == Some(&Role::Reference)
+    {
+        sites.remove(&offset);
+    }
+}
+
+/// Adds the sites a symbol's name proves without a graph edge — imports and re-exports from
+/// the declaring file or a module re-exporting it, `__all__` entries, Rust paths and bare names
+/// that resolve to it, bare calls in a scope whose only binding of the name is the symbol — and
+/// drops the graph's references that its scopes send elsewhere or that no renamed binding
+/// carries. Returns where the rename binds the new name.
 fn prove_by_scope(
     state: &RepositoryState,
-    file: &str,
-    name: &str,
-    module_level: bool,
+    proving: &Proving<'_>,
     sources: &BTreeMap<String, String>,
     planned: &mut BTreeMap<String, BTreeMap<usize, Role>>,
-) {
-    let add = |planned: &mut BTreeMap<String, BTreeMap<usize, Role>>,
-               path: String,
-               offset: usize,
-               role: Role| {
-        let entry = planned
-            .entry(path)
-            .or_default()
-            .entry(offset)
-            .or_insert(role);
-        *entry = entry.strongest(role);
-    };
-    for (path, offset, binds) in rename_checks::import_sites(state, file, name, sources) {
-        add(planned, path, offset, Role::Import { binds });
+) -> Binds {
+    let Proving {
+        file,
+        name,
+        module_level,
+        namespaces,
+        ..
+    } = *proving;
+    let mut binds = Binds::default();
+    let rust = std::path::Path::new(file)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"));
+    if module_level && !rust {
+        binds.explicit.insert((file.to_owned(), Vec::new()));
+    }
+    let imported = rename_checks::import_sites(state, file, name, sources);
+    for (path, offset, bound) in imported.sites {
+        if bound {
+            binds.explicit.insert((path.clone(), Vec::new()));
+        }
+        add_site(planned, path, offset, Role::Import { binds: bound });
+    }
+    binds
+        .globbed
+        .extend(imported.stars.into_iter().map(|path| (path, Vec::new())));
+    for target in &imported.targets {
+        let Some(source) = sources.get(target) else {
+            continue;
+        };
+        for offset in super::rename_scripts::dunder_all(target, source, name) {
+            add_site(planned, target.clone(), offset, Role::Path);
+        }
     }
     let declared = planned.get(file).and_then(|sites| {
         sites
@@ -565,25 +658,43 @@ fn prove_by_scope(
             .find(|(_, role)| **role == Role::Declaration)
             .map(|(offset, _)| *offset)
     });
-    if let Some(declared) = declared.filter(|_| module_level) {
-        let offsets = planned
-            .iter()
-            .map(|(path, sites)| (path.clone(), sites.keys().copied().collect()))
-            .collect();
-        for (path, offset, proof) in
-            rename_paths::path_sites(state, file, declared, name, sources, &offsets)
-        {
+    if let Some(declared) = declared.filter(|_| rust) {
+        let wanted = rename_paths::Wanted {
+            declaring: file,
+            declared,
+            name,
+            namespaces,
+            function: proving.callable,
+        };
+        let proven = rename_paths::path_sites(state, &wanted, sources);
+        for (path, offset, proof) in proven.sites {
             let role = match proof {
                 rename_paths::Proof::Use { binds } => Role::Import { binds },
                 rename_paths::Proof::Path => Role::Path,
                 rename_paths::Proof::Scope => Role::Reference,
             };
-            add(planned, path, offset, role);
+            add_site(planned, path, offset, role);
         }
+        for (path, offset) in &proven.foreign {
+            drop_reference(planned, path, *offset);
+        }
+        binds.explicit.extend(proven.explicit);
+        binds.globbed.extend(proven.globbed);
+        binds.other.extend(proven.other);
     }
     for (path, offset) in rename_checks::scope_sites(file, name, module_level, sources, planned) {
-        add(planned, path, offset, Role::Reference);
+        add_site(planned, path, offset, Role::Reference);
     }
+    let bound = binds
+        .explicit
+        .iter()
+        .chain(&binds.globbed)
+        .cloned()
+        .collect();
+    for (path, offset) in rename_checks::unbound_references(file, &bound, sources, planned) {
+        drop_reference(planned, &path, offset);
+    }
+    binds
 }
 
 /// Every code occurrence of `name` in every indexed file, and the text of each file that has one.

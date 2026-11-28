@@ -1009,7 +1009,7 @@ fn completeness_is_complete_only_when_the_repository_net_is_clear() {
             ),
             (
                 "src/caller.rs",
-                "use crate::core::alpha;\n\npub fn run() -> u32 {\n    alpha(1)\n}\n\npub fn twice() -> u32 {\n    let f = alpha;\n    f(2)\n}\n",
+                "use crate::core::alpha;\n\npub struct Holder {\n    pub alpha: fn(u32) -> u32,\n}\n\npub fn run() -> u32 {\n    alpha(1)\n}\n\npub fn held() -> Holder {\n    Holder { alpha }\n}\n",
             ),
         ],
     );
@@ -1018,6 +1018,13 @@ fn completeness_is_complete_only_when_the_repository_net_is_clear() {
     assert_eq!(
         answer.get("completeness").and_then(Value::as_str),
         Some("PARTIAL"),
+        "a field written by its value's name cannot be renamed in place: {answer:?}"
+    );
+    assert!(
+        uncertain_of(&answer).iter().any(|entry| {
+            entry.get("file").and_then(Value::as_str) == Some("src/caller.rs")
+                && entry.get("line").and_then(Value::as_u64) == Some(12)
+        }),
         "{answer:?}"
     );
     let backend = answer
