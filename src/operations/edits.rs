@@ -174,3 +174,23 @@ pub(super) fn push_edits(
     }
     Ok(builder)
 }
+
+/// `text` with its line breaks written the way `source` writes all of its own.
+///
+/// A file that ends every line with CRLF gets CRLF, one that uses bare LF gets LF. A file that
+/// mixes them, or has no line break to go by, takes `text` unchanged: there is no single style
+/// to follow, and guessing one would only move the mix around.
+#[must_use]
+pub(super) fn with_line_endings_of(source: &str, text: &str) -> String {
+    let breaks = source.matches('\n').count();
+    let crlf = source.matches("\r\n").count();
+    if breaks == 0 || (crlf != 0 && crlf != breaks) {
+        return text.to_owned();
+    }
+    let unix = text.replace("\r\n", "\n");
+    if crlf == breaks {
+        unix.replace('\n', "\r\n")
+    } else {
+        unix
+    }
+}

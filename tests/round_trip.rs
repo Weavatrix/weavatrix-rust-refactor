@@ -114,10 +114,12 @@ fn a_plan_over_a_non_ascii_file_edits_the_intended_characters() {
     let Ok(contents) = result else {
         return;
     };
+    // The comment sits directly above the function, so it is the function's attached trivia
+    // and the insertion lands above it rather than between the two.
     assert!(
-        contents.contains("// naïve café helper\n#[inline]\npub fn one()"),
-        "the comment must survive intact and the attribute must precede the declaration, got \
-         {contents:?}"
+        contents.contains("#[inline]\n// naïve café helper\npub fn one()"),
+        "the comment must survive intact and the attribute must precede the declaration and its \
+         attached comment, got {contents:?}"
     );
     assert!(
         contents.contains("naïve café"),

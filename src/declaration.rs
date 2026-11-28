@@ -94,6 +94,18 @@ pub fn locate(source: &str, path: &str, name: &str, line: u32) -> Option<Declara
     Some(range_at(source, path, start))
 }
 
+/// The range of the declaration that begins at byte `start`, which the caller located itself,
+/// or `None` when `start` is not a character boundary inside `source`.
+///
+/// [`locate`] starts where the parser's span does. A caller that knows the parser left a
+/// modifier out (Rust `extern "C"` or `const unsafe` before `fn`) passes the widened start here,
+/// so the end and the attached leading trivia are measured from the declaration's real first
+/// byte rather than from the middle of its signature.
+#[must_use]
+pub fn range_from(source: &str, path: &str, start: usize) -> Option<DeclarationRange> {
+    (start <= source.len() && source.is_char_boundary(start)).then(|| range_at(source, path, start))
+}
+
 /// The byte range of a declaration's body *contents*, or `None` when it is not proven.
 ///
 /// For a brace language this is everything strictly between the body's `{` and its matching
