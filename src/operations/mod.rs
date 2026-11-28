@@ -30,6 +30,7 @@ mod remove_duplicates;
 mod rename_related;
 mod rename_symbol;
 mod rust_imports;
+mod rust_scope;
 mod rust_type;
 mod share_method_body;
 mod signature;

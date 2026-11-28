@@ -1,31 +1,58 @@
 //! Plan extraction of a used exact duplicate function.
 //!
-//! `remove_duplicates` keeps a copy another symbol still calls. This planner keeps the earliest
-//! non-exported copy, deletes the later ones, and retargets the calls the graph proved. Methods
-//! of different types are not interchangeable; those stay for `share_method_body`. A family whose
-//! copies are all unused stays with `remove_duplicates`. The plan is not written here.
+//! `remove_duplicates` keeps a copy another symbol still calls. This planner keeps one copy and
+//! turns every other used copy into an import of it: `fn halve(..) { .. }` in `beta` becomes
+//! `use crate::fx::alpha::halve;`. Every way the old copy was reached — a call inside
+//! `assert_eq!`, a function passed as a value, `use super::beta::halve` in a third module, a
+//! path-qualified call — still resolves through the import, so no call site has to be found or
+//! edited. The import keeps the removed copy's visibility, so a `pub(super)` copy becomes a
+//! `pub(super)` re-export and its importers keep compiling.
+//!
+//! The swap preserves behaviour only when the kept body means the same thing at every site, so a
+//! copy stays, with a `kept` row saying why, when:
+//! * it compiles into another crate (`tests/a.rs` and `tests/b.rs` are two crates, and a `src/`
+//!   file `src/main.rs` also declares with `mod` is in two) or under other `cfg` attributes;
+//! * its module cannot name the kept copy (a private module on the way);
+//! * a name in the body resolves to another item in its module (`LIMIT` declared in each, or
+//!   possibly declared by an item-level `include!`);
+//! * the body calls a method and the two modules bring different traits into scope;
+//! * the body expands a macro that reads where it is compiled (`module_path!`, `file!`,
+//!   `line!`, `include_str!`), or a macro whose expansion this plan cannot see;
+//! * an attribute binds it (`#[test]`), it is exported, or its body can load code dynamically;
+//! * no graph edge reaches it — unused copies stay for `remove_duplicates`.
+//!
+//! The kept copy is the first by place that the others can reach. Methods stay for
+//! `share_method_body`. Whether an import names a trait is read from its name (`UpperCamelCase`
+//! may, a well-known standard type does not), so the plan stays `PARTIAL`. The plan is not
+//! written here.
 
 use super::edits::{self, ByteEdit};
-use super::rename_symbol::referencing_lines;
+use super::name_net::binding;
+use super::rust_scope::{self, Place, Scope, Words};
 use crate::declaration::locate;
 use crate::evidence::{Risk, read_source};
 use crate::plan::PlanBuilder;
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use weavatrix_parse::{Language, TokenKind, tokenize};
+use syn::spanned::Spanned;
 use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
 
 const MAX_DELETIONS: usize = 200;
 const NEXT: &str = "apply with apply_edit_plan (preview -> confirm).";
+const UNUSED: &str = "no graph edge reaches this copy; remove_duplicates deletes unused copies";
+const METHODS: &str = "identical methods stay on their types; use share_method_body";
 
+/// One copy of a duplicated declaration.
 #[derive(Clone)]
-struct Copy {
+struct Twin {
     id: String,
     label: String,
     kind: String,
     file: String,
     line: u32,
+    /// First byte of the attached attributes and docs.
+    leading: usize,
     start: usize,
     end: usize,
     text: String,
@@ -33,11 +60,49 @@ struct Copy {
     blocked: Option<&'static str>,
 }
 
+/// What a copy's own visibility needs for the others to import it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reachable {
+    /// Private: `pub(crate) ` goes in front.
+    Private,
+    /// `pub` or `pub(crate)`: nothing to change.
+    Already,
+    /// `pub(super)`, `pub(self)`, `pub(in path)` at this byte range: becomes `pub(crate)`.
+    Restricted(usize, usize),
+}
+
+/// Where one copy sits and what its module makes of names.
+struct Site {
+    place: Place,
+    scope: Scope,
+    /// Every `cfg` and `cfg_attr` attribute, verbatim: copies must agree on it.
+    cfg: String,
+    /// The `#[cfg(...)]` attributes an import that replaces the copy has to carry.
+    cfg_lines: Vec<String>,
+    /// The copy's visibility followed by a space, or empty when private.
+    visibility: String,
+    reachable: Reachable,
+    /// The whitespace in front of the declaration's first line.
+    indent: String,
+    /// The file's line ending, so an import over several lines keeps it.
+    newline: &'static str,
+    /// The entry point or framework binding that calls this copy without naming it.
+    binding: Option<String>,
+}
+
 #[derive(Clone)]
 struct Family {
     keeper: usize,
-    removed: Vec<usize>,
+    /// Each replaced copy and the path its import names.
+    removed: Vec<(usize, String)>,
     edits: BTreeMap<String, Vec<ByteEdit>>,
+}
+
+/// Why a copy cannot be replaced; `unproven` when the plan could not show the replacement keeps
+/// behaviour, rather than the copy being out of this tool's scope.
+struct Refusal {
+    reason: String,
+    unproven: bool,
 }
 
 pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> Value {
@@ -45,16 +110,17 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
         Ok(text) => text,
         Err(refusal) => return refusal,
     };
-    let copies = declarations(state);
+    let twins = declarations(state);
+    let layout = rust_scope::Layout::new(state);
     let mut kept = Vec::new();
     let mut families = Vec::new();
-    for members in groups(&copies, selected.as_deref()) {
-        consider(state, &copies, &members, &mut families, &mut kept);
+    for members in groups(&twins, selected.as_deref()) {
+        consider(&layout, state, &twins, &members, (&mut families, &mut kept));
     }
     if selected.is_none() {
-        method_hints(&copies, &mut kept);
+        method_hints(&twins, &mut kept);
     }
-    let families = accepting(state, &copies, families, &mut kept);
+    let families = accepting(state, &twins, families, &mut kept);
     let removed = families
         .iter()
         .map(|family| family.removed.len())
@@ -68,19 +134,7 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
         });
     }
     if families.is_empty() {
-        return json!({
-            "status": "NO_EDITS",
-            "reason": if kept.iter().any(|row| {
-                row.get("reason").and_then(Value::as_str) == Some(
-                    "identical methods stay on their types; use share_method_body",
-                )
-            }) {
-                "no used exact duplicate function; identical methods use share_method_body"
-            } else {
-                "no used exact duplicate function"
-            },
-            "kept": kept,
-        });
+        return nothing_planned(selected.is_some(), kept);
     }
     let plan = match plan_for(state, &families) {
         Ok(plan) => plan,
@@ -89,10 +143,12 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
     let deleted = families
         .iter()
         .flat_map(|family| {
-            family
-                .removed
-                .iter()
-                .map(|index| row(&copies[*index], "exact duplicate"))
+            family.removed.iter().map(|(index, path)| {
+                row(
+                    &twins[*index],
+                    &format!("exact duplicate, replaced by `use {path};`"),
+                )
+            })
         })
         .collect::<Vec<_>>();
     json!({
@@ -101,8 +157,34 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
         "deleted": deleted,
         "kept": kept,
         "plan": plan,
-        "warnings": ["GRAPH_PROVEN_USES_ONLY"],
+        "warnings": ["TRAIT_IMPORTS_MATCHED_BY_NAME"],
         "next": NEXT,
+    })
+}
+
+/// `NO_EDITS`, or `UNPROVEN` when the selected function's copies stayed because the plan
+/// could not show that replacing them keeps behaviour.
+fn nothing_planned(focused: bool, kept: Vec<Value>) -> Value {
+    let unproven = kept
+        .iter()
+        .find(|row| row.get("unproven").and_then(Value::as_bool) == Some(true))
+        .and_then(|row| row.get("reason").and_then(Value::as_str))
+        .map(str::to_owned);
+    let methods = kept
+        .iter()
+        .any(|row| row.get("reason").and_then(Value::as_str) == Some(METHODS));
+    let (status, reason) = match unproven {
+        Some(reason) if focused => ("UNPROVEN", reason),
+        _ if methods => (
+            "NO_EDITS",
+            "no used exact duplicate function; identical methods use share_method_body".to_owned(),
+        ),
+        _ => ("NO_EDITS", "no used exact duplicate function".to_owned()),
+    };
+    json!({
+        "status": status,
+        "reason": reason,
+        "kept": Value::Array(kept),
     })
 }
 
@@ -167,7 +249,7 @@ fn selected(state: &RepositoryState, arguments: &Value) -> Result<Option<String>
     )
 }
 
-fn declarations(state: &RepositoryState) -> Vec<Copy> {
+fn declarations(state: &RepositoryState) -> Vec<Twin> {
     let graph = state.graph();
     let mut sources = BTreeMap::<String, String>::new();
     let mut seen = BTreeSet::<(String, usize, usize)>::new();
@@ -209,12 +291,13 @@ fn declarations(state: &RepositoryState) -> Vec<Copy> {
         let used = graph
             .incoming_at(index)
             .any(|edge| edge.kind != EdgeKind::Contains);
-        found.push(Copy {
+        found.push(Twin {
             id: node.id.as_str().to_owned(),
             label: name.to_owned(),
             kind: node.kind.as_str().to_owned(),
             file,
             line: span.start.line,
+            leading: range.leading,
             start: range.start,
             end: range.end,
             text: text.to_owned(),
@@ -236,28 +319,28 @@ fn block_reason(node: &weavatrix_graph::Node, text: &str) -> Option<&'static str
     None
 }
 
-fn drop_nested(copies: &[Copy]) -> Vec<Copy> {
-    copies
+fn drop_nested(twins: &[Twin]) -> Vec<Twin> {
+    twins
         .iter()
-        .filter(|copy| {
-            !copies.iter().any(|other| {
-                other.file == copy.file
-                    && other.start <= copy.start
-                    && other.end >= copy.end
-                    && (other.start != copy.start || other.end != copy.end)
+        .filter(|twin| {
+            !twins.iter().any(|other| {
+                other.file == twin.file
+                    && other.start <= twin.start
+                    && other.end >= twin.end
+                    && (other.start != twin.start || other.end != twin.end)
             })
         })
         .cloned()
         .collect()
 }
 
-fn groups(copies: &[Copy], only: Option<&str>) -> Vec<Vec<usize>> {
+fn groups(twins: &[Twin], only: Option<&str>) -> Vec<Vec<usize>> {
     let mut grouped = BTreeMap::<&str, Vec<usize>>::new();
-    for (index, copy) in copies.iter().enumerate() {
-        if only.is_some_and(|text| text != copy.text) {
+    for (index, twin) in twins.iter().enumerate() {
+        if only.is_some_and(|text| text != twin.text) {
             continue;
         }
-        grouped.entry(copy.text.as_str()).or_default().push(index);
+        grouped.entry(twin.text.as_str()).or_default().push(index);
     }
     grouped
         .into_values()
@@ -265,266 +348,333 @@ fn groups(copies: &[Copy], only: Option<&str>) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// Plans one family of identical functions: one plan per crate and `cfg` that holds several.
 fn consider(
+    layout: &rust_scope::Layout<'_>,
     state: &RepositoryState,
-    copies: &[Copy],
+    twins: &[Twin],
     members: &[usize],
-    families: &mut Vec<Family>,
-    kept: &mut Vec<Value>,
+    (families, kept): (&mut Vec<Family>, &mut Vec<Value>),
 ) {
     let functions = members
         .iter()
         .copied()
-        .filter(|index| copies[*index].kind == "function")
+        .filter(|index| twins[*index].kind == "function")
         .collect::<Vec<_>>();
-    if functions.len() < 2 {
-        return;
-    }
-    if functions.iter().all(|index| !copies[*index].used) {
+    if functions.len() < 2 || functions.iter().all(|index| !twins[*index].used) {
         return;
     }
     if functions
         .iter()
-        .any(|index| !edits::is_rust(&copies[*index].file))
+        .any(|index| !edits::is_rust(&twins[*index].file))
     {
         for index in functions {
-            kept.push(row(&copies[index], "call retarget is implemented for Rust"));
+            kept.push(row(&twins[index], "extraction is implemented for Rust"));
         }
         return;
     }
-    let mut eligible = functions
+    let mut partitions = BTreeMap::<(String, String), Vec<(usize, Site)>>::new();
+    for index in functions {
+        match site_of(layout, state, &twins[index]) {
+            Ok(site) => partitions
+                .entry((site.place.krate.clone(), site.cfg.clone()))
+                .or_default()
+                .push((index, site)),
+            Err(reason) => kept.push(refusal_row(&twins[index], &reason)),
+        }
+    }
+    let split = partitions.len() > 1;
+    for partition in partitions.into_values() {
+        if partition.len() >= 2 {
+            if let Some(family) = plan_partition(state, twins, partition, kept) {
+                families.push(family);
+            }
+        } else if split {
+            for (index, _) in &partition {
+                kept.push(refusal_row(
+                    &twins[*index],
+                    "the other copies compile into another crate or under another cfg",
+                ));
+            }
+        }
+    }
+}
+
+fn site_of(
+    layout: &rust_scope::Layout<'_>,
+    state: &RepositoryState,
+    twin: &Twin,
+) -> Result<Site, String> {
+    let source = read_source(state.root(), &twin.file)
+        .ok_or("the file is missing, too large, or not valid UTF-8")?;
+    let parsed = syn::parse_file(&source).map_err(|_| "the file does not parse".to_owned())?;
+    let (place, items) = rust_scope::place_at(layout, &twin.file, &parsed, twin.start).ok_or(
+        "the file's crate or module path is not known: a #[path] or pub(in ..) module, a missing \
+         module declaration, or a file several crates may include",
+    )?;
+    let function = items
         .iter()
-        .copied()
-        .filter(|index| copies[*index].used && copies[*index].blocked.is_none())
-        .collect::<Vec<_>>();
-    sort_by_place(copies, &mut eligible);
-    if eligible.len() < 2 {
-        for index in functions {
-            if let Some(reason) = copies[index].blocked {
-                kept.push(row(&copies[index], reason));
+        .find_map(|item| match item {
+            syn::Item::Fn(function)
+                if function.sig.ident == twin.label
+                    && (twin.start..twin.end)
+                        .contains(&function.sig.ident.span().byte_range().start) =>
+            {
+                Some(function)
             }
+            _ => None,
+        })
+        .ok_or("the copy is not a module-level function")?;
+    let mut cfg = Vec::new();
+    let mut cfg_lines = Vec::new();
+    for attribute in &function.attrs {
+        let gate = attribute.path().is_ident("cfg");
+        if !gate && !attribute.path().is_ident("cfg_attr") {
+            continue;
         }
-        return;
+        let text = source
+            .get(attribute.span().byte_range())
+            .ok_or("an attribute is not where the parser put it")?
+            .to_owned();
+        if gate {
+            cfg_lines.push(text.clone());
+        }
+        cfg.push(text);
     }
-    let keeper = eligible.remove(0);
-    let Some(module) = edits::module_path(&copies[keeper].file) else {
-        kept.push(row(&copies[keeper], "the module path is not a Rust path"));
-        return;
+    let (visibility, reachable) = visibility_of(&source, &function.vis)?;
+    let line_start = source
+        .get(..twin.leading)
+        .and_then(|before| before.rfind('\n'))
+        .map_or(0, |index| index + 1);
+    let indent = source
+        .get(line_start..twin.leading)
+        .filter(|before| before.trim().is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    let leading = source.get(twin.leading..twin.start).unwrap_or_default();
+    Ok(Site {
+        scope: Scope::of(place.path(), items).in_edition(layout.modern(&place)),
+        place,
+        cfg: cfg.join("\n"),
+        cfg_lines,
+        visibility,
+        reachable,
+        indent,
+        newline: if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        },
+        binding: binding(&twin.label, leading),
+    })
+}
+
+fn visibility_of(
+    source: &str,
+    visibility: &syn::Visibility,
+) -> Result<(String, Reachable), String> {
+    if matches!(visibility, syn::Visibility::Inherited) {
+        return Ok((String::new(), Reachable::Private));
+    }
+    let range = visibility.span().byte_range();
+    let text = source
+        .get(range.clone())
+        .ok_or("the visibility is not where the parser put it")?;
+    let reachable = match visibility {
+        syn::Visibility::Restricted(restricted)
+            if restricted.in_token.is_some() || !restricted.path.is_ident("crate") =>
+        {
+            Reachable::Restricted(range.start, range.end)
+        }
+        _ => Reachable::Already,
     };
-    let callee = format!("{module}::{}", copies[keeper].label);
-    let mut removed = Vec::new();
-    let mut edits = BTreeMap::<String, Vec<ByteEdit>>::new();
-    for index in eligible {
-        match retarget(state, &copies[index], &callee) {
-            Ok(sites) => {
-                removed.push(index);
-                for (file, edit) in sites {
-                    edits.entry(file).or_default().push(edit);
-                }
-                edits
-                    .entry(copies[index].file.clone())
-                    .or_default()
-                    .push(ByteEdit::new(copies[index].start, copies[index].end, ""));
+    Ok((format!("{text} "), reachable))
+}
+
+/// Picks the kept copy of one crate-and-cfg partition and replaces every copy it can.
+fn plan_partition(
+    state: &RepositoryState,
+    twins: &[Twin],
+    mut partition: Vec<(usize, Site)>,
+    kept: &mut Vec<Value>,
+) -> Option<Family> {
+    partition.sort_by(|left, right| place_order(twins, left.0, right.0));
+    let words = match body_words(&twins[partition[0].0]) {
+        Ok(words) => words,
+        Err(reason) => {
+            for (index, _) in &partition {
+                kept.push(refusal_row(&twins[*index], &reason));
             }
-            Err(reason) => kept.push(row(&copies[index], reason)),
+            return None;
+        }
+    };
+    let Some((keeper_at, verdicts)) = choose(twins, &partition, &words) else {
+        for (index, site) in &partition {
+            let twin = &twins[*index];
+            let reason = match (twin.blocked, &site.binding) {
+                (Some(reason), _) => reason.to_owned(),
+                (None, Some(bound)) => format!("stays: {bound}"),
+                (None, None) if !twin.used => UNUSED.to_owned(),
+                (None, None) => "no copy can stay for the others".to_owned(),
+            };
+            kept.push(row(twin, &reason));
+        }
+        return None;
+    };
+    let (keeper, keeper_site) = (partition[keeper_at].0, &partition[keeper_at].1);
+    let path = format!("{}::{}", keeper_site.place.path_text(), twins[keeper].label);
+    let mut edits = BTreeMap::<String, Vec<ByteEdit>>::new();
+    let mut removed = Vec::new();
+    for (position, verdict) in verdicts {
+        let (index, site) = &partition[position];
+        let twin = &twins[*index];
+        match verdict {
+            Ok(()) => {
+                edits
+                    .entry(twin.file.clone())
+                    .or_default()
+                    .push(ByteEdit::new(
+                        twin.leading,
+                        twin.end,
+                        import_text(site, &path),
+                    ));
+                removed.push((*index, path.clone()));
+            }
+            Err(refusal) if refusal.unproven => kept.push(refusal_row(twin, &refusal.reason)),
+            Err(refusal) => kept.push(row(twin, &refusal.reason)),
         }
     }
     if removed.is_empty() {
-        return;
+        return None;
     }
-    let cross_file = edits.keys().any(|file| file != &copies[keeper].file);
-    if cross_file && let Some(edit) = qualify(&copies[keeper]) {
+    if let Some(edit) = widen(&twins[keeper], keeper_site.reachable) {
         edits
-            .entry(copies[keeper].file.clone())
+            .entry(twins[keeper].file.clone())
             .or_default()
             .push(edit);
     }
     if !family_parses(state, &edits) {
-        kept.push(row(&copies[keeper], "the edit does not parse"));
-        return;
+        kept.push(row(&twins[keeper], "the edit does not parse"));
+        return None;
     }
-    kept.push(row(&copies[keeper], "kept as the remaining copy"));
-    families.push(Family {
+    kept.push(row(&twins[keeper], "kept as the remaining copy"));
+    Some(Family {
         keeper,
         removed,
         edits,
-    });
+    })
 }
 
-fn retarget(
-    state: &RepositoryState,
-    copy: &Copy,
-    callee: &str,
-) -> Result<Vec<(String, ByteEdit)>, &'static str> {
-    let mut edits = Vec::new();
-    let mut missed = false;
-    for (file, lines) in referencing_lines(state, &copy.id) {
-        let Some(source) = read_source(state.root(), &file) else {
-            return Err("a call site was not located");
-        };
-        for line in lines {
-            if file == copy.file && line_in_copy(&source, line, copy) {
-                continue;
-            }
-            let hits = bare_hits(&source, line, &copy.label);
-            if hits.is_empty() {
-                missed = true;
-                continue;
-            }
-            for (start, end) in hits {
-                let Some(absolute) =
-                    edits::offset_at(&source, line, u32::try_from(start).unwrap_or(u32::MAX))
-                else {
-                    missed = true;
-                    continue;
-                };
-                let Some(finish) =
-                    edits::offset_at(&source, line, u32::try_from(end).unwrap_or(u32::MAX))
-                else {
-                    missed = true;
-                    continue;
-                };
-                if file == copy.file && absolute >= copy.start && absolute < copy.end {
-                    continue;
-                }
-                edits.push((file.clone(), ByteEdit::new(absolute, finish, callee)));
-            }
-        }
-    }
-    if missed {
-        return Err("a call site was not located");
-    }
-    Ok(edits)
-}
+type Verdicts = Vec<(usize, Result<(), Refusal>)>;
 
-fn line_in_copy(source: &str, line: u32, copy: &Copy) -> bool {
-    let Some(start) = edits::offset_at(source, line, 1) else {
-        return false;
-    };
-    let end = source
-        .get(start..)
-        .and_then(|rest| rest.find('\n').map(|index| start.saturating_add(index)))
-        .unwrap_or(source.len());
-    start < copy.end && copy.start < end
-}
-
-fn bare_hits(source: &str, line: u32, name: &str) -> Vec<(usize, usize)> {
-    let Some(text) = source
-        .split('\n')
-        .nth(usize::try_from(line.saturating_sub(1)).unwrap_or(usize::MAX))
-    else {
-        return Vec::new();
-    };
-    let text = text.strip_suffix('\r').unwrap_or(text);
-    let mut hits = Vec::new();
-    let mut from = 0_usize;
-    while let Some(found) = text.get(from..).and_then(|rest| rest.find(name)) {
-        let start = from.saturating_add(found);
-        let end = start.saturating_add(name.len());
-        from = start.saturating_add(1);
-        let before = text
-            .get(..start)
-            .and_then(|prefix| prefix.chars().next_back());
-        let after = text.get(end..).and_then(|rest| rest.chars().next());
-        let boundary = |character: Option<char>| {
-            character.is_none_or(|character| !character.is_alphanumeric() && character != '_')
-        };
-        if boundary(before) && boundary(after) && before != Some(':') && before != Some('.') {
-            hits.push((start.saturating_add(1), end.saturating_add(1)));
-        }
-    }
-    hits
-}
-
-fn qualify(copy: &Copy) -> Option<ByteEdit> {
-    let brace = signature_end(&copy.text)?;
-    let signature = copy.text.get(..brace)?;
-    let (start, end, after) = visibility(signature)?;
-    Some(ByteEdit::new(
-        copy.start.saturating_add(start),
-        copy.start.saturating_add(end),
-        after,
-    ))
-}
-
-fn signature_end(text: &str) -> Option<usize> {
-    let tokens = tokenize(text, Language::Rust);
-    let mut depth = 0_i32;
-    for token in &tokens {
-        match token.text(text) {
-            "{" if depth == 0 => return Some(token.start),
-            "{" => depth += 1,
-            "}" => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-fn visibility(signature: &str) -> Option<(usize, usize, String)> {
-    let tokens = tokenize(signature, Language::Rust);
-    let significant = tokens
-        .iter()
-        .filter(|token| !token.is_trivia())
-        .collect::<Vec<_>>();
-    let fn_at = significant
-        .iter()
-        .position(|token| token.text(signature) == "fn")?;
-    let mut index = fn_at;
-    while index > 0 {
-        let previous = significant[index - 1].text(signature);
-        if matches!(previous, "const" | "async" | "unsafe" | "extern") {
-            index -= 1;
+/// The first used copy, by place, that at least one other copy can be replaced by; else the
+/// first used copy that may stay at all, so its refusals explain why nothing was planned. Only
+/// used copies are kept, so a family with a single used copy leaves the unused ones to
+/// `remove_duplicates`.
+///
+/// An attribute that binds a copy (`#[test]`, an attribute macro) can make it exist only in
+/// some builds or rewrite its body, so such a copy is never the one the others import.
+fn choose(twins: &[Twin], partition: &[(usize, Site)], words: &Words) -> Option<(usize, Verdicts)> {
+    let mut fallback = None;
+    for (position, (index, site)) in partition.iter().enumerate() {
+        let twin = &twins[*index];
+        if !twin.used || twin.blocked.is_some() || site.binding.is_some() {
             continue;
         }
-        if index >= 2
-            && significant[index - 1].kind == TokenKind::String
-            && significant[index - 2].text(signature) == "extern"
-        {
-            index -= 2;
-            continue;
+        let verdicts = partition
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != position)
+            .map(|(other, (other_index, other_site))| {
+                (
+                    other,
+                    replaceable(
+                        (&twins[*index], site),
+                        (&twins[*other_index], other_site),
+                        words,
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        if verdicts.iter().any(|(_, verdict)| verdict.is_ok()) {
+            return Some((position, verdicts));
         }
-        break;
-    }
-    if index > 0 && significant[index - 1].text(signature) == "pub" {
-        return None;
-    }
-    if index > 0 && significant[index - 1].text(signature) == ")" {
-        let replaced = restricted(&significant, index, signature);
-        if replaced.is_some() {
-            return replaced;
+        if fallback.is_none() {
+            fallback = Some((position, verdicts));
         }
     }
-    let anchor = significant.get(index)?;
-    Some((
-        anchor.start,
-        anchor.end,
-        format!("pub(crate) {}", anchor.text(signature)),
-    ))
+    fallback
 }
 
-fn restricted(
-    tokens: &[&weavatrix_parse::Token],
-    index: usize,
-    signature: &str,
-) -> Option<(usize, usize, String)> {
-    let close = index.checked_sub(1)?;
-    let mut open = close;
-    while open > 0 && tokens[open].text(signature) != "(" {
-        open -= 1;
+/// Whether `other` may become an import of `keeper`.
+fn replaceable(
+    (keeper, keeper_site): (&Twin, &Site),
+    (other, other_site): (&Twin, &Site),
+    words: &Words,
+) -> Result<(), Refusal> {
+    let refuse = |reason: String, unproven: bool| Err(Refusal { reason, unproven });
+    if let Some(reason) = other.blocked {
+        return refuse(reason.to_owned(), false);
     }
-    if open == 0 || tokens[open.checked_sub(1)?].text(signature) != "pub" {
-        return None;
+    if let Some(reason) = &other_site.binding {
+        return refuse(format!("stays: {reason}"), false);
     }
-    let inside = signature.get(tokens[open].end..tokens[close].start)?.trim();
-    if inside == "crate" {
-        return None;
+    if !other.used {
+        return refuse(UNUSED.to_owned(), false);
     }
-    Some((
-        tokens[open - 1].start,
-        tokens[close].end,
-        "pub(crate)".to_owned(),
-    ))
+    if let Some(reason) = keeper_site.place.hidden_from(other_site.scope.path()) {
+        return refuse(
+            format!(
+                "the kept copy in {} is out of reach here: {reason}",
+                keeper.file
+            ),
+            true,
+        );
+    }
+    if let Some(reason) =
+        rust_scope::disagreement(&keeper_site.scope, &other_site.scope, words, &keeper.label)
+    {
+        return refuse(
+            format!("the kept body would mean something else here: {reason}"),
+            true,
+        );
+    }
+    Ok(())
+}
+
+/// The names a copy's text reads, with its parameters and generics bound.
+fn body_words(twin: &Twin) -> Result<Words, String> {
+    let function = syn::parse_str::<syn::ItemFn>(&twin.text)
+        .map_err(|_| "the declaration does not parse on its own".to_owned())?;
+    let mut words = rust_scope::words(&twin.file, &twin.text);
+    words
+        .bound
+        .extend(rust_scope::signature_names(&function.sig));
+    Ok(words)
+}
+
+/// `#[cfg(..)]` lines, then `use path;` with the replaced copy's visibility.
+fn import_text(site: &Site, path: &str) -> String {
+    let mut text = String::new();
+    for line in &site.cfg_lines {
+        text.push_str(line);
+        text.push_str(site.newline);
+        text.push_str(&site.indent);
+    }
+    text.push_str(&site.visibility);
+    text.push_str("use ");
+    text.push_str(path);
+    text.push(';');
+    text
+}
+
+/// Makes the kept copy `pub(crate)` unless it already is at least that.
+fn widen(keeper: &Twin, reachable: Reachable) -> Option<ByteEdit> {
+    match reachable {
+        Reachable::Already => None,
+        Reachable::Private => Some(ByteEdit::new(keeper.start, keeper.start, "pub(crate) ")),
+        Reachable::Restricted(start, end) => Some(ByteEdit::new(start, end, "pub(crate)")),
+    }
 }
 
 fn family_parses(state: &RepositoryState, edits: &BTreeMap<String, Vec<ByteEdit>>) -> bool {
@@ -544,7 +694,7 @@ fn family_parses(state: &RepositoryState, edits: &BTreeMap<String, Vec<ByteEdit>
 
 fn accepting(
     state: &RepositoryState,
-    copies: &[Copy],
+    twins: &[Twin],
     families: Vec<Family>,
     kept: &mut Vec<Value>,
 ) -> Vec<Family> {
@@ -552,16 +702,16 @@ fn accepting(
     for family in families {
         let mut trial = accepted.clone();
         trial.push(family);
-        if combined_parses(state, &trial) {
+        if family_parses(state, &by_file(&trial)) {
             accepted = trial;
         } else if let Some(last) = trial.last() {
-            kept.push(row(&copies[last.keeper], "the edit does not parse"));
+            kept.push(row(&twins[last.keeper], "the edit does not parse"));
         }
     }
     accepted
 }
 
-fn combined_parses(state: &RepositoryState, families: &[Family]) -> bool {
+fn by_file(families: &[Family]) -> BTreeMap<String, Vec<ByteEdit>> {
     let mut by_file = BTreeMap::<String, Vec<ByteEdit>>::new();
     for family in families {
         for (file, edits) in &family.edits {
@@ -571,21 +721,12 @@ fn combined_parses(state: &RepositoryState, families: &[Family]) -> bool {
                 .extend(edits.iter().cloned());
         }
     }
-    family_parses(state, &by_file)
+    by_file
 }
 
 fn plan_for(state: &RepositoryState, families: &[Family]) -> Result<Value, Value> {
-    let mut by_file = BTreeMap::<String, Vec<ByteEdit>>::new();
-    for family in families {
-        for (file, edits) in &family.edits {
-            by_file
-                .entry(file.clone())
-                .or_default()
-                .extend(edits.iter().cloned());
-        }
-    }
     let mut builder = PlanBuilder::new("extract_duplicate");
-    for (file, edits) in by_file {
+    for (file, edits) in by_file(families) {
         let Some(source) = read_source(state.root(), &file) else {
             return Err(super::stale_graph(&file));
         };
@@ -594,50 +735,71 @@ fn plan_for(state: &RepositoryState, families: &[Family]) -> Result<Value, Value
     Ok(builder.build())
 }
 
-fn method_hints(copies: &[Copy], kept: &mut Vec<Value>) {
+fn method_hints(twins: &[Twin], kept: &mut Vec<Value>) {
     let mut grouped = BTreeMap::<&str, Vec<usize>>::new();
-    for (index, copy) in copies.iter().enumerate() {
-        if copy.kind == "method" {
-            grouped.entry(copy.text.as_str()).or_default().push(index);
+    for (index, twin) in twins.iter().enumerate() {
+        if twin.kind == "method" {
+            grouped.entry(twin.text.as_str()).or_default().push(index);
         }
     }
     for members in grouped.values() {
         if members.len() < 2 || kept.len() >= 40 {
             continue;
         }
-        kept.push(row(
-            &copies[members[0]],
-            "identical methods stay on their types; use share_method_body",
-        ));
+        kept.push(row(&twins[members[0]], METHODS));
     }
 }
 
-fn sort_by_place(copies: &[Copy], indexes: &mut [usize]) {
-    indexes.sort_by(|&left, &right| {
-        (&copies[left].file, copies[left].line, &copies[left].id).cmp(&(
-            &copies[right].file,
-            copies[right].line,
-            &copies[right].id,
-        ))
-    });
+fn place_order(twins: &[Twin], left: usize, right: usize) -> std::cmp::Ordering {
+    (&twins[left].file, twins[left].line, &twins[left].id).cmp(&(
+        &twins[right].file,
+        twins[right].line,
+        &twins[right].id,
+    ))
 }
 
-fn row(copy: &Copy, reason: &str) -> Value {
+fn row(twin: &Twin, reason: &str) -> Value {
     json!({
-        "id": copy.id,
-        "symbol": copy.label,
-        "kind": copy.kind,
-        "file": copy.file,
-        "line": copy.line,
+        "id": twin.id,
+        "symbol": twin.label,
+        "kind": twin.kind,
+        "file": twin.file,
+        "line": twin.line,
         "reason": reason,
+    })
+}
+
+/// A row for a copy kept because the plan could not show replacing it keeps behaviour.
+fn refusal_row(twin: &Twin, reason: &str) -> Value {
+    json!({
+        "id": twin.id,
+        "symbol": twin.label,
+        "kind": twin.kind,
+        "file": twin.file,
+        "line": twin.line,
+        "reason": reason,
+        "unproven": true,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::extract_duplicate;
-    use crate::test_support::fixture_state;
+    use crate::test_support::{fixture_repository, fixture_state, remove_fixture_path};
     use blazingly_json::{Value, json};
+
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+
+    fn answer_for(name: &str, files: &[(&str, &str)], arguments: &Value) -> Value {
+        let root = fixture_repository(name, files);
+        let engine = weavatrix_rust::Weavatrix::open(&root).expect("open");
+        let answer = extract_duplicate(engine.state(), arguments);
+        remove_fixture_path(&root);
+        answer
+    }
 
     #[test]
     fn a_repository_without_used_copies_plans_nothing() {
@@ -657,6 +819,123 @@ mod tests {
         assert_eq!(
             answer.get("status").and_then(Value::as_str),
             Some("INVALID_ARGS")
+        );
+    }
+
+    #[test]
+    fn copies_under_different_cfg_attributes_stay_apart() {
+        let body = "fn pick() -> u32 {\n    1\n}\n";
+        let answer = answer_for(
+            "dup-cfg",
+            &[
+                MANIFEST,
+                ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+                (
+                    "src/a.rs",
+                    &format!("#[cfg(unix)]\n{body}\npub fn run() -> u32 {{\n    pick()\n}}\n"),
+                ),
+                (
+                    "src/b.rs",
+                    &format!("#[cfg(windows)]\n{body}\npub fn run() -> u32 {{\n    pick()\n}}\n"),
+                ),
+            ],
+            &json!({}),
+        );
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("NO_EDITS"),
+            "{answer:?}"
+        );
+        assert!(format!("{answer:?}").contains("another cfg"), "{answer:?}");
+    }
+
+    #[test]
+    fn a_copy_an_attribute_binds_is_neither_kept_nor_replaced() {
+        let body = "fn probe() {\n    assert_eq!(1 + 1, 2);\n}\n";
+        let caller = |name: &str| format!("\npub fn {name}() {{\n    probe();\n}}\n");
+        for (name, bound, plain) in [("dup-bound-first", "a", "b"), ("dup-bound-last", "b", "a")] {
+            let bound_file = format!("src/{bound}.rs");
+            let plain_file = format!("src/{plain}.rs");
+            let bound_text = format!("#[tracing::instrument]\n{body}{}", caller("run_bound"));
+            let plain_text = format!("{body}{}", caller("run_plain"));
+            let answer = answer_for(
+                name,
+                &[
+                    MANIFEST,
+                    ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+                    (&bound_file, &bound_text),
+                    (&plain_file, &plain_text),
+                ],
+                &json!({}),
+            );
+            assert!(answer.get("plan").is_none(), "{answer:?}");
+            assert!(
+                format!("{answer:?}").contains("tracing::instrument"),
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_family_with_one_used_copy_says_why_nothing_moves() {
+        let body = "fn copy() -> u32 {\n    1 + 2\n}\n";
+        let files = [
+            MANIFEST,
+            ("src/lib.rs", "pub mod extra;\npub mod kept;\n"),
+            (
+                "src/kept.rs",
+                &format!("{body}\npub fn run() -> u32 {{\n    copy()\n}}\n"),
+            ),
+            ("src/extra.rs", body),
+        ];
+        let answer = answer_for("dup-lone", &files, &json!({}));
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("NO_EDITS"),
+            "{answer:?}"
+        );
+        let kept = answer
+            .get("kept")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            kept.iter().any(|row| {
+                row.get("file").and_then(Value::as_str) == Some("src/extra.rs")
+                    && row
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|reason| reason.contains("remove_duplicates"))
+            }),
+            "{answer:?}"
+        );
+    }
+
+    #[test]
+    fn a_family_whose_copies_are_all_used_is_planned_as_imports_of_the_first() {
+        let body = "pub(super) fn shout(s: &str) -> String {\n    s.to_uppercase()\n}\n";
+        let caller =
+            |name: &str| format!("\npub fn {name}(s: &str) -> String {{\n    shout(s)\n}}\n");
+        let files = [
+            MANIFEST,
+            ("src/lib.rs", "mod fx;\n"),
+            ("src/fx/mod.rs", "pub mod alpha;\npub mod beta;\n"),
+            (
+                "src/fx/alpha.rs",
+                &format!("{body}{}", caller("alpha_shout")),
+            ),
+            ("src/fx/beta.rs", &format!("{body}{}", caller("beta_shout"))),
+        ];
+        let answer = answer_for("dup-pair", &files, &json!({}));
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("PLANNED"),
+            "{answer:?}"
+        );
+        let plan = format!("{:?}", answer.get("plan"));
+        assert!(
+            plan.contains("pub(super) use crate::fx::alpha::shout;"),
+            "{plan}"
         );
     }
 }
