@@ -151,14 +151,26 @@ pub(super) struct Retargets {
     pub(super) rewritten: Vec<String>,
     /// `(importer, target)` of every binding-less `export * from` in the repository.
     pub(super) stars: Vec<(String, String)>,
-    /// Relative script specifiers in the repository written with an extension, and without.
+    /// Relative script specifiers in the repository written with an extension, and without
+    /// (the old file's included).
     pub(super) extension_votes: (usize, usize),
     /// Files that reach the old file as a whole — `import * as`, `import()`, a bare
     /// `import`/`require`, or `export *` — and so may name the symbol without importing it.
     pub(super) whole_module: Vec<String>,
+    /// Relative specifiers in the repository that name a TypeScript file by its JavaScript
+    /// extension (`./a.js` for `a.ts`, TypeScript's `NodeNext` convention), and by its own;
+    /// counted in every script, the old file included.
+    pub(super) typescript_votes: (usize, usize),
 }
 
 impl Retargets {
+    /// Whether the repository names TypeScript files by their JavaScript extension
+    /// (`./a.js` for `a.ts`) more often than by their own.
+    pub(super) fn typescript_as_javascript(&self) -> bool {
+        let (javascript, own) = self.typescript_votes;
+        javascript > own
+    }
+
     /// Whether the repository's relative specifiers write the file extension (`./a.ts`), when
     /// most of them agree; for a file with no relative import of its own to copy.
     pub(super) fn extension_convention(&self) -> Option<bool> {
@@ -180,20 +192,30 @@ pub(super) struct Origin<'a> {
 /// Retargets every import of the symbol from its old file, in every indexed script file.
 pub(super) fn retargets(state: &RepositoryState, origin: &Origin<'_>) -> Retargets {
     let mut found = Retargets::default();
-    for file in indexed_scripts(state) {
-        if file == origin.from {
+    let scripts = indexed_scripts(state);
+    for file in &scripts {
+        let Some(text) = crate::evidence::read_source(state.root(), file) else {
+            continue;
+        };
+        let Some(facts) = weavatrix_parse::extract_path(file, &text) else {
+            continue;
+        };
+        for import in &facts.imports {
+            vote_extension(&import.specifier, &mut found.extension_votes);
+            vote_typescript(
+                file,
+                &import.specifier,
+                &scripts,
+                &mut found.typescript_votes,
+            );
+        }
+        if *file == origin.from {
             continue;
         }
-        let Some(text) = crate::evidence::read_source(state.root(), &file) else {
-            continue;
-        };
-        let Some(facts) = weavatrix_parse::extract_path(&file, &text) else {
-            continue;
-        };
+        let file = file.clone();
         let style = Style::of(&file, &text, &facts.imports);
         let mut changed = false;
         for import in &facts.imports {
-            vote_extension(&import.specifier, &mut found.extension_votes);
             let whole = (import.bindings.is_empty() && import.names.is_empty())
                 || import
                     .bindings
@@ -247,6 +269,76 @@ fn vote_extension(specifier: &str, votes: &mut (usize, usize)) {
 }
 
 const SCRIPT_EXTENSIONS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts"];
+
+/// Counts a relative specifier that names an indexed TypeScript file into `(by its JavaScript
+/// extension, by its own)`: `./a.js` for `a.ts` when no `a.js` exists, or `./a.ts`.
+fn vote_typescript(
+    importer: &str,
+    specifier: &str,
+    scripts: &[String],
+    votes: &mut (usize, usize),
+) {
+    let Some(resolved) = resolve_script(importer, specifier) else {
+        return;
+    };
+    let Some((stem, extension)) = resolved.rsplit_once('.') else {
+        return;
+    };
+    let indexed = |path: &str| {
+        scripts
+            .binary_search_by(|file| file.as_str().cmp(path))
+            .is_ok()
+    };
+    if matches!(extension, "ts" | "tsx" | "mts" | "cts") {
+        if indexed(&resolved) {
+            votes.1 += 1;
+        }
+        return;
+    }
+    let typescript: &[&str] = match extension {
+        "js" => &["ts", "tsx"],
+        "jsx" => &["tsx"],
+        "mjs" => &["mts"],
+        "cjs" => &["cts"],
+        _ => &[],
+    };
+    if !indexed(&resolved)
+        && typescript
+            .iter()
+            .any(|own| indexed(&format!("{stem}.{own}")))
+    {
+        votes.0 += 1;
+    }
+}
+
+/// `specifier` naming a TypeScript file by the JavaScript extension it compiles to (`./b.js`
+/// for `./b.ts`, `.mjs` for `.mts`, `.cjs` for `.cts`); any other specifier unchanged.
+pub(super) fn javascript_extension(specifier: &str) -> String {
+    let Some((stem, extension)) = specifier.rsplit_once('.') else {
+        return specifier.to_owned();
+    };
+    let javascript = match extension {
+        "ts" | "tsx" => "js",
+        "mts" => "mjs",
+        "cts" => "cjs",
+        _ => return specifier.to_owned(),
+    };
+    if stem.ends_with('/') || stem.ends_with('.') || stem.is_empty() {
+        return specifier.to_owned();
+    }
+    format!("{stem}.{javascript}")
+}
+
+/// Whether one of `imports` names a relative file with a TypeScript extension (`./a.ts`).
+pub(super) fn writes_typescript_extension(imports: &[Import]) -> bool {
+    imports.iter().any(|import| {
+        is_relative(&import.specifier)
+            && import
+                .specifier
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| matches!(extension, "ts" | "tsx" | "mts" | "cts"))
+    })
+}
 
 /// Whether the binding of `import` that `local` names is written type-only: the whole
 /// statement (`import type { .. }`) or the binding (`import { f, type Opts }`).

@@ -347,7 +347,7 @@ pub(super) fn builds(code: &str, offset: usize, word: &str) -> bool {
 }
 
 /// The index of the bracket that closes the one opening at `open`, in `code`.
-fn closing(code: &str, open: usize) -> Option<usize> {
+pub(super) fn closing(code: &str, open: usize) -> Option<usize> {
     let mut depth = 0_i64;
     for (index, character) in code.get(open..)?.char_indices() {
         match character {
@@ -365,7 +365,7 @@ fn closing(code: &str, open: usize) -> Option<usize> {
 }
 
 /// Splits `text` on commas outside brackets and generic arguments (`->` is not a bracket).
-fn top_level_commas(text: &str) -> Vec<&str> {
+pub(super) fn top_level_commas(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0_i64;
     let mut start = 0;
@@ -389,7 +389,7 @@ fn top_level_commas(text: &str) -> Vec<&str> {
 
 /// The `(` that opens the parameter list of the `fn` whose keyword ends at `after`: past the
 /// name and any generic parameters, which may hold parentheses of their own (`F: Fn(u32)`).
-fn parameter_list(code: &str, after: usize) -> Option<usize> {
+pub(super) fn parameter_list(code: &str, after: usize) -> Option<usize> {
     let rest = code.get(after..)?;
     let name = rest.trim_start();
     let mut at = after + (rest.len() - name.len());
@@ -427,7 +427,7 @@ fn parameter_list(code: &str, after: usize) -> Option<usize> {
 }
 
 /// The part of a parameter or `let` pattern before its type annotation (a `:` that is not `::`).
-fn before_annotation(pattern: &str) -> &str {
+pub(super) fn before_annotation(pattern: &str) -> &str {
     let bytes = pattern.as_bytes();
     let mut depth = 0_i64;
     for (index, byte) in bytes.iter().enumerate() {

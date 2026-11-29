@@ -5,11 +5,13 @@
 //! carries only the names its code spells leaves the destination without the trait (E0599), and
 //! a move that leaves the import behind in an old file that no longer calls those methods fails
 //! `-D warnings` (unused import). So each import is read for what it is: a trait of this crate is
-//! looked up and its methods listed, a trait of the standard library is read from the table
-//! below, and anything else that may be a trait is reported rather than guessed.
+//! looked up (through its re-exports) and its methods listed, a trait of the standard library is
+//! read from the table below, and anything else that may be a trait is reported rather than
+//! guessed. A standard method named like an inherent one (`take`, `lines`, `borrow`) proves
+//! nothing without types: its trait is carried, and the plan says the import may be unused.
 
 use super::rust::Layout;
-use super::rust_items::{Kind, Leaf};
+use super::rust_items::{Item, Kind, Leaf};
 use super::rust_modules::{self, Files};
 use super::text::{self, Before};
 use std::collections::BTreeSet;
@@ -23,6 +25,9 @@ pub(super) struct Calls {
     pub(super) macros: BTreeSet<String>,
     /// Whether any method is called at all.
     pub(super) any_method: bool,
+    /// Whether an associated function is called through a type (`u32::make()`, `T::new()`),
+    /// which a trait in scope may provide as well as a method.
+    pub(super) any_associated: bool,
     /// Whether a `write!`/`writeln!` writes into something other than a `Formatter` parameter,
     /// which needs `fmt::Write` or `io::Write` in scope.
     pub(super) trait_writes: bool,
@@ -37,17 +42,31 @@ impl Calls {
                 .get(offset + word.len()..)
                 .unwrap_or_default()
                 .trim_start();
+            let invoked = rest.starts_with('(') || rest.starts_with("::");
             match text::before(code, offset) {
-                Before::Member if rest.starts_with('(') || rest.starts_with("::") => {
+                Before::Member if invoked => {
                     calls.any_method = true;
-                    calls.names.insert(word.to_owned());
+                    // `f.write_str(..)` on a `Formatter` parameter is its inherent method.
+                    let inherent = FORMATTER_METHODS.contains(&word)
+                        && receiver_before(code, offset)
+                            .is_some_and(|receiver| formatter_parameter(code, offset, receiver));
+                    if !inherent {
+                        calls.names.insert(word.to_owned());
+                    }
                 }
                 Before::Path if segment_before(code, offset).is_some_and(type_like) => {
+                    if invoked
+                        && word.starts_with(|first: char| first == '_' || first.is_lowercase())
+                    {
+                        calls.any_associated = true;
+                    }
                     calls.names.insert(word.to_owned());
                 }
                 Before::Other if rest.starts_with('!') && !rest.starts_with("!=") => {
                     calls.macros.insert(word.to_owned());
-                    if matches!(word, "write" | "writeln") && !formatter_receiver(code, rest) {
+                    if matches!(word, "write" | "writeln")
+                        && !written_into_formatter(code, offset, rest)
+                    {
                         calls.trait_writes = true;
                     }
                 }
@@ -64,17 +83,29 @@ impl Calls {
             || (self.trait_writes && !macros.is_empty())
     }
 
-    /// Whether a trait the code does not spell could serve it: it calls a method, or a macro
-    /// that calls one (`write!`).
+    /// Whether a trait the code does not spell could serve it: it calls a method, an
+    /// associated function through a type, or a macro that calls one (`write!`).
     pub(super) fn may_need_traits(&self) -> bool {
-        self.any_method || self.trait_writes
+        self.any_method || self.any_associated || self.trait_writes
     }
 }
 
-/// Whether the `write!`/`writeln!` invocation whose `!` starts `invocation` writes into a
-/// parameter the code declares as a `Formatter` (`f: &mut fmt::Formatter<'_>`), whose inherent
-/// `write_fmt` needs no trait.
-fn formatter_receiver(code: &str, invocation: &str) -> bool {
+/// Inherent methods of `fmt::Formatter` that `fmt::Write` also provides.
+const FORMATTER_METHODS: [&str; 2] = ["write_str", "write_fmt"];
+
+/// The identifier right before the `.` of the member at `offset` (`f` in `f.write_str`).
+fn receiver_before(code: &str, offset: usize) -> Option<&str> {
+    let head = code.get(..offset)?.trim_end().strip_suffix('.')?.trim_end();
+    text::words(head)
+        .last()
+        .filter(|(start, word)| start + word.len() == head.len())
+        .map(|(_, word)| *word)
+}
+
+/// Whether the `write!`/`writeln!` named at `offset`, whose `!` starts `invocation`, writes
+/// into a `Formatter` parameter (see [`formatter_parameter`]), whose inherent `write_fmt` needs
+/// no trait.
+fn written_into_formatter(code: &str, offset: usize, invocation: &str) -> bool {
     let Some(arguments) = invocation
         .strip_prefix('!')
         .map(str::trim_start)
@@ -90,33 +121,74 @@ fn formatter_receiver(code: &str, invocation: &str) -> bool {
         .trim_start_matches('&')
         .trim_start_matches("mut ")
         .trim();
-    if receiver.is_empty()
-        || !receiver
+    !receiver.is_empty()
+        && receiver
             .chars()
             .all(|character| character == '_' || character.is_alphanumeric())
-    {
+        && formatter_parameter(code, offset, receiver)
+}
+
+/// Whether `receiver`, named at `offset`, is a parameter of the `fn` around `offset` declared
+/// as a `Formatter` (`f: &mut fmt::Formatter<'_>`) that nothing before `offset` in that body
+/// binds again (`let mut f = String::new()`). Decided per call, so a `File` or `String`
+/// named `f` elsewhere in the code still needs its `Write` trait.
+fn formatter_parameter(code: &str, offset: usize, receiver: &str) -> bool {
+    let Some((parameters, body)) = enclosing_fn(code, offset) else {
         return false;
-    }
-    text::words(code).into_iter().any(|(offset, word)| {
-        let declared = code
-            .get(offset + word.len()..)
-            .unwrap_or_default()
-            .trim_start();
-        let Some(annotation) = declared
-            .strip_prefix(':')
-            .filter(|tail| !tail.starts_with(':'))
-        else {
-            return false;
+    };
+    let declared = text::top_level_commas(parameters)
+        .into_iter()
+        .any(|parameter| {
+            let pattern = text::before_annotation(parameter);
+            let annotation = parameter.get(pattern.len() + 1..).unwrap_or_default();
+            let pattern = pattern.trim();
+            let pattern = pattern
+                .strip_prefix("mut ")
+                .map_or(pattern, str::trim_start);
+            pattern == receiver && annotation.contains("Formatter")
+        });
+    declared && !text::rust_locals(code.get(body..offset).unwrap_or_default()).contains(receiver)
+}
+
+/// The parameter list and the first byte of the body of the innermost `fn` whose body holds
+/// `offset`.
+fn enclosing_fn(code: &str, offset: usize) -> Option<(&str, usize)> {
+    let mut found = None;
+    for (at, word) in text::words(code) {
+        if at >= offset {
+            break;
+        }
+        let named = code.get(at + word.len()..).is_some_and(|rest| {
+            rest.starts_with(char::is_whitespace)
+                && rest
+                    .trim_start()
+                    .starts_with(|first: char| first == '_' || first.is_alphabetic())
+        });
+        if word != "fn" || !named || text::before(code, at) != Before::Other {
+            continue;
+        }
+        let Some(open) = text::parameter_list(code, at + word.len()) else {
+            continue;
         };
-        let end = annotation
-            .find([',', ')', '=', ';'])
-            .unwrap_or(annotation.len());
-        word == receiver
-            && text::before(code, offset) == Before::Other
-            && annotation
-                .get(..end)
-                .is_some_and(|written| written.contains("Formatter"))
-    })
+        let Some(close) = text::closing(code, open) else {
+            continue;
+        };
+        let tail = code.get(close + 1..).unwrap_or_default();
+        let Some(brace) = tail
+            .find(['{', ';'])
+            .filter(|index| tail.get(*index..).is_some_and(|rest| rest.starts_with('{')))
+        else {
+            continue;
+        };
+        let body_open = close + 1 + brace;
+        let Some(body_close) = text::closing(code, body_open) else {
+            continue;
+        };
+        if body_open < offset && offset < body_close {
+            found = Some((code.get(open + 1..close).unwrap_or_default(), body_open + 1));
+        }
+    }
+    found
 }
 
 /// Whether a path segment names a type: capitalised, or a primitive.
@@ -149,6 +221,9 @@ pub(super) enum TraitUse {
     NotTrait,
     /// A trait whose methods (or `write!`) the code calls.
     Needed,
+    /// A standard trait whose methods the code calls only by names an inherent or prelude
+    /// method shares (`take`, `lines`, `add`): it may be needed, or the import may be unused.
+    Possible,
     /// A trait whose methods the code does not call.
     NotNeeded,
     /// It may be a trait, and what it provides cannot be listed.
@@ -172,7 +247,7 @@ pub(super) fn trait_use(
     }
     let capitalised = name.starts_with(|first: char| first.is_ascii_uppercase());
     if let Some((item_name, module)) = absolute.and_then(<[String]>::split_last) {
-        return match rust_modules::item_in(files, &layout.prefix, &layout.root, module, item_name) {
+        return match crate_item(layout, files, module, item_name) {
             Some(item) if item.kind == Kind::Trait => {
                 if item
                     .trait_members
@@ -188,9 +263,15 @@ pub(super) fn trait_use(
             Some(_) | None => TraitUse::NotTrait,
         };
     }
-    if let Some((methods, macros)) = known(&leaf.path_with_name()) {
-        return if calls.uses(methods, macros) {
+    if let Some(known) = known(&leaf.path_with_name()) {
+        return if calls.uses(known.own, known.macros) {
             TraitUse::Needed
+        } else if known
+            .shared
+            .iter()
+            .any(|method| calls.names.contains(*method))
+        {
+            TraitUse::Possible
         } else {
             TraitUse::NotNeeded
         };
@@ -208,77 +289,113 @@ pub(super) fn trait_use(
     }
 }
 
-/// Whether an import that code does not spell may still serve its method calls: a trait of
-/// this crate, an `Ext` extension trait, or one of the traits imported for their methods.
-pub(super) fn trait_like(
+/// The item `name` of this crate's module `module`, following `use` items (re-exports such as
+/// `pub use crate::t::Make;` in a prelude module) for a few hops; inline modules included.
+fn crate_item(
     layout: &Layout,
     files: &mut Files<'_>,
-    leaf: &Leaf,
-    absolute: Option<&[String]>,
-) -> bool {
-    if let Some((name, module)) = absolute.and_then(<[String]>::split_last) {
-        return rust_modules::item_in(files, &layout.prefix, &layout.root, module, name)
-            .is_some_and(|item| item.kind == Kind::Trait);
+    module: &[String],
+    name: &str,
+) -> Option<Item> {
+    let (mut module, mut name) = (module.to_vec(), name.to_owned());
+    for _ in 0..4 {
+        let (file, scope) =
+            rust_modules::module_scope(files, &layout.prefix, &layout.root, &module)?;
+        let parsed = files.parsed(&file)?;
+        if let Some(item) = parsed.items_in(&scope).find(|item| {
+            item.name.as_deref() == Some(name.as_str())
+                && !matches!(item.kind, Kind::Use | Kind::Impl)
+        }) {
+            return Some(item.clone());
+        }
+        let local = |first: &str| {
+            parsed
+                .items_in(&scope)
+                .any(|item| item.name.as_deref() == Some(first) && item.kind != Kind::Use)
+        };
+        let leaf = parsed
+            .uses
+            .iter()
+            .filter(|found| found.scope == scope)
+            .flat_map(|found| found.tree.leaves())
+            .find(|leaf| leaf.binding() == Some(name.as_str()))?;
+        let target = rust_modules::absolute(&module, &leaf.path_with_name(), &local)?;
+        let (last, parent) = target.split_last()?;
+        (module, name) = (parent.to_vec(), last.clone());
     }
-    let name = leaf.name.as_str();
-    name.ends_with("Ext")
-        || METHOD_TRAITS.contains(&name)
-        || known(&leaf.path_with_name()).is_some()
+    None
 }
 
-/// The methods and macros of a standard-library trait, by its path (`core::`/`alloc::` read as
-/// `std::`).
-fn known(path: &[String]) -> Option<(&'static [&'static str], &'static [&'static str])> {
+/// A standard-library trait, by its path (`core::`/`alloc::` read as `std::`).
+fn known(path: &[String]) -> Option<&'static Known> {
     let (root, rest) = path.split_first()?;
     if !matches!(root.as_str(), "std" | "core" | "alloc") {
         return None;
     }
     let written = rest.join("::");
-    KNOWN
-        .iter()
-        .find(|(path, _, _)| *path == written)
-        .map(|(_, methods, macros)| (*methods, *macros))
+    KNOWN.iter().find(|known| known.path == written)
 }
 
-/// Traits of the standard library imported for their methods: path below `std::`, every method
-/// and associated function, and the macros that call them.
-const KNOWN: [(&str, &[&str], &[&str]); 26] = [
-    (
-        "fmt::Write",
-        &["write_str", "write_char", "write_fmt"],
-        &["write", "writeln"],
-    ),
-    (
-        "io::Write",
-        &[
-            "write",
+/// A trait of the standard library imported for its methods.
+struct Known {
+    /// The path below `std::`.
+    path: &'static str,
+    /// Methods and associated functions a call of which needs the trait in scope.
+    own: &'static [&'static str],
+    /// Methods named like an inherent method or a prelude trait's (`Iterator::take`,
+    /// `str::lines`, `RefCell::borrow`, `RwLock::write`): without types a call may need the
+    /// trait or not, so the import is carried (an unused import is better than a broken build)
+    /// and the plan says it may be unused.
+    shared: &'static [&'static str],
+    /// The macros that call its methods.
+    macros: &'static [&'static str],
+}
+
+const fn known_trait(
+    path: &'static str,
+    own: &'static [&'static str],
+    shared: &'static [&'static str],
+) -> Known {
+    Known {
+        path,
+        own,
+        shared,
+        macros: &[],
+    }
+}
+
+/// Traits of the standard library imported for their methods.
+const KNOWN: &[Known] = &[
+    Known {
+        path: "fmt::Write",
+        own: &["write_str", "write_char", "write_fmt"],
+        shared: &[],
+        macros: &["write", "writeln"],
+    },
+    Known {
+        path: "io::Write",
+        own: &[
             "write_all",
             "write_vectored",
             "write_all_vectored",
-            "flush",
             "write_fmt",
-            "by_ref",
         ],
-        &["write", "writeln"],
-    ),
-    (
+        shared: &["write", "flush", "by_ref"],
+        macros: &["write", "writeln"],
+    },
+    known_trait(
         "io::Read",
         &[
-            "read",
             "read_vectored",
             "read_to_end",
             "read_to_string",
             "read_exact",
             "read_buf",
             "read_buf_exact",
-            "bytes",
-            "chain",
-            "take",
-            "by_ref",
         ],
-        &[],
+        &["read", "bytes", "chain", "take", "by_ref"],
     ),
-    (
+    known_trait(
         "io::BufRead",
         &[
             "fill_buf",
@@ -286,13 +403,10 @@ const KNOWN: [(&str, &[&str], &[&str]); 26] = [
             "has_data_left",
             "read_until",
             "skip_until",
-            "read_line",
-            "split",
-            "lines",
         ],
-        &[],
+        &["read_line", "split", "lines"],
     ),
-    (
+    known_trait(
         "io::Seek",
         &[
             "seek",
@@ -303,19 +417,17 @@ const KNOWN: [(&str, &[&str], &[&str]); 26] = [
         ],
         &[],
     ),
-    ("io::IsTerminal", &["is_terminal"], &[]),
-    (
+    known_trait("io::IsTerminal", &["is_terminal"], &[]),
+    known_trait(
         "error::Error",
         &["source", "description", "cause", "provide"],
         &[],
     ),
-    ("str::FromStr", &["from_str"], &[]),
-    ("hash::Hash", &["hash", "hash_slice"], &[]),
-    (
+    known_trait("str::FromStr", &["from_str"], &[]),
+    known_trait("hash::Hash", &["hash_slice"], &["hash"]),
+    known_trait(
         "hash::Hasher",
         &[
-            "finish",
-            "write",
             "write_u8",
             "write_u16",
             "write_u32",
@@ -329,41 +441,42 @@ const KNOWN: [(&str, &[&str], &[&str]); 26] = [
             "write_i128",
             "write_isize",
             "write_length_prefix",
-            "write_str",
         ],
-        &[],
+        &["finish", "write", "write_str"],
     ),
-    ("hash::BuildHasher", &["build_hasher", "hash_one"], &[]),
-    ("borrow::Borrow", &["borrow"], &[]),
-    ("borrow::BorrowMut", &["borrow_mut"], &[]),
-    ("any::Any", &["type_id"], &[]),
-    ("iter::FromIterator", &["from_iter"], &[]),
-    (
-        "iter::Extend",
-        &["extend", "extend_one", "extend_reserve"],
-        &[],
-    ),
-    (
-        "iter::DoubleEndedIterator",
-        &[
-            "next_back",
-            "advance_back_by",
-            "nth_back",
-            "try_rfold",
-            "rfold",
-            "rfind",
-        ],
-        &[],
-    ),
-    ("iter::ExactSizeIterator", &["len", "is_empty"], &[]),
-    ("ops::Deref", &["deref"], &[]),
-    ("ops::DerefMut", &["deref_mut"], &[]),
-    ("ops::Index", &["index"], &[]),
-    ("ops::IndexMut", &["index_mut"], &[]),
-    ("fmt::Debug", &["fmt"], &[]),
-    ("fmt::Display", &["fmt"], &[]),
-    ("convert::TryFrom", &["try_from"], &[]),
-    ("convert::TryInto", &["try_into"], &[]),
+    known_trait("hash::BuildHasher", &["build_hasher", "hash_one"], &[]),
+    known_trait("borrow::Borrow", &[], &["borrow"]),
+    known_trait("borrow::BorrowMut", &[], &["borrow_mut"]),
+    known_trait("any::Any", &["type_id"], &[]),
+    known_trait("iter::FromIterator", &["from_iter"], &[]),
+    // In the prelude of every edition: a call never needs the import.
+    known_trait("iter::Extend", &[], &[]),
+    known_trait("iter::DoubleEndedIterator", &[], &[]),
+    known_trait("iter::ExactSizeIterator", &[], &[]),
+    known_trait("ops::Deref", &["deref"], &[]),
+    known_trait("ops::DerefMut", &["deref_mut"], &[]),
+    known_trait("ops::Index", &["index"], &[]),
+    known_trait("ops::IndexMut", &["index_mut"], &[]),
+    known_trait("ops::Add", &[], &["add"]),
+    known_trait("ops::Sub", &[], &["sub"]),
+    known_trait("ops::Mul", &[], &["mul"]),
+    known_trait("ops::Div", &[], &["div"]),
+    known_trait("ops::Rem", &[], &["rem"]),
+    known_trait("ops::Neg", &[], &["neg"]),
+    known_trait("ops::Not", &[], &["not"]),
+    known_trait("ops::BitAnd", &["bitand"], &[]),
+    known_trait("ops::BitOr", &["bitor"], &[]),
+    known_trait("ops::BitXor", &["bitxor"], &[]),
+    known_trait("ops::Shl", &[], &["shl"]),
+    known_trait("ops::Shr", &[], &["shr"]),
+    known_trait("ops::AddAssign", &["add_assign"], &[]),
+    known_trait("ops::SubAssign", &["sub_assign"], &[]),
+    known_trait("ops::MulAssign", &["mul_assign"], &[]),
+    known_trait("ops::DivAssign", &["div_assign"], &[]),
+    known_trait("fmt::Debug", &["fmt"], &[]),
+    known_trait("fmt::Display", &["fmt"], &[]),
+    known_trait("convert::TryFrom", &["try_from"], &[]),
+    known_trait("convert::TryInto", &["try_into"], &[]),
 ];
 
 /// Whether `code` uses `name` where only a type can stand: behind `&`, `->`, `<`, `(`, `[` or
@@ -480,6 +593,50 @@ mod tests {
         );
         assert!(display.macros.contains("write"));
         assert!(!display.trait_writes, "{display:?}");
+    }
+
+    #[test]
+    fn a_formatter_receiver_is_decided_per_call() {
+        let display = "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(\"a\")?; write!(f, \"{}\", self.0) }";
+        let calls = Calls::of(display);
+        assert!(!calls.trait_writes, "{calls:?}");
+        assert!(!calls.names.contains("write_str"), "{calls:?}");
+        // A `String` or `File` called `f` in another function still needs its `Write` trait.
+        for other in [
+            "fn save() { let mut f = String::new(); let _ = write!(f, \"x\"); }",
+            "fn save(f: &mut String) { let _ = writeln!(f, \"x\"); }",
+            "fn save(f: &mut String) { let _ = f.write_str(\"x\"); }",
+        ] {
+            let calls = Calls::of(&format!("{display}\n{other}"));
+            assert!(
+                calls.trait_writes || calls.names.contains("write_str"),
+                "{other}: {calls:?}"
+            );
+        }
+        // A `let` that rebinds the parameter before the call does too.
+        let rebound = Calls::of(
+            "fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { let mut f = String::new(); let _ = write!(f, \"x\"); Ok(()) }",
+        );
+        assert!(rebound.trait_writes, "{rebound:?}");
+    }
+
+    #[test]
+    fn associated_calls_through_a_type_may_need_traits() {
+        let calls = Calls::of("let x = u32::make(); let y = T::default();");
+        assert!(calls.any_associated && calls.may_need_traits(), "{calls:?}");
+        assert!(calls.names.contains("make"), "{calls:?}");
+        let variants = Calls::of("let k = Kind::Struct; let p = std::fs::read(path);");
+        assert!(!variants.may_need_traits(), "{variants:?}");
+    }
+
+    #[test]
+    fn standard_methods_named_like_inherent_ones_are_shared() {
+        let read = known(&path("std::io::Read")).expect("io::Read");
+        assert!(read.shared.contains(&"take") && read.own.contains(&"read_to_string"));
+        let buffered = known(&path("std::io::BufRead")).expect("io::BufRead");
+        assert!(buffered.shared.contains(&"lines") && buffered.shared.contains(&"split"));
+        let add = known(&path("std::ops::Add")).expect("ops::Add");
+        assert!(add.own.is_empty() && add.shared.contains(&"add"));
     }
 
     #[test]

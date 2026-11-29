@@ -95,7 +95,8 @@ pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
         },
     );
     let convention = retargets.extension_convention();
-    let destination = Destination::read(request, convention)?;
+    let typescript_as_javascript = retargets.typescript_as_javascript();
+    let destination = Destination::read(request, convention, typescript_as_javascript)?;
     let lines = moving.needs(request, &facts, &destination)?;
     let mut planned = Planned::default();
     write(
@@ -106,6 +107,7 @@ pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
             lines: &lines,
             retargets: &retargets,
             convention,
+            typescript_as_javascript,
         },
         &mut planned,
     );
@@ -294,15 +296,17 @@ fn pattern_names(pattern: &str, into: &mut Vec<String>) {
         let part = part.trim();
         let part = part.strip_prefix("...").unwrap_or(part).trim();
         let (target, _) = before_top_level(part, '=');
-        let target = if object {
-            match before_top_level(target, ':') {
-                (_, Some(value)) => value,
-                (key, None) => key,
+        let target = without_parentheses(
+            if object {
+                match before_top_level(target, ':') {
+                    (_, Some(value)) => value,
+                    (key, None) => key,
+                }
+            } else {
+                target
             }
-        } else {
-            target
-        }
-        .trim();
+            .trim(),
+        );
         if target.starts_with(['{', '[']) {
             pattern_names(target, into);
         } else if !target.is_empty()
@@ -315,24 +319,42 @@ fn pattern_names(pattern: &str, into: &mut Vec<String>) {
     }
 }
 
+/// `written` without the grouping parentheses that enclose all of it (`((x))` is `x`): a
+/// parenthesized assignment target (`[(x)] = ..`, `for ((x) of ..)`) writes the name inside.
+fn without_parentheses(written: &str) -> &str {
+    let mut written = written.trim();
+    while written.starts_with('(')
+        && closing_bracket(written, 0).is_some_and(|close| close + 1 == written.len())
+    {
+        written = written.get(1..written.len() - 1).unwrap_or_default().trim();
+    }
+    written
+}
+
 /// The assignment operators of JavaScript.
 const ASSIGNMENTS: [&str; 16] = [
     "=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=",
     "??=",
 ];
 
-/// Whether `code` assigns to the free name `name` (`name = `, `name += `, `name++`, `++name`),
-/// a declaration of a local of that name aside.
+/// Whether `code` assigns to the free name `name` (`name = `, `name += `, `name++`, `++name`,
+/// also parenthesized: `(name) = `), a declaration of a local of that name, a parameter default
+/// (`function f(name = 1)`) and a class field (`class K { name = 0; }`) aside.
 fn assigns(code: &str, name: &str) -> bool {
     text::words(code).into_iter().any(|(offset, word)| {
-        if word != name || text::before(code, offset) == Before::Member {
+        if word != name
+            || text::before(code, offset) == Before::Member
+            || parameter(code, offset)
+            || class_member(code, offset)
+        {
             return false;
         }
-        let head = code.get(..offset).unwrap_or_default().trim_end();
-        let rest = code
-            .get(offset + word.len()..)
-            .unwrap_or_default()
-            .trim_start();
+        let (head, rest) = ungrouped(
+            code.get(..offset).unwrap_or_default().trim_end(),
+            code.get(offset + word.len()..)
+                .unwrap_or_default()
+                .trim_start(),
+        );
         if head.ends_with("++")
             || head.ends_with("--")
             || rest.starts_with("++")
@@ -349,6 +371,69 @@ fn assigns(code: &str, name: &str) -> bool {
                     .is_some_and(|after| !after.starts_with(['=', '>']))
             })
     })
+}
+
+/// `head` and `rest` around a name without the grouping parentheses that enclose only it:
+/// `(name) = 0` and `((name))++` write `name` as surely as `name = 0`. A parenthesis that
+/// follows a word, `)` or `]` belongs to a call or a statement (`if (name) ++x`), not to a group.
+fn ungrouped<'c>(mut head: &'c str, mut rest: &'c str) -> (&'c str, &'c str) {
+    while let (Some(inner_head), Some(inner_rest)) =
+        (head.strip_suffix('('), rest.strip_prefix(')'))
+    {
+        let inner_head = inner_head.trim_end();
+        let called = inner_head.ends_with(|last: char| {
+            last == '_' || last == '$' || last == ')' || last == ']' || last.is_alphanumeric()
+        });
+        let operator = text::words(inner_head).last().is_some_and(|(at, word)| {
+            at + word.len() == inner_head.len()
+                && matches!(
+                    *word,
+                    "return" | "typeof" | "void" | "await" | "yield" | "in" | "of" | "delete"
+                )
+        });
+        if called && !operator {
+            break;
+        }
+        head = inner_head;
+        rest = inner_rest.trim_start();
+    }
+    (head, rest)
+}
+
+/// Whether the name at `offset` sits directly in a class body, where `name = ..` declares a
+/// field rather than assigning a binding.
+fn class_member(code: &str, offset: usize) -> bool {
+    let Some(open) = enclosing_open(code, offset) else {
+        return false;
+    };
+    if code.get(open..).is_none_or(|rest| !rest.starts_with('{')) {
+        return false;
+    }
+    let before = code.get(..open).unwrap_or_default();
+    let statement = before
+        .rfind([';', '{', '}'])
+        .map_or(before, |at| before.get(at + 1..).unwrap_or_default());
+    text::words(statement)
+        .iter()
+        .any(|(at, word)| *word == "class" && text::before(statement, *at) != Before::Member)
+}
+
+/// The bracket that encloses `offset` (the nearest unmatched `(`, `[` or `{` before it).
+fn enclosing_open(code: &str, offset: usize) -> Option<usize> {
+    let mut depth = 0_i64;
+    for (index, character) in code.get(..offset)?.char_indices().rev() {
+        match character {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' => {
+                if depth == 0 {
+                    return Some(index);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether `code` writes the free binding `name` in any form: `=` or a compound assignment,
@@ -448,7 +533,7 @@ fn loops_over(code: &str, name: &str) -> bool {
         else {
             return false;
         };
-        let target = target.trim();
+        let target = without_parentheses(target);
         let declared = text::words(target)
             .first()
             .is_some_and(|(at, word)| *at == 0 && matches!(*word, "const" | "let" | "var"));
@@ -485,7 +570,8 @@ fn opening_bracket(code: &str, close: usize) -> Option<usize> {
 }
 
 /// Whether the pattern opening at `open` sits in a parameter list: directly inside `( .. )`
-/// that a function body (`{`) or an arrow (`=>`) follows.
+/// that a function body (`{`) or an arrow (`=>`) follows, and that is not the condition of an
+/// `if`/`while`/`for`/`switch`/`with`.
 fn parameter(code: &str, open: usize) -> bool {
     let mut depth = 0_i64;
     let head = code.get(..open).unwrap_or_default();
@@ -494,6 +580,14 @@ fn parameter(code: &str, open: usize) -> bool {
             ')' | ']' | '}' => depth += 1,
             '[' | '{' if depth == 0 => return false,
             '(' if depth == 0 => {
+                let before = head.get(..index).unwrap_or_default().trim_end();
+                let control = text::words(before).last().is_some_and(|(at, word)| {
+                    at + word.len() == before.len()
+                        && matches!(*word, "if" | "while" | "for" | "switch" | "with")
+                });
+                if control {
+                    return false;
+                }
                 return closing_bracket(code, index)
                     .and_then(|close| code.get(close + 1..))
                     .is_some_and(|rest| {
@@ -622,7 +716,9 @@ fn binding_names(written: &str, into: &mut Vec<String>) {
     }
 }
 
-/// What a function body declares at its own top level.
+/// What a function body declares at its own top level. A `function`/`class` keyword declares
+/// only at the start of a statement: in `const f = function arm() {}` the name `arm` binds
+/// inside the function expression alone, so it does not shadow a sibling `arm`.
 fn body_declarations(body: &str, into: &mut Vec<String>) {
     for (offset, word) in text::words(body) {
         if !matches!(word, "const" | "let" | "var" | "function" | "class")
@@ -634,8 +730,12 @@ fn body_declarations(body: &str, into: &mut Vec<String>) {
         let rest = body.get(offset + word.len()..).unwrap_or_default();
         let rest = rest.trim_start().trim_start_matches('*').trim_start();
         if matches!(word, "function" | "class") {
-            if let Some((_, declared)) = text::words(rest).first().filter(|(at, _)| *at == 0) {
-                into.push((*declared).to_owned());
+            let declared = text::words(rest)
+                .first()
+                .filter(|(at, _)| *at == 0)
+                .map(|(_, declared)| *declared);
+            if let Some(declared) = declared.filter(|_| statement_start(body, offset)) {
+                into.push(declared.to_owned());
             }
             continue;
         }
@@ -647,6 +747,39 @@ fn body_declarations(body: &str, into: &mut Vec<String>) {
             binding_names(declarator, into);
         }
     }
+}
+
+/// Whether the keyword at `offset` starts a statement (so `function`/`class` declares): after
+/// `;`, `{`, `}`, the start, `async`/`export`, or a line break that no operator, opening
+/// bracket or expression keyword (`return`, `=`, `(`, `,`, `:`, `?`, `=>`) continues.
+fn statement_start(code: &str, offset: usize) -> bool {
+    let head = code.get(..offset).unwrap_or_default();
+    let trimmed = head.trim_end();
+    if trimmed.is_empty() || trimmed.ends_with([';', '{', '}']) {
+        return true;
+    }
+    let line_break = head
+        .get(trimmed.len()..)
+        .is_some_and(|gap| gap.contains('\n'));
+    if let Some((at, word)) = text::words(trimmed)
+        .last()
+        .filter(|(at, word)| at + word.len() == trimmed.len())
+    {
+        return match *word {
+            "async" | "export" => statement_start(code, *at),
+            "return" | "yield" | "await" | "typeof" | "void" | "new" | "delete" | "in" | "of"
+            | "instanceof" | "extends" => false,
+            // `x\nfunction f() {}`: a line break ends the statement before it.
+            _ => line_break,
+        };
+    }
+    // A value (`1`, `)`, `]`, a string) then a line break ends a statement; an operator or an
+    // opening bracket continues the expression.
+    line_break
+        && !trimmed.ends_with([
+            '=', '(', ',', ':', '?', '+', '-', '*', '/', '%', '&', '|', '^', '!', '~', '<', '>',
+            '[', '.',
+        ])
 }
 
 /// The ES dialect of a script path: `js` (also `mjs`), `jsx`, `ts` (also `mts`) or `tsx`.
@@ -678,7 +811,28 @@ fn depth(code: &str, offset: usize) -> i64 {
 
 /// Names `export { a, b as c }` clauses (without `from`) export from `code`.
 fn clause_exports(code: &str) -> BTreeSet<String> {
-    let mut exported = BTreeSet::new();
+    clause_entries(code)
+        .into_iter()
+        .map(|(_, exported)| exported)
+        .collect()
+}
+
+/// The first name each local binding is exported under by an `export { b as c }` clause
+/// (without `from`) of `code`, when that name differs from the binding's.
+fn clause_aliases(code: &str) -> BTreeMap<String, String> {
+    let mut aliases = BTreeMap::new();
+    for (local, exported) in clause_entries(code) {
+        if local != exported && exported != "default" {
+            aliases.entry(local).or_insert(exported);
+        }
+    }
+    aliases
+}
+
+/// `(local, exported)` for every entry of the `export { a, b as c }` clauses (without `from`) of
+/// `code`.
+fn clause_entries(code: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
     for (offset, word) in text::words(code) {
         if word != "export" {
             continue;
@@ -700,13 +854,14 @@ fn clause_exports(code: &str) -> BTreeSet<String> {
             continue;
         }
         for entry in body.get(..close).unwrap_or_default().split(',') {
+            let local = entry.split(" as ").next().unwrap_or(entry).trim();
             let exported_as = entry.rsplit(" as ").next().unwrap_or(entry).trim();
             if !exported_as.is_empty() {
-                exported.insert(exported_as.to_owned());
+                entries.push((local.to_owned(), exported_as.to_owned()));
             }
         }
     }
-    exported
+    entries
 }
 
 /// The moved declaration and what it needs.
@@ -795,6 +950,7 @@ impl Moving {
         let used = self.used();
         let source_code = code_only(request.from, request.source);
         let clause = clause_exports(&source_code);
+        let aliases = clause_aliases(&source_code);
         let typed = typed_dialect(request.to);
         let mut written = Vec::new();
         let mut unexported = Vec::new();
@@ -813,12 +969,19 @@ impl Moving {
                         request.from, request.to
                     ),
                 }));
-            } else if exported || clause.contains(&name) {
+            } else if exported || clause.contains(&name) || aliases.contains_key(&name) {
+                // Exported only under another name (`export { counter as count }`): imported by
+                // that name, bound to the one the moved code uses.
+                let imported = if exported || clause.contains(&name) {
+                    name.clone()
+                } else {
+                    aliases.get(&name).cloned().unwrap_or_else(|| name.clone())
+                };
                 wanted.push(Wanted {
-                    imported: name.clone(),
+                    imported,
                     local: name,
                     target: request.from.to_owned(),
-                    specifier: destination.style.specifier(request.to, request.from),
+                    specifier: destination.specifier(request.to, request.from),
                     type_only: type_only && typed,
                 });
             } else {
@@ -947,10 +1110,37 @@ struct Destination {
     text: Option<String>,
     facts: Option<Facts>,
     style: Style,
+    /// New relative specifiers name a TypeScript file by its JavaScript extension (`NodeNext`).
+    typescript_as_javascript: bool,
+}
+
+/// The specifier `importer` writes for `target` in `style`; with `typescript_as_javascript`
+/// (the repository's `NodeNext` convention, `./a.js` for `a.ts`) unless the importer's own
+/// imports write a TypeScript extension.
+fn new_specifier(
+    style: Style,
+    importer: &str,
+    target: &str,
+    typescript_as_javascript: bool,
+    imports: &[weavatrix_parse::Import],
+) -> String {
+    let written = style.specifier(importer, target);
+    if style.extension
+        && typescript_as_javascript
+        && !move_imports::writes_typescript_extension(imports)
+    {
+        move_imports::javascript_extension(&written)
+    } else {
+        written
+    }
 }
 
 impl Destination {
-    fn read(request: &Request<'_>, convention: Option<bool>) -> Result<Self, Value> {
+    fn read(
+        request: &Request<'_>,
+        convention: Option<bool>,
+        typescript_as_javascript: bool,
+    ) -> Result<Self, Value> {
         let Some(text) = request.destination else {
             let source = weavatrix_parse::extract_path(request.from, request.source);
             let imports = source.map(|facts| facts.imports).unwrap_or_default();
@@ -958,6 +1148,8 @@ impl Destination {
                 text: None,
                 facts: None,
                 style: Style::of_or(request.from, request.source, &imports, convention),
+                typescript_as_javascript: typescript_as_javascript
+                    && !move_imports::writes_typescript_extension(&imports),
             });
         };
         let facts = weavatrix_parse::extract_path(request.to, text).ok_or_else(|| {
@@ -1001,9 +1193,22 @@ impl Destination {
         }
         Ok(Self {
             style: Style::of_or(request.to, text, &facts.imports, convention),
+            typescript_as_javascript: typescript_as_javascript
+                && !move_imports::writes_typescript_extension(&facts.imports),
             text: Some(text.to_owned()),
             facts: Some(facts),
         })
+    }
+
+    /// The relative specifier the destination writes for `target`.
+    fn specifier(&self, importer: &str, target: &str) -> String {
+        new_specifier(
+            self.style,
+            importer,
+            target,
+            self.typescript_as_javascript,
+            &[],
+        )
     }
 
     /// Import lines for what the moved code needs — one statement per module, `import type`
@@ -1108,6 +1313,8 @@ struct Written<'w> {
     retargets: &'w Retargets,
     /// Whether the repository's relative specifiers carry their extension.
     convention: Option<bool>,
+    /// Whether they name a TypeScript file by its JavaScript extension (`NodeNext`).
+    typescript_as_javascript: bool,
 }
 
 fn write(request: &Request<'_>, written: &Written<'_>, planned: &mut Planned) {
@@ -1117,6 +1324,7 @@ fn write(request: &Request<'_>, written: &Written<'_>, planned: &mut Planned) {
         lines,
         retargets,
         convention,
+        typescript_as_javascript,
     } = *written;
     for edit in &retargets.edits {
         let Some(text) = crate::evidence::read_source(request.state.root(), &edit.file) else {
@@ -1152,6 +1360,7 @@ fn write(request: &Request<'_>, written: &Written<'_>, planned: &mut Planned) {
         &OldFile {
             moving,
             convention,
+            typescript_as_javascript,
             imports: &imports,
             excluded: &excluded,
             still_used,
@@ -1211,6 +1420,7 @@ fn write(request: &Request<'_>, written: &Written<'_>, planned: &mut Planned) {
 struct OldFile<'o> {
     moving: &'o Moving,
     convention: Option<bool>,
+    typescript_as_javascript: bool,
     imports: &'o [weavatrix_parse::Import],
     /// What the plan removes from the old file.
     excluded: &'o [(usize, usize)],
@@ -1225,7 +1435,13 @@ struct OldFile<'o> {
 /// `export *`), so `A.helper` keeps resolving the way a Rust `pub use` keeps the old path.
 fn old_file_lines(request: &Request<'_>, old: &OldFile<'_>, planned: &mut Planned) {
     let style = Style::of_or(request.from, request.source, old.imports, old.convention);
-    let specifier = style.specifier(request.from, request.to);
+    let specifier = new_specifier(
+        style,
+        request.from,
+        request.to,
+        old.typescript_as_javascript,
+        old.imports,
+    );
     let pair = [(request.name.to_owned(), request.name.to_owned())];
     let typed = |keyword: &str| {
         if old.moving.type_only {
@@ -1462,7 +1678,7 @@ fn explained_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{assigns, destructured, dialect, script_locals, writes};
+    use super::{assigns, clause_aliases, destructured, dialect, script_locals, writes};
 
     #[test]
     fn destructuring_declarations_bind_their_pattern_names() {
@@ -1514,8 +1730,30 @@ mod tests {
             "for await (counter of xs) {}",
             "for ([counter] of [[0]]) {}",
             "counter **= 2;",
+            "(counter) = 0;",
+            "((counter)) += 1;",
+            "(counter)++;",
+            "++(counter);",
+            "x = (counter) = 2;",
+            "while (counter = next()) {}",
+            "if ([counter] = next()) {}",
+            "for (counter = 0; counter < 3; counter++) {}",
+            "[(counter)] = [1];",
+            "({ a: (counter) } = o);",
+            "for ((counter) of xs) {}",
         ] {
             assert!(writes(written, "counter"), "{written}");
+        }
+        for read in [
+            "if (counter) ++x;",
+            "while (counter) x--;",
+            "f(counter) == 1;",
+            "const h = (counter) => counter;",
+            "function inner(counter = 1) { return counter; }",
+            "class K { counter = 0; static counter = 1; }",
+            "const L = class { counter = 2; };",
+        ] {
+            assert!(!writes(read, "counter"), "{read}");
         }
         for read in [
             "const [first] = [counter];",
@@ -1551,6 +1789,26 @@ mod tests {
         );
         assert!(locals("export const moved = sum(low, high);").is_empty());
         assert!(locals("export class moved { m(arm) { return arm; } }").is_empty());
+        // A named function or class expression binds its name inside itself only.
+        assert_eq!(
+            locals(
+                "export function moved(x) {\n  const f = function arm() { return x; };\n  const L = class Helper {};\n  run(function inner() {});\n  return f() + arm();\n}"
+            ),
+            ["L", "f", "x"]
+        );
+        assert_eq!(
+            locals(
+                "export function moved() {\n  let a = 1\n  function arm() {}\n  async function later() {}\n  class Box {}\n  return a;\n}"
+            ),
+            ["Box", "a", "arm", "later"]
+        );
+    }
+
+    #[test]
+    fn aliased_clause_exports_map_the_binding_to_its_exported_name() {
+        let aliases = clause_aliases("let counter = 1;\nexport { counter as count, other };\n");
+        assert_eq!(aliases.get("counter").map(String::as_str), Some("count"));
+        assert!(!aliases.contains_key("other"));
     }
 
     #[test]

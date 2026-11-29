@@ -479,12 +479,109 @@ const TRANSPARENT_MACROS: [&str; 9] = [
     "assert_obj_safe",
 ];
 
+/// Macros of the standard library that expand to an expression or a statement, never to an
+/// item a module could name.
+const EXPRESSION_MACROS: [&str; 31] = [
+    "vec",
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "panic",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "matches",
+    "concat",
+    "stringify",
+    "env",
+    "option_env",
+    "file",
+    "line",
+    "column",
+    "module_path",
+    "cfg",
+    "dbg",
+    "compile_error",
+];
+
+/// A `macro_rules!` of the old file: what its transcribers declare by a literal name, and its
+/// text (strings and comments blanked).
+struct LocalMacro {
+    declares: Vec<String>,
+    code: String,
+}
+
+/// What invoking the local macro `name` at module level may declare: the names its
+/// transcribers declare literally, the names their `use` items bind (`use crate::c::LIMIT;`),
+/// and — through the macros they invoke in turn — what those declare. `None` when a transcriber
+/// invokes a macro defined elsewhere, which may declare anything.
+fn expansion(
+    name: &str,
+    defined: &BTreeMap<String, LocalMacro>,
+    seen: &mut BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    if !seen.insert(name.to_owned()) {
+        return Some(names);
+    }
+    let local = defined.get(name)?;
+    names.extend(local.declares.iter().cloned());
+    let code = &local.code;
+    for (start, end) in text::use_statements(code) {
+        let statement = code.get(start..end).unwrap_or_default();
+        for (offset, word) in text::words(statement) {
+            let rest = statement.get(offset + word.len()..).unwrap_or_default();
+            if !rest.trim_start().starts_with("::")
+                && !matches!(
+                    word,
+                    "use" | "pub" | "crate" | "self" | "super" | "as" | "in"
+                )
+                && !word.starts_with('$')
+            {
+                names.insert(word.to_owned());
+            }
+        }
+    }
+    for (offset, word) in text::words(code) {
+        let rest = code
+            .get(offset + word.len()..)
+            .unwrap_or_default()
+            .trim_start();
+        if !rest.starts_with('!')
+            || rest.starts_with("!=")
+            || word == "macro_rules"
+            || rust_modules::is_keyword(word)
+        {
+            continue;
+        }
+        if defined.contains_key(word) {
+            names.extend(expansion(word, defined, seen)?);
+        } else if !EXPRESSION_MACROS.contains(&word) && !TRANSPARENT_MACROS.contains(&word) {
+            return None;
+        }
+    }
+    Some(names)
+}
+
 /// Names the moved code uses that an item macro invocation of the old file may declare: what a
 /// `thread_local!` or `lazy_static!` body declares, every identifier an invocation passes
-/// (`make_static!(LIMIT, 5)`), and what the transcriber of a `macro_rules!` of the file declares
-/// by a literal name. Importing such a name cannot be proven, so it refuses the move. An
-/// invocation of a macro defined elsewhere leaves the plan `PARTIAL`, naming what the moved
-/// code uses that nothing the planner reads declares or imports.
+/// (`make_static!(LIMIT, 5)`), and what invoking a `macro_rules!` of the file declares (see
+/// [`expansion`]). Importing such a name cannot be proven, so it refuses the move. An
+/// invocation of a macro defined elsewhere (or of a local one that invokes such a macro) leaves
+/// the plan `PARTIAL`, naming what the moved code uses that nothing the planner reads declares
+/// or imports. Prelude names passed to a macro (`check_traits!(Point: Clone, Debug)`) are not
+/// taken for declarations.
 fn item_macros(
     request: &Request<'_>,
     source: &RustFile,
@@ -497,7 +594,16 @@ fn item_macros(
         .items
         .iter()
         .filter(|item| item.kind == Kind::Macro)
-        .filter_map(|item| Some((item.name.clone()?, item.declares.clone())))
+        .filter_map(|item| {
+            let written = request.source.get(item.start..item.end).unwrap_or_default();
+            Some((
+                item.name.clone()?,
+                LocalMacro {
+                    declares: item.declares.clone(),
+                    code: crate::lexical::code_only(request.from, written),
+                },
+            ))
+        })
         .collect::<BTreeMap<_, _>>();
     let mut refused = BTreeSet::new();
     let mut foreign = BTreeSet::new();
@@ -516,17 +622,21 @@ fn item_macros(
             .chain(arguments)
             .cloned()
             .collect::<BTreeSet<_>>();
-        match defined.get(last) {
-            Some(literal) => candidates.extend(literal.iter().cloned()),
-            None if !TRANSPARENT_MACROS.contains(&last) => {
-                foreign.insert(format!("{path}!"));
+        if defined.contains_key(last) {
+            match expansion(last, &defined, &mut BTreeSet::new()) {
+                Some(expanded) => candidates.extend(expanded),
+                None => {
+                    foreign.insert(format!("{path}!"));
+                }
             }
-            None => {}
+        } else if !TRANSPARENT_MACROS.contains(&last) {
+            foreign.insert(format!("{path}!"));
         }
         for name in candidates {
             if used.contains(&name)
                 && name != request.name
                 && !resolved.contains(&name)
+                && !PRELUDE.contains(&name.as_str())
                 && refused.insert(name.clone())
             {
                 found.blocked.push(json!({
@@ -739,6 +849,7 @@ fn imports(
     let old_code = crate::lexical::code_only(request.from, request.source);
     let mut carried = Vec::new();
     let mut trait_candidates = Vec::new();
+    let mut possible = Vec::new();
     for import in source.top_uses() {
         if moving
             .cuts
@@ -776,6 +887,10 @@ fn imports(
             let trait_only = spelled.is_none()
                 && match trait_use(layout, files, &leaf, absolute.as_deref(), calls, &old_code) {
                     TraitUse::Needed => true,
+                    TraitUse::Possible => {
+                        possible.push(path.clone());
+                        true
+                    }
                     TraitUse::Unknown if calls.may_need_traits() => {
                         trait_candidates.push(path.clone());
                         false
@@ -797,18 +912,41 @@ fn imports(
             });
         }
     }
-    if !trait_candidates.is_empty() {
+    trait_doubts(request, &trait_candidates, &possible, found);
+    carried
+}
+
+/// The doubts about traits the moved code may need: `unlisted` may be traits whose methods
+/// cannot be listed (not carried), `shared` provide methods only under names inherent or
+/// prelude methods share (carried, perhaps unused).
+fn trait_doubts(
+    request: &Request<'_>,
+    unlisted: &[String],
+    shared: &[String],
+    found: &mut Findings,
+) {
+    if !unlisted.is_empty() {
         found.uncertain.push(json!({
             "file": request.to,
             "reason": format!(
                 "the moved code calls methods, and {} imports names it does not spell that may \
                  be traits those calls need and whose methods cannot be listed: {}",
                 request.from,
-                trait_candidates.join(", ")
+                unlisted.join(", ")
             ),
         }));
     }
-    carried
+    if !shared.is_empty() {
+        found.uncertain.push(json!({
+            "file": request.to,
+            "reason": format!(
+                "the moved code calls methods that {} provide(s) only under names an inherent or \
+                 prelude method also has (such as `take` or `lines`); the import was carried and \
+                 may be unused there",
+                shared.join(", ")
+            ),
+        }));
+    }
 }
 
 /// Refuses an import of an item private to an ancestor of the old module that the destination
