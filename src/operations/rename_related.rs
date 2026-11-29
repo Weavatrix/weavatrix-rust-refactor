@@ -170,7 +170,9 @@ pub(super) fn rename_related_symbols(
         // A method whose callers stay unproven is refused here exactly as rename_symbol refuses
         // it, so a batch never renames a declaration out from under its own call sites.
         for (rename, request) in renames.iter().zip(&requested) {
-            if let Some(cause) = super::rename_calls::left_calls(rename) {
+            if let Some(cause) = super::rename_calls::left_calls(state, rename, &renames)
+                .or_else(|| rename_checks::left_dangling(rename))
+            {
                 return json!({
                     "status": "BLOCKED",
                     "reason": format!(

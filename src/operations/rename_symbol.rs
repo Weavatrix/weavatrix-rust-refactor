@@ -19,8 +19,12 @@
 //! the graph has no edge for, a consumer in a project root the graph could not link, a
 //! `require` destructuring — is an uncertain reference and keeps the plan `PARTIAL`. The plan is
 //! `COMPLETE` only when that net is clear. Occurrences in a file of another language than the
-//! symbol's are not held against it: code never calls across languages. No language server runs
-//! here, so no edit claims `EXACT_LSP`.
+//! symbol's are not held against it when nothing exports the symbol across languages; a C,
+//! Solidity or SQL symbol, or a Rust one in a file with an FFI or binding marker (`#[no_mangle]`,
+//! `extern "C"`, `#[pyfunction]`, `#[wasm_bindgen]`, ...), keeps them, since a C caller, a
+//! contract client or a Python import does call across. A path written in a Rust attribute's
+//! string (`#[serde(default = "crate::a::name")]`) is code a derive expands, not text. No
+//! language server runs here, so no edit claims `EXACT_LSP`.
 //!
 //! A method is named through its type or called on a value. A Rust path through the owning type —
 //! `Type::name`, `Self::name`, `<Type>::name`, an alias or re-export of the type — is resolved
@@ -170,6 +174,8 @@ impl Role {
 pub(super) struct Scope {
     pub id: String,
     pub declaring: String,
+    /// The declaration's 1-based line, as the graph reports it.
+    pub line: u32,
     /// The enclosing declaration's name, as the parser reports it.
     pub owner: Option<String>,
     /// Declared directly in a module, so it is bound in its file's scope.
@@ -216,6 +222,9 @@ pub(super) struct Rename {
     /// For a method: how many unexplained occurrences are written as calls or paths, each a
     /// caller the plan would leave calling the old name. Set by the repository net.
     pub call_sites: usize,
+    /// Shorthand properties (`{ name }`) of a script symbol the plan would leave reading a name
+    /// that no longer exists, by file and line. Set by the repository net.
+    pub dangling: Vec<(String, u32)>,
 }
 
 impl Rename {
@@ -327,6 +336,7 @@ fn placed(
         lexical: BTreeSet::new(),
         call_proof: None,
         call_sites: 0,
+        dangling: Vec::new(),
     })
 }
 
@@ -473,35 +483,26 @@ struct Target {
     column: u32,
 }
 
-/// The proven sites of one identifier-named symbol, from every kind of evidence.
-fn symbol_sites(
+/// The declaration and the references the graph's edges claim, by file and byte offset.
+fn graph_sites(
     state: &RepositoryState,
-    target: Target,
-    old_name: String,
-    new_name: &str,
-) -> Result<Rename, Value> {
-    let Target {
-        id,
-        method,
-        callable,
-        namespaces,
-        file,
-        line,
-        column,
-    } = target;
-    let mut claims = claims(state, &id);
+    target: &Target,
+    old_name: &str,
+    code: &BTreeMap<String, Vec<Occurrence>>,
+    sources: &BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeMap<usize, Role>> {
+    let mut claims = claims(state, &target.id);
     claims
-        .entry(file.clone())
+        .entry(target.file.clone())
         .or_default()
-        .entry(line)
+        .entry(target.line)
         .or_default()
         .push(Claim {
-            column: Some(column.max(1)),
+            column: Some(target.column.max(1)),
             declaration: true,
         });
-    let (code, sources) = code_occurrences(state, &old_name);
     let mut planned: BTreeMap<String, BTreeMap<usize, Role>> = BTreeMap::new();
-    for (path, found) in &code {
+    for (path, found) in code {
         let (Some(lines), Some(source)) = (claims.get(path), sources.get(path)) else {
             continue;
         };
@@ -509,8 +510,9 @@ fn symbol_sites(
             // An edge can land on `name::x` (a module of the same name) or, for a method, on a
             // bare word no method call is written as. Neither is this symbol, whatever the edge.
             if role != Role::Declaration
-                && ((callable && rename_checks::path_segment(source, offset, old_name.len()))
-                    || (method && !rename_checks::qualified(source, offset)))
+                && ((target.callable
+                    && rename_checks::path_segment(source, offset, old_name.len()))
+                    || (target.method && !rename_checks::qualified(source, offset)))
             {
                 continue;
             }
@@ -520,6 +522,27 @@ fn symbol_sites(
                 .insert(offset, role);
         }
     }
+    planned
+}
+
+/// The proven sites of one identifier-named symbol, from every kind of evidence.
+fn symbol_sites(
+    state: &RepositoryState,
+    target: Target,
+    old_name: String,
+    new_name: &str,
+) -> Result<Rename, Value> {
+    let (code, sources) = code_occurrences(state, &old_name);
+    let mut planned = graph_sites(state, &target, &old_name, &code, &sources);
+    let Target {
+        id,
+        method,
+        callable,
+        namespaces,
+        file,
+        line,
+        ..
+    } = target;
     let (owner, module_level) = sources.get(&file).map_or((None, true), |source| {
         rename_checks::owner_of(&file, source, &old_name, line)
     });
@@ -558,6 +581,7 @@ fn symbol_sites(
         scope: Some(Scope {
             id,
             declaring: file,
+            line,
             owner,
             module_level,
             method,
@@ -569,6 +593,7 @@ fn symbol_sites(
         lexical: BTreeSet::new(),
         call_proof,
         call_sites: 0,
+        dangling: Vec::new(),
     };
     place(&mut found, planned, &sources);
     if found.edits() == 0 {
@@ -690,6 +715,15 @@ fn prove_by_scope(
         };
         for offset in rename_checks::namespace_members(path, source, namespace, name) {
             add_site(planned, path.clone(), offset, Role::Path);
+        }
+    }
+    for (path, namespace) in &imported.shadowed {
+        let Some(source) = sources.get(path) else {
+            continue;
+        };
+        for offset in rename_checks::namespace_members(path, source, namespace, name) {
+            drop_reference(planned, path, offset);
+            binds.other.insert((path.clone(), offset));
         }
     }
     for (path, offset, bound) in imported.sites {
@@ -916,7 +950,9 @@ pub(super) fn rename_symbol(
     let Some(found) = renames.first() else {
         return json!({"status": "NO_EDITS", "reason": "nothing was resolved to rename"});
     };
-    if let Some(refusal) = super::rename_calls::left_calls(found) {
+    if let Some(refusal) = super::rename_calls::left_calls(state, found, &renames)
+        .or_else(|| rename_checks::left_dangling(found))
+    {
         return refusal;
     }
     let partial = !found.complete;

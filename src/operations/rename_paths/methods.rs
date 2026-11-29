@@ -663,16 +663,32 @@ impl Judge<'_> {
             return TypeVerdict::Unknown;
         };
         let before = head[..open].trim_end();
-        if before.ends_with("::")
-            || before.ends_with(|character: char| character.is_alphanumeric() || character == '_')
-        {
-            // `Vec::<u8>::name` or `Type<T>::name`: generic arguments, not a qualified self type.
+        if let Some(path) = before.strip_suffix("::") {
+            // `Maker::<u8>::name`: a turbofish on the type, whose path is written before it.
+            let path = path.trim_end();
+            let start = path
+                .rfind(|character: char| !(character.is_alphanumeric() || character == '_'))
+                .map_or(0, |index| index + 1);
+            let ident = &path[start..];
+            let Some(mut segments) = path_before(code, start).filter(|_| !ident.is_empty()) else {
+                return TypeVerdict::Unknown;
+            };
+            segments.push(ident.to_owned());
+            if segments == ["Self"] {
+                return self.self_type(file, at);
+            }
+            return self.type_at(file, at, &segments);
+        }
+        if before.ends_with(|character: char| character.is_alphanumeric() || character == '_') {
+            // `Type<T>::name`: generic arguments, not a qualified self type.
             return TypeVerdict::Unknown;
         }
         let inner = &head[open + 1..head.len() - 1];
         if inner.split_whitespace().any(|word| word == "as") {
             return TypeVerdict::Elsewhere;
         }
+        // `<Maker<u8>>::name`: the type's generic arguments do not change which type it is.
+        let inner = inner.split('<').next().unwrap_or_default();
         let segments = inner
             .split("::")
             .map(str::trim)
