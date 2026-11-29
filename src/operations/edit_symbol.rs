@@ -482,6 +482,31 @@ fn anchor(state: &RepositoryState, symbol: &str) -> Result<Anchor, Value> {
     })
 }
 
+/// Whether a replacement of a declaration the parser never recorded still declares it, read
+/// back from the text it writes.
+///
+/// Only a Rust function the parser has no record of (`pub const fn f`) is read back: its
+/// replacement must say `fn f` before its first `{` or `;` of code (comments and attributes it
+/// brings are passed over). Any other unrecorded declaration is not, and keeps
+/// `DECLARATION_NOT_REREAD`.
+fn reread_unrecorded(anchor: &Anchor, target: &Target) -> bool {
+    if !anchor.callable || language_of(&anchor.file) != Some(Language::Rust) {
+        return false;
+    }
+    let text = target.after.as_str();
+    let head = code_tokens(text, Language::Rust)
+        .into_iter()
+        .filter(|token| !matches!(token.kind, TokenKind::LineComment | TokenKind::BlockComment))
+        .take_while(|token| {
+            !(token.kind == TokenKind::Punctuation && matches!(token.text(text), "{" | ";"))
+        })
+        .filter(|token| token.kind == TokenKind::Identifier)
+        .map(|token| token.text(text))
+        .collect::<Vec<_>>();
+    head.windows(2)
+        .any(|pair| pair[0] == "fn" && pair[1] == anchor.name)
+}
+
 /// Whether a Rust declaration the parser has no record of is a function.
 ///
 /// The parser records `pub const fn f` as a constant named `fn`, and nothing named `f`; without
@@ -1666,9 +1691,12 @@ fn completeness(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Op
         "DECLARATION_END_UNPROVEN",
     );
     // A replacement whose declaration the parser never recorded skipped the check that the
-    // content still declares the symbol (a heading's new text is its new name, by design).
+    // content still declares the symbol (a heading's new text is its new name, by design),
+    // unless its own text was read back (`pub const fn f` still says `fn f`).
     completeness.open_if(
-        target.scope.replaces_declaration() && anchor.kind.is_none(),
+        target.scope.replaces_declaration()
+            && anchor.kind.is_none()
+            && !reread_unrecorded(anchor, target),
         "DECLARATION_NOT_REREAD",
     );
     if let Some(affected) = evidence.affected {

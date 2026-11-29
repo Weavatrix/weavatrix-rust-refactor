@@ -141,6 +141,26 @@ fn a_const_fn_body_change_is_not_a_signature_change() {
     );
 }
 
+/// The parser has no record of a `const fn`, so its replacement is read back from the text it
+/// writes: content that no longer declares `fn const_fn` is never `COMPLETE`.
+#[test]
+fn an_unrecorded_const_fn_replaced_by_another_name_is_not_reread() {
+    let root = repository("const-fn-renamed", &[("src/lib.rs", CONSTANTS)]);
+    let answer = edit(
+        &root,
+        "const_fn",
+        "replace_symbol_body",
+        "pub const fn other_fn() -> u32 {\n    20\n}",
+    );
+    assert_eq!(status(&answer), "PLANNED", "{answer:?}");
+    assert_eq!(text(&answer, "completeness"), "PARTIAL", "{answer:?}");
+    assert!(
+        warnings(&answer).contains(&"DECLARATION_NOT_REREAD".to_owned()),
+        "{answer:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
 const DECORATED: &str = "import functools
 
 
