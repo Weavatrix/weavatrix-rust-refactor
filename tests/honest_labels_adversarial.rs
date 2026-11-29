@@ -415,8 +415,12 @@ fn rename_reaches_calls_inside_template_literals_f_strings_and_format_captures()
     );
 }
 
+/// `risk.blocking()` has a receiver no resolver types. Since p0b/rename it is renamed with the
+/// method, because nothing else in the repository, the standard library or a dependency carries
+/// the name (renaming the declaration alone broke the build). Nothing but the name proves it, so
+/// the edit is `LEXICAL_EXACT`, the call is listed, and the plan stays `PARTIAL`.
 #[test]
-fn rename_of_a_rust_method_lists_unproven_receiver_calls_and_never_edits_them() {
+fn rename_of_a_rust_method_lists_unproven_receiver_calls_and_labels_their_edits_lexical() {
     let root = repository(
         "rename-rust-method",
         &[
@@ -442,12 +446,13 @@ fn rename_of_a_rust_method_lists_unproven_receiver_calls_and_never_edits_them() 
     assert!(
         open.iter().any(|entry| text(entry, "file") == "src/user.rs"
             && entry.get("line").and_then(Value::as_u64) == Some(4)
-            && text(entry, "form") == "METHOD_CALL"),
+            && text(entry, "kind") == "METHOD_CALL_MATCHED_BY_NAME"),
         "{open:?}"
     );
-    assert!(
-        edits(&answer).iter().all(|edit| edit.path != "src/user.rs"),
-        "{answer:?}"
+    assert_eq!(
+        provenance_at(&answer, "src/user.rs", 4),
+        ["LEXICAL_EXACT"],
+        "an unproven receiver's call is never labelled resolved or extracted: {answer:?}"
     );
 }
 
@@ -510,12 +515,20 @@ fn rename_with_a_commonjs_consumer_lists_every_unproven_occurrence() {
         "rename_symbol",
         &json!({"symbol": id, "new_name": "calculate"}),
     );
-    let open = assert_partial(&answer);
+    // Since p0b/rename the shorthand `module.exports = { compute }` refuses the rename: renaming
+    // the declaration would leave the property reading a name that no longer exists. The
+    // refusal still lists every unproven occurrence, and plans nothing.
+    assert_eq!(text(&answer, "status"), "BLOCKED", "{answer:?}");
+    assert!(answer.get("plan").is_none(), "{answer:?}");
+    let open = uncertain(&answer);
     assert!(lists(&open, "src/caller.js", 1), "{open:?}");
     assert!(lists(&open, "src/caller.js", 3), "{open:?}");
     assert!(lists(&open, "src/core.js", 4), "{open:?}");
     assert!(
-        edits(&answer).iter().all(|edit| edit.path == "src/core.js"),
+        answer
+            .get("shorthandProperties")
+            .and_then(Value::as_array)
+            .is_some_and(|found| lists(found, "src/core.js", 4)),
         "{answer:?}"
     );
 }

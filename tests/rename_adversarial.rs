@@ -104,6 +104,27 @@ fn status(value: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// A plan whose only open sites are method calls renamed by the method's name alone. Such a call
+/// is `LEXICAL_EXACT`, so the evidence labels keep the plan `PARTIAL`, warn
+/// `METHOD_CALLS_MATCHED_BY_UNIQUE_NAME` and list each of those calls; nothing else is open.
+fn open_only_for_calls_by_name(answer: &Value) -> bool {
+    let listed = |key: &str| {
+        answer
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let open = listed("uncertainReferences");
+    answer.get("completeness").and_then(Value::as_str) == Some("PARTIAL")
+        && listed("warnings")
+            .iter()
+            .any(|warning| warning.as_str() == Some("METHOD_CALLS_MATCHED_BY_UNIQUE_NAME"))
+        && !open.is_empty()
+        && open.iter().all(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some("METHOD_CALL_MATCHED_BY_NAME")
+        })
+}
 fn completeness(value: &Value) -> &str {
     value
         .get("completeness")
@@ -472,7 +493,8 @@ fn a_batch_method_rename_leaves_the_same_named_module_alone() {
         ),
     ];
     // No other function, method or field is named `edits` (a module is never called with a dot),
-    // so `r.edits()` is the method's call and is renamed with it; the module's paths are not.
+    // so `r.edits()` is the method's call and is renamed with it, proven by the name alone (the
+    // one open site); the module's paths are not.
     let (root, answer) = run(
         "batch-method",
         &files,
@@ -481,7 +503,7 @@ fn a_batch_method_rename_leaves_the_same_named_module_alone() {
         true,
     );
     assert_eq!(status(&answer), "PREVIEW_OK", "{answer:?}");
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "src/plan.rs"),
         "use crate::edits;\n\npub struct Rename {\n    pub n: usize,\n}\n\nimpl Rename {\n    pub fn edit_count(&self) -> usize {\n        self.n + edits::count()\n    }\n}\n\npub fn total(all: &[Rename]) -> usize {\n    all.iter().map(|r| r.edit_count()).sum::<usize>()\n}\n"

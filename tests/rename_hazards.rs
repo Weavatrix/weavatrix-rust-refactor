@@ -119,6 +119,27 @@ fn status(value: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// A plan whose only open sites are method calls renamed by the method's name alone. Such a call
+/// is `LEXICAL_EXACT`, so the evidence labels keep the plan `PARTIAL`, warn
+/// `METHOD_CALLS_MATCHED_BY_UNIQUE_NAME` and list each of those calls; nothing else is open.
+fn open_only_for_calls_by_name(answer: &Value) -> bool {
+    let listed = |key: &str| {
+        answer
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let open = listed("uncertainReferences");
+    answer.get("completeness").and_then(Value::as_str) == Some("PARTIAL")
+        && listed("warnings")
+            .iter()
+            .any(|warning| warning.as_str() == Some("METHOD_CALLS_MATCHED_BY_UNIQUE_NAME"))
+        && !open.is_empty()
+        && open.iter().all(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some("METHOD_CALL_MATCHED_BY_NAME")
+        })
+}
 fn completeness(value: &Value) -> &str {
     value
         .get("completeness")
@@ -296,8 +317,9 @@ fn script_builtin_and_dependency_calls_are_never_renamed_with_a_class_method() {
 
 /// A method name no list carries, called on a package's object and on the class's own: the
 /// package's call is provably not the method, so it is neither renamed nor held against the plan.
+/// The class's own call is renamed by the name, the one site that keeps the plan `PARTIAL`.
 #[test]
-fn a_package_s_member_of_a_unique_name_is_left_alone_and_the_plan_completes() {
+fn a_package_s_member_of_a_unique_name_is_left_alone_and_held_against_nothing() {
     let use_file = "import lib from 'some-lib'\nimport { Thing } from './thing.mjs'\n\nconst client = lib.connectClient()\n\nexport function run() {\n  lib.frobnicateAll(1)\n  client.frobnicateAll(2)\n  return new Thing().frobnicateAll(3)\n}\n";
     let (root, answer) = run(
         "js-package-member",
@@ -313,7 +335,7 @@ fn a_package_s_member_of_a_unique_name_is_left_alone_and_the_plan_completes() {
         false,
         true,
     );
-    assert!(clean(&answer), "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "src/use.mjs"),
         use_file.replace(
@@ -365,7 +387,7 @@ fn a_python_package_s_function_of_a_unique_name_is_left_alone() {
         false,
         true,
     );
-    assert!(clean(&answer), "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "pkg/store.py"),
         "import fancylib\n\n\nclass Store:\n    def frobnicate_each(self, key):\n        return fancylib.frobnicate_all(key)\n\n\ndef check(s):\n    return s.frobnicate_each('a')\n"

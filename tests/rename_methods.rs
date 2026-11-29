@@ -99,6 +99,27 @@ fn status(value: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// A plan whose only open sites are method calls renamed by the method's name alone. Such a call
+/// is `LEXICAL_EXACT`, so the evidence labels keep the plan `PARTIAL`, warn
+/// `METHOD_CALLS_MATCHED_BY_UNIQUE_NAME` and list each of those calls; nothing else is open.
+fn open_only_for_calls_by_name(answer: &Value) -> bool {
+    let listed = |key: &str| {
+        answer
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let open = listed("uncertainReferences");
+    answer.get("completeness").and_then(Value::as_str) == Some("PARTIAL")
+        && listed("warnings")
+            .iter()
+            .any(|warning| warning.as_str() == Some("METHOD_CALLS_MATCHED_BY_UNIQUE_NAME"))
+        && !open.is_empty()
+        && open.iter().all(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some("METHOD_CALL_MATCHED_BY_NAME")
+        })
+}
 fn completeness(value: &Value) -> &str {
     value
         .get("completeness")
@@ -276,8 +297,8 @@ const RISK_USER: (&str, &str) = (
 );
 
 /// No other function, method or field anywhere is named `blocking`, and no standard type has a
-/// method of that name, so every `.blocking()` call is this method: each is renamed, marked as
-/// proven by the name, and the plan is complete.
+/// method of that name, so every `.blocking()` call is this method: each is renamed and marked as
+/// proven by the name, which keeps the plan `PARTIAL` with those calls, and only those, listed.
 #[test]
 fn a_method_whose_name_nothing_else_carries_renames_its_calls() {
     let (root, answer) = run(
@@ -288,7 +309,7 @@ fn a_method_whose_name_nothing_else_carries_renames_its_calls() {
         true,
     );
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     let edits = provenances(&answer);
     let in_b = edits
         .iter()
@@ -297,8 +318,8 @@ fn a_method_whose_name_nothing_else_carries_renames_its_calls() {
         .collect::<Vec<_>>();
     assert_eq!(
         in_b,
-        ["LEXICAL_EXACT", "LEXICAL_EXACT", "RESOLVED"],
-        "two calls proven by the name, `Risk::blocking` resolved through the type: {edits:?}"
+        ["LEXICAL_EXACT", "LEXICAL_EXACT", "EXTRACTED"],
+        "two calls proven by the name, `Risk::blocking` a path read through the type: {edits:?}"
     );
     assert!(
         answer
@@ -341,7 +362,7 @@ fn a_field_or_free_function_of_the_same_name_does_not_block_a_rust_method() {
         true,
     );
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "src/a.rs"),
         risk.replace("fn blocking(", "fn blocking_signals(")
@@ -436,7 +457,7 @@ fn a_js_class_method_with_a_unique_name_renames_its_calls() {
         true,
     );
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "scripts/cls.mjs"),
         cls.replace("unwrapBox", "openBox")
@@ -459,7 +480,7 @@ fn a_python_method_is_renamed_with_its_calls() {
         true,
     );
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "pkg/counter.py"),
         counter.replace("bump", "increment")

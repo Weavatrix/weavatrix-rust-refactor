@@ -108,6 +108,27 @@ fn status(value: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// A plan whose only open sites are method calls renamed by the method's name alone. Such a call
+/// is `LEXICAL_EXACT`, so the evidence labels keep the plan `PARTIAL`, warn
+/// `METHOD_CALLS_MATCHED_BY_UNIQUE_NAME` and list each of those calls; nothing else is open.
+fn open_only_for_calls_by_name(answer: &Value) -> bool {
+    let listed = |key: &str| {
+        answer
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let open = listed("uncertainReferences");
+    answer.get("completeness").and_then(Value::as_str) == Some("PARTIAL")
+        && listed("warnings")
+            .iter()
+            .any(|warning| warning.as_str() == Some("METHOD_CALLS_MATCHED_BY_UNIQUE_NAME"))
+        && !open.is_empty()
+        && open.iter().all(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some("METHOD_CALL_MATCHED_BY_NAME")
+        })
+}
 fn completeness(value: &Value) -> &str {
     value
         .get("completeness")
@@ -276,7 +297,7 @@ fn crlf_files_without_a_final_newline_are_renamed_exactly() {
         false,
         true,
     );
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "src/a.rs"),
         a.replace("blocking_now", "blocks_now")
@@ -340,7 +361,7 @@ fn a_batch_swaps_two_methods_and_their_calls() {
         true,
     );
     assert_eq!(status(&answer), "PREVIEW_OK", "{answer:?}");
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "src/a.rs"),
         "pub struct Risk(pub u8);\n\nimpl Risk {\n    pub fn beta_go(&self) -> u8 {\n        1\n    }\n\n    pub fn alpha_go(&self) -> u8 {\n        2\n    }\n}\n"
@@ -501,7 +522,7 @@ fn tsx_template_jsx_and_optional_calls_of_a_unique_method_are_renamed() {
         false,
         true,
     );
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "src/box.tsx"),
         tsx.replace("unwrapBox", "openBox")
@@ -595,7 +616,7 @@ fn python_fstring_and_super_calls_are_renamed() {
         false,
         true,
     );
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     assert_eq!(
         read(&root, "pkg/counter.py"),
         counter.replace("bump_up", "increment")

@@ -33,6 +33,27 @@ fn status(value: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// A plan whose only open sites are method calls renamed by the method's name alone. Such a call
+/// is `LEXICAL_EXACT`, so the evidence labels keep the plan `PARTIAL`, warn
+/// `METHOD_CALLS_MATCHED_BY_UNIQUE_NAME` and list each of those calls; nothing else is open.
+fn open_only_for_calls_by_name(answer: &Value) -> bool {
+    let listed = |key: &str| {
+        answer
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let open = listed("uncertainReferences");
+    answer.get("completeness").and_then(Value::as_str) == Some("PARTIAL")
+        && listed("warnings")
+            .iter()
+            .any(|warning| warning.as_str() == Some("METHOD_CALLS_MATCHED_BY_UNIQUE_NAME"))
+        && !open.is_empty()
+        && open.iter().all(|entry| {
+            entry.get("kind").and_then(Value::as_str) == Some("METHOD_CALL_MATCHED_BY_NAME")
+        })
+}
 fn call(root: &std::path::Path, arguments: &Value) -> Value {
     let engine = Weavatrix::open(root).expect("repository opens");
     RefactorSession::read_only()
@@ -1253,8 +1274,8 @@ fn rust_grouped_use_is_renamed_and_macro_and_value_uses_are_listed() {
 
 /// `TokenStore::issue` is called on a value whose type is named by full path. The graph has no
 /// edge for a method call, but no other method is named `issue` — the field `issue` and the local
-/// `issue` cannot answer to `.issue()` — so the call is renamed by the name, and the field, its
-/// read and the local are left alone.
+/// `issue` cannot answer to `.issue()` — so the call is renamed by the name (the one open site,
+/// which keeps the plan `PARTIAL`), and the field, its read and the local are left alone.
 #[test]
 fn a_rust_method_call_is_renamed_beside_a_field_of_the_same_name() {
     let root = repository(
@@ -1273,11 +1294,7 @@ fn a_rust_method_call_is_renamed_beside_a_field_of_the_same_name() {
     );
     let answer = rename(&root, "issue", "src/a.rs", "issue_token");
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
-    assert_eq!(
-        answer.get("completeness").and_then(Value::as_str),
-        Some("COMPLETE"),
-        "{answer:?}"
-    );
+    assert!(open_only_for_calls_by_name(&answer), "{answer:?}");
     let in_c = edits_of(&answer)
         .into_iter()
         .filter(|(path, ..)| path == "src/c.rs")

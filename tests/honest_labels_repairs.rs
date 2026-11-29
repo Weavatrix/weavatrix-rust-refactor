@@ -337,6 +337,11 @@ const SHAPES: &str = "pub struct A;\n\nimpl A {\n    pub fn clone(&self) -> A {\
 /// weavatrix-rust binds `self.clone()` to the one `clone` method the file declares, whatever
 /// `impl` the call sits in. Inside `impl B` that is B's derived `Clone`; renaming it to `copy_a`
 /// fails with E0599. Inside `impl A` it is the renamed method.
+///
+/// Since p0b/rename a method whose call sites stay unproven is refused rather than planned
+/// (`clone` is a standard name, so no call is attributed by the name). The refusal still shows
+/// which edge was trusted: the call in `impl A` is one of the two proven edits, and the call in
+/// `impl B` is the one call site left unproven and listed.
 #[test]
 fn rename_symbol_trusts_a_self_method_edge_only_inside_the_owning_impl() {
     let root = repository(
@@ -352,18 +357,18 @@ fn rename_symbol_trusts_a_self_method_edge_only_inside_the_owning_impl() {
         "rename_symbol",
         &json!({"symbol": id, "new_name": "copy_a"}),
     );
-    assert_eq!(text(&answer, "status"), "PLANNED", "{answer:?}");
-    assert_eq!(provenance_at(&answer, "src/shapes.rs", 4), ["EXTRACTED"]);
+    assert_eq!(text(&answer, "status"), "BLOCKED", "{answer:?}");
+    assert!(answer.get("plan").is_none(), "{answer:?}");
     assert_eq!(
-        provenance_at(&answer, "src/shapes.rs", 9),
-        ["RESOLVED"],
-        "`self` in `impl A` is an A, and the edge bound the call: {answer:?}"
+        answer.get("provenEdits").and_then(Value::as_u64),
+        Some(2),
+        "the declaration and the call in `impl A`, proven by its receiver: {answer:?}"
     );
-    assert!(
-        provenance_at(&answer, "src/shapes.rs", 18).is_empty(),
-        "`self` in `impl B` is a B: {answer:?}"
+    assert_eq!(
+        answer.get("callSites").and_then(Value::as_u64),
+        Some(1),
+        "`self` in `impl B` is a B; only that call is unproven: {answer:?}"
     );
-    assert_partial(&answer);
     assert!(
         kinds_at(&answer, "src/shapes.rs", 18).contains(&"UNPROVEN_OCCURRENCE".to_owned()),
         "{answer:?}"
@@ -405,7 +410,11 @@ fn change_signature_lists_a_self_call_in_another_impl_once_and_for_its_receiver(
 
 /// The Python resolver binds `self.handle.close()` to the file's only `close` by name. Renaming
 /// it raised `AttributeError: '_io.TextIOWrapper' object has no attribute 'shutdown'`. A call on
-/// `self` inside the owning class is still renamed, proven by its receiver.
+/// `self` inside the owning class is still proven by its receiver.
+///
+/// Since p0b/rename the unrelated call, a call site no proof attributes (`close` is a standard
+/// name), refuses the rename instead of leaving a `PARTIAL` plan: nothing is renamed, the call
+/// on `self` inside `Box` counts among the proven edits, and the unrelated one is listed.
 #[test]
 fn rename_symbol_never_renames_a_python_member_call_on_an_unrelated_receiver() {
     let root = repository(
@@ -424,18 +433,18 @@ fn rename_symbol_never_renames_a_python_member_call_on_an_unrelated_receiver() {
         "rename_symbol",
         &json!({"symbol": id, "new_name": "shutdown"}),
     );
-    assert_eq!(text(&answer, "status"), "PLANNED", "{answer:?}");
-    assert_eq!(provenance_at(&answer, "pkg/store.py", 2), ["EXTRACTED"]);
+    assert_eq!(text(&answer, "status"), "BLOCKED", "{answer:?}");
+    assert!(answer.get("plan").is_none(), "{answer:?}");
     assert_eq!(
-        provenance_at(&answer, "pkg/store.py", 6),
-        ["EXTRACTED"],
-        "`self` inside Box is a Box: {answer:?}"
+        answer.get("provenEdits").and_then(Value::as_u64),
+        Some(2),
+        "the `def` and `self.close()` inside Box, a Box: {answer:?}"
     );
-    assert!(
-        provenance_at(&answer, "pkg/store.py", 14).is_empty(),
+    assert_eq!(
+        answer.get("callSites").and_then(Value::as_u64),
+        Some(1),
         "`self.handle` is a file object, not a Box: {answer:?}"
     );
-    assert_partial(&answer);
     assert!(
         !kinds_at(&answer, "pkg/store.py", 14).is_empty(),
         "{answer:?}"
