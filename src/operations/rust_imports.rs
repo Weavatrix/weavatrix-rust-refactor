@@ -20,13 +20,14 @@
 //! with `#[path]`, or declared inside a block, can be anywhere, so every Rust file is read then.
 //! A child whose file is not in the graph, or cannot be read, holds the import.
 //!
-//! A `macro_rules!` macro resolves the items it names where it is invoked, so an import whose
-//! name only a macro's body writes is still used wherever the macro expands. A macro defined in
-//! this file is read with the file. The invocations of this file, and of every child module
-//! file that can reach a private import, are followed to their definitions anywhere in the
-//! repository — through an import that renames the macro and through the macros a body invokes
-//! in turn ([`macros`]). A binding a body reached names is reported, not removed; so is every
-//! binding when a macro reached has no definition found and is not another crate's.
+//! A `macro_rules!` macro resolves the items its transcriber names unqualified where it is
+//! invoked, so an import whose name only a macro's expansion writes is still used wherever the
+//! macro expands. A macro defined in this file is read with the file. The invocations of this
+//! file, and of every child module file that can reach a private import, are followed to their
+//! definitions anywhere in the repository — by path, through an import or a re-export that
+//! renames the macro, and through the macros a transcriber invokes in turn ([`macros`]). A
+//! binding an expansion reached names is reported with the macro and its file, not removed; so
+//! is every binding when a macro reached has no definition found and is not another crate's.
 //!
 //! A renamed import is judged as a trait by the name it renames: `use std::fmt::Write as w;`
 //! can be used only through `Write`'s methods.
@@ -49,8 +50,8 @@ use super::organize_imports::{
     skipped_entry, splice, uncertain_entry,
 };
 use crate::lexical::{Classified, Context, Occurrence, code_only, on_fresh_thread};
-use blazingly_json::Value;
-use macros::{Caller, Definitions, Expansion, Imported};
+use blazingly_json::{Value, json};
+use macros::{Hold, Imported, Invocation, Macros};
 use std::collections::BTreeSet;
 use std::str::FromStr;
 use syn::spanned::Spanned;
@@ -71,20 +72,6 @@ const RUST_CHILD_UNREAD: &str = "a child module of this file could not be read, 
      not in the graph, so a use through `super::` cannot be ruled out";
 const RUST_MACRO: &str = "the name is used outside this scope and the file defines a \
      `macro_rules!` macro, whose expansion here could use it";
-const RUST_FOREIGN_MACRO: &str = "a `macro_rules!` macro this file invokes (directly, through \
-     an import that renames it, or through another macro) names it in its body, and the \
-     expansion here resolves the name through this import";
-const RUST_FOREIGN_MACRO_UNREAD: &str = "this file invokes a macro whose definition was not \
-     found, and a Rust file of the repository could not be read, so a `macro_rules!` body there \
-     naming it cannot be ruled out";
-const RUST_MACRO_UNRESOLVED: &str = "this file invokes a macro that is not another crate's and \
-     has no `macro_rules!` definition in the repository (a renamed re-export, a procedural \
-     macro, `#[macro_use] extern crate`), so its expansion could name it";
-const RUST_CHILD_MACRO: &str = "a child module of this file invokes a macro whose body names \
-     it, and the expansion there can reach a private import through `use super::*`";
-const RUST_CHILD_MACRO_UNRESOLVED: &str = "a child module of this file invokes a macro whose \
-     definition was not found and that is not another crate's, so its expansion there could \
-     reach this import through `use super::*`";
 const RUST_INCLUDE: &str = "the file uses `include!`, whose included text is not read here";
 const RUST_PATH_STRING: &str = "the name is a segment of a path spelled in a string (an \
      attribute such as `#[serde(with = \"...\")]`, or a `::` path), which a macro can resolve \
@@ -717,12 +704,102 @@ struct Judge<'a> {
     macro_rules: bool,
     include: bool,
     children: Option<Children>,
-    /// The repository's `macro_rules!` definitions, read when first needed.
-    definitions: Option<Definitions>,
-    /// What this file's macro invocations expand to, read when first needed.
-    own: Option<Expansion>,
-    /// What the child module files' macro invocations expand to, read when first needed.
-    descendants: Option<Expansion>,
+    /// The repository's `macro_rules!` macros, read when a binding would first be removed.
+    macros: Option<Macros>,
+    /// This file's macro invocations, read when a binding would first be removed.
+    invocations: Option<Vec<Invocation>>,
+    /// The child module files that invoke a macro, read once a child module is in the scope of
+    /// a binding that would be removed.
+    callers: Option<Vec<ChildCaller>>,
+}
+
+/// A child module file's macro invocations, with the imports they resolve through.
+struct ChildCaller {
+    path: String,
+    invocations: Vec<Invocation>,
+    imports: Vec<Imported>,
+}
+
+/// A binding kept because a macro this file or a child module file invokes may expand to its
+/// name.
+struct MacroHold {
+    reason: String,
+    /// The definition that spells the name, and its file; none for an unknown macro.
+    definition: Option<(String, String)>,
+}
+
+impl MacroHold {
+    /// The hold for `name`, in this file or in the child module file `child`.
+    fn new(hold: &Hold<'_>, name: &str, child: Option<&str>) -> Self {
+        let site = child.map_or_else(
+            || "this file invokes".to_owned(),
+            |child| {
+                format!(
+                    "the child module file {child}, which can reach this import through `use \
+                     super::*` or a `super::` path, invokes"
+                )
+            },
+        );
+        match hold {
+            Hold::Expands {
+                definition,
+                invoked,
+                resolved,
+            } => {
+                let (macro_name, file) = (&definition.name, &definition.file);
+                let reason = if *resolved {
+                    format!(
+                        "{site} `{invoked}!`, and the `macro_rules!` macro `{macro_name}` \
+                         ({file}) expands to `{name}` where it is invoked (the macro itself, \
+                         under an import or a re-export that renames it, or through another \
+                         macro its transcriber invokes); a macro's expansion resolves item \
+                         names at the call site, so this import may be what it uses and is kept"
+                    )
+                } else {
+                    format!(
+                        "{site} `{invoked}!`, another crate's macro this scan does not read, and \
+                         the `macro_rules!` macro `{macro_name}` ({file}) expands to `{name}` \
+                         where it is invoked; if `{invoked}!` is that macro re-exported under \
+                         another name, its expansion resolves `{name}` through this import, so \
+                         the import is kept"
+                    )
+                };
+                Self {
+                    reason,
+                    definition: Some((macro_name.clone(), file.clone())),
+                }
+            }
+            Hold::Unknown {
+                invoked,
+                missing,
+                unread,
+            } => {
+                let through = if missing == invoked {
+                    String::new()
+                } else {
+                    format!(", whose expansion invokes `{missing}!`")
+                };
+                let reason = if *unread {
+                    format!(
+                        "{site} `{invoked}!`{through}, whose definition was not found, and a \
+                         Rust file of the repository could not be read or lexed, so a \
+                         `macro_rules!` body there naming it cannot be ruled out"
+                    )
+                } else {
+                    format!(
+                        "{site} `{invoked}!`{through}, which is not another crate's and has no \
+                         `macro_rules!` definition in the repository (a procedural macro, \
+                         `#[macro_use] extern crate`, a definition another macro generates), so \
+                         its expansion could name it"
+                    )
+                };
+                Self {
+                    reason,
+                    definition: None,
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Judge<'a> {
@@ -750,9 +827,9 @@ impl<'a> Judge<'a> {
             macro_rules,
             include,
             children: None,
-            definitions: None,
-            own: None,
-            descendants: None,
+            macros: None,
+            invocations: None,
+            callers: None,
         }
     }
 
@@ -795,6 +872,14 @@ impl<'a> Judge<'a> {
                         .uncertain
                         .push(uncertain_entry(&leaf.local, reason, line));
                 }
+                Verdict::Expands(hold) => {
+                    let mut entry = uncertain_entry(&leaf.local, &hold.reason, line);
+                    if let Some((definition, file)) = hold.definition {
+                        entry["macro"] = json!(definition);
+                        entry["macroFile"] = json!(file);
+                    }
+                    outcome.uncertain.push(entry);
+                }
                 Verdict::Remove => removed.push(leaf.start),
             }
         }
@@ -822,66 +907,74 @@ impl<'a> Judge<'a> {
             Some(RUST_PATH_STRING)
         } else {
             self.child_hold(item, name)
-                .or_else(|| self.foreign_macro_hold(name))
         };
-        hold.map_or(Verdict::Remove, Verdict::Hold)
+        if let Some(reason) = hold {
+            return Verdict::Hold(reason);
+        }
+        self.child_macro_hold(item, name)
+            .or_else(|| self.macro_hold(name))
+            .map_or(Verdict::Remove, Verdict::Expands)
     }
 
-    /// A hold when a macro this file invokes can expand to the name: `macro_rules!` resolves an
-    /// item it names where it is invoked, so the expansion here uses this import without the
-    /// name appearing in the file. A macro whose expansion is unknown holds every binding.
-    fn foreign_macro_hold(&mut self, name: &str) -> Option<&'static str> {
-        if self.own.is_none() {
-            let caller = Caller::new(self.path, self.source, &self.parsed.imports);
-            let expansion = if caller.invokes_any() {
-                let definitions = self
-                    .definitions
-                    .get_or_insert_with(|| Definitions::read(self.state));
-                macros::expand(definitions, &caller)
-            } else {
-                Expansion::default()
-            };
-            self.own = Some(expansion);
+    /// A hold when a macro this file invokes may expand to the name: `macro_rules!` resolves an
+    /// item its transcriber names where it is invoked, so the expansion here uses this import
+    /// without the name appearing in the file. A macro whose expansion is unknown holds every
+    /// binding.
+    fn macro_hold(&mut self, name: &str) -> Option<MacroHold> {
+        let invocations = self
+            .invocations
+            .get_or_insert_with(|| macros::invocations(self.path, self.source));
+        if invocations.is_empty() {
+            return None;
         }
-        let own = self.own.as_ref()?;
-        if own.names(name) {
-            Some(RUST_FOREIGN_MACRO)
-        } else if own.unread() {
-            Some(RUST_FOREIGN_MACRO_UNREAD)
-        } else {
-            own.unresolved().then_some(RUST_MACRO_UNRESOLVED)
-        }
+        let table = self.macros.get_or_insert_with(|| Macros::read(self.state));
+        let hold = table.holding(invocations, &self.parsed.imports, name)?;
+        Some(MacroHold::new(&hold, name, None))
     }
 
-    /// A hold when a macro a child module file invokes can expand to the name there, where
-    /// `use super::*` reaches this file's private imports.
-    fn child_macro_hold(&mut self, name: &str) -> Option<&'static str> {
-        if self.descendants.is_none() {
-            let mut merged = Expansion::default();
-            for file in self.children.iter().flat_map(|children| &children.files) {
-                let invokes = Caller::new(file.path(), file.source(), &[]).invokes_any();
-                if !invokes {
-                    continue;
-                }
-                let imports = parse(file.source())
-                    .map(|parsed| parsed.imports)
-                    .unwrap_or_default();
-                let caller = Caller::new(file.path(), file.source(), &imports);
-                let definitions = self
-                    .definitions
-                    .get_or_insert_with(|| Definitions::read(self.state));
-                merged.merge(macros::expand(definitions, &caller));
-            }
-            self.descendants = Some(merged);
+    /// A hold when a macro an out-of-line child module in the item's scope invokes may expand
+    /// to the name there, where `use super::*` or a `super::` path reaches this file's private
+    /// imports.
+    fn child_macro_hold(&mut self, item: &UseItem, name: &str) -> Option<MacroHold> {
+        if !self.child_in_scope(item) {
+            return None;
         }
-        let descendants = self.descendants.as_ref()?;
-        if descendants.names(name) {
-            Some(RUST_CHILD_MACRO)
-        } else {
-            descendants
-                .unresolved()
-                .then_some(RUST_CHILD_MACRO_UNRESOLVED)
+        if self.callers.is_none() {
+            let children = self
+                .children
+                .get_or_insert_with(|| child_files(self.state, self.path, &self.parsed.children));
+            let callers = children
+                .files
+                .iter()
+                .filter(|file| file.source().contains('!'))
+                .map(|file| ChildCaller {
+                    path: file.path().to_owned(),
+                    invocations: macros::invocations(file.path(), file.source()),
+                    imports: parse(file.source())
+                        .map(|parsed| parsed.imports)
+                        .unwrap_or_default(),
+                })
+                .filter(|caller| !caller.invocations.is_empty())
+                .collect();
+            self.callers = Some(callers);
         }
+        let callers = self.callers.as_deref().unwrap_or_default();
+        if callers.is_empty() {
+            return None;
+        }
+        let table = self.macros.get_or_insert_with(|| Macros::read(self.state));
+        callers.iter().find_map(|caller| {
+            let hold = table.holding(&caller.invocations, &caller.imports, name)?;
+            Some(MacroHold::new(&hold, name, Some(&caller.path)))
+        })
+    }
+
+    /// Whether an out-of-line child module is declared in the item's scope.
+    fn child_in_scope(&self, item: &UseItem) -> bool {
+        self.parsed
+            .children
+            .iter()
+            .any(|child| item.scope.0 <= child.at && child.at < item.scope.1)
     }
 
     /// Whether `name` is used inside the item's scope, and whether anywhere else in the file.
@@ -941,12 +1034,7 @@ impl<'a> Judge<'a> {
 
     /// A hold when an out-of-line child module in the item's scope can reach the binding.
     fn child_hold(&mut self, item: &UseItem, name: &str) -> Option<&'static str> {
-        let in_scope = self
-            .parsed
-            .children
-            .iter()
-            .any(|child| item.scope.0 <= child.at && child.at < item.scope.1);
-        if !in_scope {
+        if !self.child_in_scope(item) {
             return None;
         }
         let children = self
@@ -961,10 +1049,8 @@ impl<'a> Judge<'a> {
         }
         if named {
             Some(RUST_CHILD)
-        } else if children.unreadable {
-            Some(RUST_CHILD_UNREAD)
         } else {
-            self.child_macro_hold(name)
+            children.unreadable.then_some(RUST_CHILD_UNREAD)
         }
     }
 }
@@ -972,6 +1058,7 @@ impl<'a> Judge<'a> {
 enum Verdict {
     Used,
     Hold(&'static str),
+    Expands(MacroHold),
     Remove,
 }
 

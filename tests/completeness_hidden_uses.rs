@@ -260,10 +260,43 @@ fn organize_imports_a_trait_imported_under_a_snake_case_alias_is_kept() {
 
 #[test]
 fn organize_imports_holds_every_binding_a_macro_with_no_definition_found_could_reach() {
-    // `renamed!` is `call_two!` re-exported under another name: no `macro_rules! renamed`
-    // exists, so what it expands to is unknown, and nothing it could name is removed.
+    // `generated!` is defined by the expansion of `make!`: no `macro_rules! generated` is spelled
+    // anywhere, so what it expands to is unknown, and nothing it could name is removed.
     let root = repository(
         "organize-unresolved-macro",
+        &[
+            (
+                "src/lib.rs",
+                "#[macro_use]\nmod macros;\npub mod a;\npub mod b;\n",
+            ),
+            (
+                "src/macros.rs",
+                "macro_rules! make {\n    ($name:ident) => {\n        macro_rules! $name {\n            () => {\n                two()\n            };\n        }\n    };\n}\n\nmake!(generated);\n",
+            ),
+            ("src/b.rs", ORGANIZE_B),
+            (
+                "src/a.rs",
+                "use crate::b::{one, three, two};\n\npub fn run() -> u32 {\n    one() + generated!()\n}\n",
+            ),
+        ],
+    );
+    let answer = call(&root, "organize_imports", &json!({"file": "src/a.rs"}));
+    assert_eq!(text(&answer, "status"), "NO_UNUSED_IMPORTS", "{answer:?}");
+    for binding in ["two", "three"] {
+        assert!(
+            held_because(&answer, binding).contains("no `macro_rules!` definition"),
+            "{binding}: {answer:?}"
+        );
+    }
+}
+
+#[test]
+fn organize_imports_a_macro_re_exported_under_another_name_is_followed_to_its_definition() {
+    // `renamed!` is `call_two!` re-exported under another name. The `call_two as renamed` the
+    // repository spells leads to its definition, so the binding its transcriber names is held,
+    // the one nothing names is removed, and the plan builds.
+    let root = repository(
+        "organize-renamed-macro",
         &[
             ("src/lib.rs", "pub mod macros;\npub mod a;\npub mod b;\n"),
             (
@@ -277,14 +310,13 @@ fn organize_imports_holds_every_binding_a_macro_with_no_definition_found_could_r
             ),
         ],
     );
-    let answer = call(&root, "organize_imports", &json!({"file": "src/a.rs"}));
-    assert_eq!(text(&answer, "status"), "NO_UNUSED_IMPORTS", "{answer:?}");
-    for binding in ["two", "three"] {
-        assert!(
-            held_because(&answer, binding).contains("no `macro_rules!` definition"),
-            "{binding}: {answer:?}"
-        );
-    }
+    let answer = complete_and_compiles(&root, "organize_imports", &json!({"file": "src/a.rs"}));
+    assert_eq!(answer.get("removed"), Some(&json!(["three"])), "{answer:?}");
+    let reason = held_because(&answer, "two");
+    assert!(
+        reason.contains("renames") && reason.contains("call_two"),
+        "`renamed!` is `call_two!`, whose transcriber names `two`: {answer:?}"
+    );
 }
 
 #[test]

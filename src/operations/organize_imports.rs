@@ -775,13 +775,15 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
         "plan": builder.build(),
         "warnings": completeness.warnings(),
         "next": "apply with apply_edit_plan (preview -> confirm). A removed binding has no code \
-                 occurrence in the scope that can see it — its block, the child modules that can \
-                 reach a private Rust import, the bodies of the repository macros this file or \
-                 such a child invokes (through a renaming import and through the macros a body \
-                 invokes; a macro with no definition found and not another crate's holds every \
-                 binding), the Python modules that import from this one — and each rewritten \
-                 statement was read back. Bindings under uncertain and statements under skipped \
-                 are left in place. Sorting is left to the formatter.",
+                 occurrence in the scope that can see it — its block, a path through it, the \
+                 child modules that can reach a private Rust import, the names the transcribers \
+                 of the repository macros this file or such a child invokes resolve at the call \
+                 site (by path, through a renaming import or re-export, and through the macros a \
+                 transcriber invokes; a macro with no definition found and not another crate's \
+                 holds every binding), the Python modules that import from this one — and each \
+                 rewritten statement was read back. Bindings under uncertain (each macro hold \
+                 names its macro and file) and statements under skipped are left in place. \
+                 Sorting is left to the formatter.",
     })
 }
 

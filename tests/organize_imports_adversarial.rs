@@ -444,11 +444,19 @@ fn javascript_regex_literals_and_object_keys_do_not_hide_or_invent_statements() 
             ),
         ],
     );
-    for file in ["src/b.js", "src/c.js", "src/d.js", "src/e.jsx"] {
+    for file in ["src/b.js", "src/c.js", "src/d.js"] {
         let answer = organize(&root, file);
         assert_eq!(status(&answer), "NO_UNUSED_IMPORTS", "{file}: {answer:?}");
         assert!(answer.get("plan").is_none(), "{file}: {answer:?}");
     }
+    // `</Button>` hides no statement and invents none. `Card` between the tags is JSX text, a
+    // literal string rather than a reference, so its import is the one unused binding.
+    let answer = organize(&root, "src/e.jsx");
+    assert_eq!(removed(&answer), vec!["Card"], "{answer:?}");
+    assert_eq!(
+        apply(&root, "src/e.jsx"),
+        "import { Button } from './ui.js';\n\nexport const v = <Button>Card</Button>;\n"
+    );
 }
 
 #[test]

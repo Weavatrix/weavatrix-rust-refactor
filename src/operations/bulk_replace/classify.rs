@@ -9,12 +9,15 @@
 //!   file, the tokenizer fallback still misreads `b"\""`, so no match in that file is
 //!   classified: each is [`Site::Unlexed`].
 //! * JavaScript and TypeScript: a `'...'` or `"..."` literal cannot cross a line, and a quote
-//!   glued to a word (`Don't` in JSX text) opens none. The tokenizer reads both as a string
-//!   that hides the code after it, so the file is lexed again after the stray quote. A file
-//!   with more stray quotes than [`MAX_RELEX`] is [`Site::Unlexed`] from the last one on.
+//!   glued to a word opens none. The tokenizer reads both as a string that hides the code after
+//!   it, so the file is lexed again after the stray quote. JSX text and attribute values are
+//!   exempt: they follow JSX's rules, where a quote opens nothing and a value may cross lines
+//!   ([`crate::lexical::Reading::markup`]). A file with more stray quotes than [`MAX_RELEX`] is
+//!   [`Site::Unlexed`] from the last one on, and so is a file from the JSX the lexer could not
+//!   read with certainty ([`crate::lexical::Reading::unread_from`]).
 
 use super::rust_format;
-use crate::lexical::{Context, context_ranges, on_fresh_thread};
+use crate::lexical::{Context, context_ranges, on_fresh_thread, reading};
 use std::path::Path;
 use std::str::FromStr;
 use weavatrix_parse::Language;
@@ -197,9 +200,12 @@ fn relexed(path: &str, source: &str) -> (Vec<(usize, usize, Context)>, Option<us
     let mut base = 0;
     for _ in 0..=MAX_RELEX {
         let rest = source.get(base..).unwrap_or_default();
-        let part = context_ranges(path, rest);
+        let read = reading(path, rest);
+        let part = &read.ranges;
         let stray = part.iter().position(|&(start, end, context)| {
-            context == Context::StringText && misread(source, base + start, base + end)
+            context == Context::StringText
+                && !read.is_markup(start, end)
+                && misread(source, base + start, base + end)
         });
         let cut = stray.unwrap_or(part.len());
         ranges.extend(
@@ -208,7 +214,7 @@ fn relexed(path: &str, source: &str) -> (Vec<(usize, usize, Context)>, Option<us
                 .map(|&(start, end, context)| (base + start, base + end, context)),
         );
         let Some(stray) = stray else {
-            return (ranges, None);
+            return (ranges, read.unread_from.map(|from| base + from));
         };
         // The quote or slash opens no literal; what follows it is lexed again as code. Both
         // are one byte, so the next offset is a character boundary.
