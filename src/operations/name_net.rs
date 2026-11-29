@@ -1218,9 +1218,10 @@ impl NameNet {
 }
 
 /// Whether an unexplained occurrence is a Rust doc test that [`NameNet::promote_doc_tests`]
-/// moved there: the only way a comment or string occurrence becomes unexplained code.
+/// moved there: the only way a comment occurrence becomes unexplained code. (A rename also holds
+/// a path in an attribute's string as code, which is no doc test.)
 pub(crate) fn is_doc_test(found: &RepoOccurrence) -> bool {
-    !found.occurrence.context.is_code()
+    found.occurrence.context == crate::lexical::Context::Comment
 }
 
 /// The `uncertainReferences` entry of a doc-test occurrence.

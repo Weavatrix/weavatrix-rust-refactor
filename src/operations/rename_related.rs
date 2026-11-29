@@ -13,7 +13,7 @@
 
 use super::name_net::Completeness;
 use super::rename_checks;
-use super::rename_symbol::{Rename, Site, build_plan, conflict_answer, sites};
+use super::rename_symbol::{Rename, Site, build_plan, conflict_answer, sites, warnings};
 use crate::envelope::read_envelope;
 use crate::token::TokenStore;
 use blazingly_json::{Value, json};
@@ -168,6 +168,24 @@ pub(super) fn rename_related_symbols(
     let previewing = arguments.get("mode").and_then(Value::as_str) != Some("apply");
     if previewing {
         rename_checks::settle(state, &mut renames);
+        // A method whose callers stay unproven is refused here exactly as rename_symbol refuses
+        // it, so a batch never renames a declaration out from under its own call sites.
+        for (rename, request) in renames.iter().zip(&requested) {
+            if let Some(cause) = super::rename_calls::left_calls(state, rename, &renames)
+                .or_else(|| rename_checks::left_dangling(rename))
+            {
+                return json!({
+                    "status": "BLOCKED",
+                    "reason": format!(
+                        "{} could not be renamed, so none of the {} renames were planned",
+                        request.symbol,
+                        requested.len()
+                    ),
+                    "failed": {"symbol": request.symbol, "newName": request.new_name},
+                    "cause": cause,
+                });
+            }
+        }
     }
     let (uncertain, uncertain_count) = rename_checks::merged_uncertain(&renames);
     let (text, text_count) = rename_checks::merged_text(&renames);
@@ -188,6 +206,7 @@ pub(super) fn rename_related_symbols(
             .collect(),
         total: renames.iter().map(Rename::edits).sum(),
         ordering: chains(&renames),
+        lexical: renames.iter().any(|rename| !rename.lexical.is_empty()),
     };
 
     if previewing {
@@ -219,6 +238,8 @@ struct Batch {
     /// `COMPLETE` only when every rename is: each site backed, each net clear.
     completeness: Completeness,
     total: usize,
+    /// Some call sites are proven by a method name nothing else carries.
+    lexical: bool,
 }
 
 /// Verifies the batch against the working tree and issues the token that unlocks it.
@@ -259,11 +280,7 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
                 "uncertainCount": batch.uncertain_count,
                 "textOccurrences": batch.text.clone(),
                 "textOccurrenceCount": batch.text_count,
-                "warnings": if batch.completeness.is_complete() {
-                    Vec::new()
-                } else {
-                    vec!["GRAPH_PROVEN_SITES_ONLY"]
-                },
+                "warnings": warnings(batch.completeness, batch.lexical),
                 "plan": batch.plan.clone(),
                 "confirmToken": token.value,
                 "expiresAt": token.expires_at,

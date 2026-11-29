@@ -16,9 +16,13 @@
 //!   occurrence in code that neither a planned site, another symbol's declaration, a graph edge
 //!   to another symbol, nor a scope proving it names something else (a local, a field, another
 //!   module's item, a `use` of another module's item of that name) explains is an uncertain
-//!   reference, and the plan stays `PARTIAL`. So is a Rust doc test that names it, and a
+//!   reference, and the plan stays `PARTIAL`. So is a Rust doc test that names it, a path in a
+//!   Rust attribute string a derive expands (`#[serde(default = "crate::a::name")]`), and a
 //!   declaration in the declaring module's own `.pyi` stub. String and comment text spelling the
-//!   name is reported apart, as text: it keeps nothing `PARTIAL`.
+//!   name is reported apart, as text: it keeps nothing `PARTIAL`. So is code in a file of another
+//!   language, unless the symbol can be called across languages (a C, Solidity or SQL symbol, a
+//!   file with an FFI or binding marker). A method whose call sites stay unproven, and a script
+//!   symbol a shorthand property would leave dangling, are refused rather than planned.
 //! * **Imports are the declaring module's.** An `import` or re-export line is a site only when
 //!   it imports from the declaring file or a module proven to re-export it — a graph import edge
 //!   on that statement, or a Python module path that names the file — never because the line
@@ -297,6 +301,13 @@ pub(super) struct ImportSites {
     pub stars: Vec<String>,
     /// The declaring file and every file proven to re-export the symbol under its own name.
     pub targets: BTreeSet<String>,
+    /// JavaScript and TypeScript `import * as ns` statements of a target: the importing file
+    /// and the namespace's local name, whose `ns.name` members are the symbol.
+    pub namespaces: Vec<(String, String)>,
+    /// `import * as ns` statements of a module that declares its own `name` beside an
+    /// `export * from` a target: its `ns.name` members are that module's own symbol, whatever
+    /// edge the graph drew.
+    pub shadowed: Vec<(String, String)>,
 }
 
 /// One script file read for its import statements.
@@ -361,6 +372,18 @@ pub(super) fn import_sites(
                 if !found.targets.iter().any(edged_to) {
                     continue;
                 }
+                if !python && shadows(script.path, &import.specifier, name, sources, &found) {
+                    // ESM resolves the module's own export before anything `export *` forwards.
+                    done.insert((script.path.to_owned(), import.start));
+                    if let Some((_, local)) = import
+                        .bindings
+                        .iter()
+                        .find(|(imported, local)| imported == "*" && !local.is_empty())
+                    {
+                        found.shadowed.push((script.path.to_owned(), local.clone()));
+                    }
+                    continue;
+                }
                 if import.star {
                     done.insert((script.path.to_owned(), import.start));
                     if python {
@@ -368,6 +391,17 @@ pub(super) fn import_sites(
                         grew |= found.targets.insert(script.path.to_owned());
                     }
                     continue;
+                }
+                if !python
+                    && let Some((_, local)) = import
+                        .bindings
+                        .iter()
+                        .find(|(imported, local)| imported == "*" && !local.is_empty())
+                {
+                    let namespace = (script.path.to_owned(), local.clone());
+                    if !found.namespaces.contains(&namespace) {
+                        found.namespaces.push(namespace);
+                    }
                 }
                 let named = import.bindings.iter().any(|(imported, _)| imported == name);
                 let default = !python
@@ -388,6 +422,77 @@ pub(super) fn import_sites(
             return found;
         }
     }
+}
+
+/// Whether the JavaScript or TypeScript module a relative `specifier` written in `from` resolves
+/// to is not a proven target and declares its own module-level `name`: an import of `name` from
+/// it is that declaration, even when the module also `export *`s a target.
+fn shadows(
+    from: &str,
+    specifier: &str,
+    name: &str,
+    sources: &BTreeMap<String, String>,
+    found: &ImportSites,
+) -> bool {
+    let Some(target) = resolve_script(from, specifier, sources) else {
+        return false;
+    };
+    if found.targets.contains(&target) {
+        return false;
+    }
+    let Some(source) = sources.get(&target) else {
+        return false;
+    };
+    weavatrix_parse::extract_path(&target, source).is_some_and(|facts| {
+        facts
+            .declarations
+            .iter()
+            .any(|declaration| declaration.name == name && declaration.owner.is_none())
+    })
+}
+
+/// The extensions a relative script import may leave out.
+const EXTENSIONS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".jsx"];
+
+/// The file among `sources` a relative script `specifier` written in `from` names, trying the
+/// extensions and `index` files a bundler or Node would.
+fn resolve_script(
+    from: &str,
+    specifier: &str,
+    sources: &BTreeMap<String, String>,
+) -> Option<String> {
+    if !specifier.starts_with('.') {
+        return None;
+    }
+    let mut parts = from.split('/').collect::<Vec<_>>();
+    parts.pop();
+    for segment in specifier.split('/') {
+        match segment {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    let base = parts.join("/");
+    let stem = [".js", ".mjs", ".cjs", ".jsx"]
+        .iter()
+        .find_map(|extension| base.strip_suffix(extension))
+        .unwrap_or(&base)
+        .to_owned();
+    std::iter::once(base.clone())
+        .chain(
+            EXTENSIONS
+                .iter()
+                .map(|extension| format!("{stem}{extension}")),
+        )
+        .chain(
+            EXTENSIONS
+                .iter()
+                .map(|extension| format!("{base}/index{extension}")),
+        )
+        .find(|candidate| sources.contains_key(candidate))
 }
 
 /// Import statements by the file they import, as (importing file, statement line).
@@ -455,6 +560,49 @@ fn record_import(
         }
     }
     grew
+}
+
+/// The `namespace.name` members in a script file whose `import * as namespace` is proven to
+/// import the symbol's module. Nothing is claimed when the namespace's name is used in the file
+/// other than as `namespace.x` (a parameter, a local, a reassignment), since that binding could
+/// shadow the import where the member is read.
+pub(super) fn namespace_members(
+    path: &str,
+    source: &str,
+    namespace: &str,
+    name: &str,
+) -> Vec<usize> {
+    let code = crate::lexical::code_only(path, source);
+    let only_a_namespace = occurrences(path, source, namespace)
+        .iter()
+        .filter(|occurrence| occurrence.context.is_code())
+        .all(|occurrence| {
+            let tail = code[occurrence.end..].trim_start();
+            let head = code[..occurrence.start].trim_end();
+            // `ns.x`, another object's member `y.ns`, or the import's own `as ns`.
+            (tail.starts_with('.') && !tail.starts_with(".."))
+                || (head.ends_with('.') && !head.ends_with(".."))
+                || word_before(&code, occurrence.start) == "as"
+        });
+    if !only_a_namespace {
+        return Vec::new();
+    }
+    occurrences(path, source, name)
+        .into_iter()
+        .filter(|occurrence| occurrence.context.is_code())
+        .filter(|occurrence| {
+            let Some(before) = code[..occurrence.start].trim_end().strip_suffix('.') else {
+                return false;
+            };
+            let before = before.trim_end();
+            let word = word_before(before, before.len());
+            word == namespace
+                && !before[..before.len() - word.len()]
+                    .trim_end()
+                    .ends_with('.')
+        })
+        .map(|occurrence| occurrence.start)
+        .collect()
 }
 
 /// Unqualified references in script files whose own binding of the name is not renamed with
@@ -1039,6 +1187,7 @@ pub(super) fn conflicts(state: &RepositoryState, renames: &[Rename]) -> Vec<Valu
         same_scope(state, &mut files, rename, scope, &away, &mut found);
         if scope.method {
             sibling_methods(state, rename, scope, renames, &mut found);
+            inherited_methods(state, rename, scope, &away, &mut found);
             continue;
         }
         if is_rust(&scope.declaring) {
@@ -1152,6 +1301,42 @@ fn sibling_methods(
             rename,
             &format!("the type already has a method `{}`", rename.new_name),
         ));
+    }
+}
+
+/// The new name reaching the method's receiver another way: a subclass, a base class or an
+/// implemented trait carrying it, or a name the runtime calls implicitly (see
+/// [`super::rename_calls::inherited`]).
+fn inherited_methods(
+    state: &RepositoryState,
+    rename: &Rename,
+    scope: &Scope,
+    away: &BTreeSet<(String, usize)>,
+    found: &mut Vec<Value>,
+) {
+    let Some(declared) = rename.planned.get(&scope.declaring).and_then(|sites| {
+        sites
+            .iter()
+            .find(|(_, role)| *role == Role::Declaration)
+            .map(|(offset, _)| *offset)
+    }) else {
+        return;
+    };
+    let renamed = super::rename_calls::Renamed {
+        declaring: &scope.declaring,
+        declared,
+        old: &rename.old_name,
+        new: &rename.new_name,
+        owner: scope.owner.as_deref(),
+        away,
+    };
+    for (kind, file, line, reason) in super::rename_calls::inherited(state, &renamed) {
+        let line = if line == 0 && file == scope.declaring {
+            scope.line
+        } else {
+            line
+        };
+        found.push(conflict(kind, &file, line, rename, &reason));
     }
 }
 
@@ -1307,11 +1492,19 @@ fn batch_collisions(renames: &[Rename]) -> Vec<Value> {
                 _ => None,
             };
             if let Some(file) = shared {
+                // The line of the second declaration in the shared file, else of the first; 0
+                // when the shared file declares neither (it imports both).
+                let line = [second.scope.as_ref(), first.scope.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find(|scope| scope.declaring == file)
+                    .map_or(0, |scope| scope.line);
                 found.push(json!({
                     "kind": "NAME_COLLISION",
                     "newName": first.new_name,
                     "from": [first.old_name, second.old_name],
                     "file": file,
+                    "line": line,
                     "reason": "more than one symbol would end up with this name in one scope",
                 }));
             }
@@ -1368,7 +1561,7 @@ fn settle_text(state: &RepositoryState, rename: &mut Rename) {
         }
     }
     let net = NameNet::scan(state, &rename.old_name, &explained);
-    let listed = listing(state, &net, &rename.old_name, &Shape::default());
+    let listed = listing(state, &net, &[], &rename.old_name, &Shape::default());
     let mut open = listed.open;
     open.extend(listed.text);
     open.truncate(MOST_UNCERTAIN);
@@ -1405,12 +1598,21 @@ fn settle_symbols(state: &RepositoryState, renames: &mut [Rename]) {
         let mut ids = BTreeSet::new();
         let mut shape = Shape::default();
         let mut callable = true;
+        // The languages the renamed symbols are declared in; `None` once one is unknown or may
+        // be called from another language.
+        let mut families = Some(BTreeSet::new());
         for rename in members.iter().filter_map(|index| renames.get(*index)) {
             if let Some(scope) = rename.scope.as_ref() {
                 ids.insert(scope.id.clone());
                 shape.method |= scope.method;
                 callable &= scope.callable;
                 shape.stubs.extend(stub_sibling(&scope.declaring));
+                let family = super::rename_calls::family(&scope.declaring)
+                    .filter(|family| !exported_across(state, &scope.declaring, family));
+                families = families.zip(family).map(|(mut known, family)| {
+                    known.insert(family);
+                    known
+                });
             }
             for (file, sites) in &rename.planned {
                 for (offset, _) in sites {
@@ -1432,24 +1634,312 @@ fn settle_symbols(state: &RepositoryState, renames: &mut [Rename]) {
             unreadable,
             ..NameNet::default()
         };
+        let mut sources: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut other_language = Vec::new();
         for occurrence in found {
             if explained.covers(&occurrence) {
                 continue;
             }
-            if occurrence.occurrence.context.is_code() {
+            if foreign(families.as_ref(), &occurrence) {
+                other_language.push(occurrence);
+                continue;
+            }
+            let source = sources
+                .entry(occurrence.file.clone())
+                .or_insert_with(|| read_source(state.root(), &occurrence.file));
+            let expanded = source.as_deref().is_some_and(|source| {
+                attribute_path(&occurrence.file, source, &occurrence.occurrence)
+            });
+            if occurrence.occurrence.context.is_code() || expanded {
                 net.unexplained.push(occurrence);
             } else {
                 net.text.push(occurrence);
             }
         }
         net.promote_doc_tests(state);
-        let listed = listing(state, &net, &name, &shape);
+        let listed = listing(state, &net, &other_language, &name, &shape);
+        let calls = if shape.method {
+            call_forms(state, &net)
+        } else {
+            0
+        };
         for index in members {
             if let Some(rename) = renames.get_mut(index) {
                 settle_one(rename, net.open_count(), &listed);
+                if rename.scope.as_ref().is_some_and(|scope| scope.method) {
+                    rename.call_sites = calls;
+                }
+                rename.dangling = dangling(state, rename, &net);
             }
         }
     }
+}
+
+/// A code occurrence in a file of another language than every renamed symbol's, when none of
+/// them can be called across languages (see [`exported_across`]). Text stays, since a string may
+/// name it.
+fn foreign(families: Option<&BTreeSet<&'static str>>, found: &RepoOccurrence) -> bool {
+    found.occurrence.context.is_code()
+        && families.is_some_and(|families| {
+            super::rename_calls::family(&found.file)
+                .is_some_and(|family| !families.is_empty() && !families.contains(family))
+        })
+}
+
+/// Whether a symbol declared in `path` may be called from another language: anything declared
+/// in C (every language has a C foreign-function interface), Solidity (its ABI is called from
+/// scripts) or SQL (called by name from any client), and anything in a file carrying a binding
+/// or export marker for another language.
+///
+/// The marker is looked for in the whole declaring file, so a `#[pymethods]` block or an
+/// `extern "C"` item anywhere in it counts: a missed marker would hide a caller, an extra one
+/// only lists occurrences a reviewer can dismiss.
+fn exported_across(state: &RepositoryState, path: &str, family: &str) -> bool {
+    let markers: &[&str] = match family {
+        "c" | "solidity" | "sql" => return true,
+        "rust" => &[
+            "no_mangle",
+            "export_name",
+            "extern \"C\"",
+            "extern \"C-unwind\"",
+            "extern \"system\"",
+            "extern fn",
+            "wasm_bindgen",
+            "pyfunction",
+            "pymethods",
+            "pyclass",
+            "pymodule",
+            "napi",
+            "uniffi",
+            "cxx::bridge",
+            "extendr",
+            "rustler",
+            "jni",
+            "Java_",
+            "flutter_rust_bridge",
+        ],
+        "go" => &["//export", "import \"C\""],
+        "jvm" => &[" native ", "external fun", "@JvmStatic", "@JvmName"],
+        "dotnet" => &[
+            "DllImport",
+            "LibraryImport",
+            "UnmanagedCallersOnly",
+            "ComVisible",
+        ],
+        _ => return false,
+    };
+    read_source(state.root(), path)
+        .is_none_or(|source| markers.iter().any(|marker| source.contains(marker)))
+}
+
+/// Keys of attribute arguments whose string is a function path a derive expands into a call:
+/// serde's, and the common validation, builder and CLI derives'.
+const PATH_KEYS: [&str; 16] = [
+    "default",
+    "with",
+    "serialize_with",
+    "deserialize_with",
+    "skip_serializing_if",
+    "getter",
+    "custom",
+    "function",
+    "validator",
+    "value_parser",
+    "parse_with",
+    "from_fn",
+    "try_from_fn",
+    "handler",
+    "callback",
+    "predicate",
+];
+
+/// Whether a string occurrence is a Rust path a derive or an attribute macro expands into code:
+/// the whole string is a path ending in the name, written inside an attribute, and either
+/// qualified (`"crate::a::Config::default_port"`) or the value of a key that takes a function
+/// (`#[serde(default = "default_port")]`). Renaming the item without it leaves the expansion
+/// calling a name that no longer exists. A `rename = "name"` or a doc string is text.
+fn attribute_path(path: &str, source: &str, occurrence: &Occurrence) -> bool {
+    if occurrence.context.is_code() || super::rename_calls::family(path) != Some("rust") {
+        return false;
+    }
+    let path_character =
+        |character: char| character.is_alphanumeric() || matches!(character, '_' | ':');
+    let head = &source[..occurrence.start];
+    let open = head.trim_end_matches(path_character);
+    let tail = &source[occurrence.end..];
+    if !open.ends_with('"') || !tail.starts_with('"') {
+        return false;
+    }
+    let qualified = head.len() > open.len();
+    let key = open[..open.len() - 1]
+        .trim_end()
+        .strip_suffix('=')
+        .map(|before| word_before(before, before.len()));
+    if !qualified && !key.is_some_and(|key| PATH_KEYS.contains(&key)) {
+        return false;
+    }
+    // Out through the brackets around the string: an unclosed `#[` is an attribute, an unclosed
+    // `{` or a `;` is a body.
+    let mut depth = 0_usize;
+    for (index, character) in open[..open.len() - 1].char_indices().rev() {
+        if open.len() - index > 4096 {
+            return false;
+        }
+        match character {
+            ']' | ')' | '}' => depth += 1,
+            '[' | '(' | '{' if depth > 0 => depth -= 1,
+            '[' => return open[..index].trim_end_matches('!').ends_with('#'),
+            '{' | ';' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The refusal for a rename that would leave a shorthand property of the symbol reading a name
+/// that no longer exists (see [`dangling`]).
+pub(super) fn left_dangling(rename: &Rename) -> Option<Value> {
+    let (file, line) = rename.dangling.first()?;
+    Some(json!({
+        "status": "BLOCKED",
+        "reason": format!(
+            "renaming `{}` would leave the shorthand property `{{ {} }}` at {file}:{line} reading \
+             a name that no longer exists; a shorthand property is both the object's key and a \
+             reference, and rename_symbol does not split it into `{}: {}`",
+            rename.old_name, rename.old_name, rename.old_name, rename.new_name
+        ),
+        "oldName": rename.old_name,
+        "newName": rename.new_name,
+        "shorthandProperties": rename
+            .dangling
+            .iter()
+            .map(|(file, line)| json!({"file": file, "line": line}))
+            .collect::<Vec<_>>(),
+        "uncertainReferences": rename.uncertain,
+        "uncertainCount": rename.uncertain_count,
+        "next": "nothing was planned. Write each shorthand property out as `name: name` first, \
+                 then rename again; the key is then a property name and stays.",
+    }))
+}
+
+/// For a JavaScript or TypeScript symbol bound at module level: unexplained shorthand properties
+/// of it (`module.exports = { name }`, `export default { name }`) outside every function of a
+/// file the rename binds the name in. Nothing there can shadow the binding, so each is the
+/// symbol, and renaming the declaration without it leaves the object reading a name that no
+/// longer exists.
+fn dangling(state: &RepositoryState, rename: &Rename, net: &NameNet) -> Vec<(String, u32)> {
+    let Some(scope) = rename.scope.as_ref() else {
+        return Vec::new();
+    };
+    if scope.method || !scope.module_level || !is_script(&scope.declaring) {
+        return Vec::new();
+    }
+    let bound = binding_files(rename, scope);
+    let mut files: BTreeMap<&str, Option<(String, String, Facts)>> = BTreeMap::new();
+    let mut found = Vec::new();
+    for occurrence in &net.unexplained {
+        if !bound.contains(&occurrence.file)
+            || !is_script(&occurrence.file)
+            || is_python(&occurrence.file)
+        {
+            continue;
+        }
+        let read = files.entry(occurrence.file.as_str()).or_insert_with(|| {
+            let source = read_source(state.root(), &occurrence.file)?;
+            let code = crate::lexical::code_only(&occurrence.file, &source);
+            let facts =
+                weavatrix_parse::extract_path(&occurrence.file, &source).unwrap_or_default();
+            Some((source, code, facts))
+        });
+        let Some((source, code, facts)) = read.as_ref() else {
+            continue;
+        };
+        let (start, end) = (occurrence.occurrence.start, occurrence.occurrence.end);
+        if shorthand_property(code, start, end)
+            && enclosing(&occurrence.file, source, facts, start).is_none()
+        {
+            found.push((occurrence.file.clone(), occurrence.occurrence.line));
+        }
+    }
+    found
+}
+
+/// `{ name }` or `{ a, name, b }` in an object literal, not a destructuring pattern.
+fn shorthand_property(code: &str, start: usize, end: usize) -> bool {
+    let head = code[..start].trim_end();
+    let tail = code[end..].trim_start();
+    if !(head.ends_with('{') || head.ends_with(','))
+        || !(tail.starts_with('}') || tail.starts_with(','))
+    {
+        return false;
+    }
+    let mut depth = 0_usize;
+    let mut open = None;
+    for (index, byte) in code.as_bytes()[..start].iter().enumerate().rev() {
+        match byte {
+            b'}' | b')' | b']' => depth += 1,
+            b'{' if depth == 0 => {
+                open = Some(index);
+                break;
+            }
+            b'{' | b'(' | b'[' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return false;
+    };
+    let before = code[..open].trim_end();
+    let pattern = ["const", "let", "var", "import", "export"]
+        .contains(&word_before(code, before.len()))
+        && !before.ends_with('=');
+    let close = open + block_close(&code[open..]);
+    let assigned = code[close..].trim_start().starts_with('=')
+        && !code[close..].trim_start().starts_with("==")
+        && !code[close..].trim_start().starts_with("=>");
+    let literal = before.ends_with(['=', '(', ',', ':', '[', '?'])
+        || before.ends_with("return")
+        || before.ends_with("default");
+    literal && !pattern && !assigned
+}
+
+/// The offset one past the brace closing the one `text` opens with.
+fn block_close(text: &str) -> usize {
+    let mut depth = 0_usize;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// How many unexplained code occurrences are written the way a method is called or named:
+/// `.name(..)`, `Type::name`, and — outside Rust, where `x.name` reads a field — `x.name`.
+fn call_forms(state: &RepositoryState, net: &NameNet) -> usize {
+    let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    let mut calls = 0;
+    for found in &net.unexplained {
+        let source = sources
+            .entry(found.file.as_str())
+            .or_insert_with(|| read_source(state.root(), &found.file));
+        let Some(source) = source.as_deref() else {
+            continue;
+        };
+        let shape = form(source, found.occurrence.start, found.occurrence.end);
+        let rust = super::rename_calls::family(&found.file) == Some("rust");
+        if matches!(shape, "METHOD_CALL" | "PATH") || (shape == "MEMBER" && !rust) {
+            calls += 1;
+        }
+    }
+    calls
 }
 
 /// What kind of symbols a group of renames with one old name is.
@@ -1639,8 +2129,8 @@ fn unproven_reason(form: &str) -> &'static str {
 /// One unexplained code occurrence as an uncertain reference, with its rank in the listing.
 ///
 /// For a method, a `.name(` call is the likeliest real call site and leads the list; for
-/// anything else a bare or path-qualified use does. A doc test and an occurrence in the declaring
-/// module's stub say so.
+/// anything else a bare or path-qualified use does. A doc test, a path in an attribute string a
+/// derive expands, and an occurrence in the declaring module's stub say so.
 fn open_entry(found: &RepoOccurrence, source: &str, name: &str, shape: &Shape) -> (u8, Value) {
     if super::name_net::is_doc_test(found) {
         return (0, super::name_net::doc_test_reference(found, name));
@@ -1652,7 +2142,14 @@ fn open_entry(found: &RepoOccurrence, source: &str, name: &str, shape: &Shape) -
         (true, "MEMBER") => 1,
         _ => 2,
     };
-    let (kind, reason) = if shape.stubs.contains(&found.file) {
+    // The only string occurrence the net holds as code (see `attribute_path`).
+    let (kind, reason) = if occurrence.context == crate::lexical::Context::StringText {
+        (
+            "ATTRIBUTE_PATH",
+            "a path in an attribute's string (`#[serde(default = \"...\")]`) that a derive expands \
+             into a call of the old name; this plan does not edit it",
+        )
+    } else if shape.stubs.contains(&found.file) {
         (
             "STUB_OCCURRENCE",
             "the declaring module's type stub spells the old name; a type checker reads the stub \
@@ -1677,13 +2174,35 @@ fn open_entry(found: &RepoOccurrence, source: &str, name: &str, shape: &Shape) -
 
 /// The entries of one net, each kind most relevant first, deduplicated and capped.
 ///
-/// Open code occurrences (doc tests included) and files nobody could read keep a plan
-/// `PARTIAL`; string and comment text that spells the name is listed apart, because it is no
-/// use of the symbol.
-fn listing(state: &RepositoryState, net: &NameNet, name: &str, shape: &Shape) -> Listing {
+/// Open code occurrences (doc tests and attribute paths included) and files nobody could read
+/// keep a plan `PARTIAL`. String and comment text that spells the name is listed apart, because
+/// it is no use of the symbol, and so is code in another language that cannot call the symbol
+/// (`other_language`), after the text.
+fn listing(
+    state: &RepositoryState,
+    net: &NameNet,
+    other_language: &[RepoOccurrence],
+    name: &str,
+    shape: &Shape,
+) -> Listing {
     let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
     let mut open: Vec<(u8, String, u32, Value)> = Vec::new();
     let mut text: Vec<(u8, String, u32, Value)> = Vec::new();
+    for found in other_language {
+        text.push((
+            1,
+            found.file.clone(),
+            found.occurrence.line,
+            json!({
+                "file": found.file,
+                "line": found.occurrence.line,
+                "kind": "OTHER_LANGUAGE_OCCURRENCE",
+                "context": found.occurrence.context.as_str(),
+                "reason": "code in another language, which cannot call the symbol: nothing \
+                           exports it across languages",
+            }),
+        ));
+    }
     for (found, code) in net
         .unexplained
         .iter()

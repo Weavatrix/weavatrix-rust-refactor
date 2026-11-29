@@ -17,16 +17,23 @@
 //! no edge proves: the Rust resolver binds `self.name()` to the file's one method of that name
 //! whatever `impl` the call is in, and the Python resolver looks a member up by name alone. So a
 //! member of a type is renamed only on `self` / `this` / `cls` inside one of that type's
-//! methods; every other member call is listed, never edited.
+//! methods, or when the method's name alone proves the call (see below); every other member call
+//! is listed, never edited.
 //!
 //! Completeness follows the evidence. Every indexed file is read for the old name; a code
 //! occurrence no proof explains — a call inside a macro body nobody can parse, a method call
 //! the graph has no edge for, a consumer in a project root the graph could not link, a
-//! `require` destructuring, a Rust doc test, the declaring module's `.pyi` stub — is an
-//! uncertain reference and keeps the plan `PARTIAL`. The plan is `COMPLETE` only when that net
-//! is clear and every planned site is backed by a graph edge or a parser; a `COMPLETE` plan
-//! lists no uncertain reference. Strings and comments that merely spell the old name are no use
-//! of the symbol: they are reported in `textOccurrences`, never edited.
+//! `require` destructuring, a Rust doc test, the declaring module's `.pyi` stub, a path written
+//! in a Rust attribute's string (`#[serde(default = "crate::a::name")]`, code a derive expands)
+//! — is an uncertain reference and keeps the plan `PARTIAL`. The plan is `COMPLETE` only when
+//! that net is clear and every planned site is backed by a graph edge or a parser; a `COMPLETE`
+//! plan lists no uncertain reference. Strings and comments that merely spell the old name are no
+//! use of the symbol: they are reported in `textOccurrences`, never edited. So is code in a file
+//! of another language than the symbol's when nothing exports the symbol across languages
+//! (`OTHER_LANGUAGE_OCCURRENCE`); a C, Solidity or SQL symbol, or a Rust one in a file with an
+//! FFI or binding marker (`#[no_mangle]`, `extern "C"`, `#[pyfunction]`, `#[wasm_bindgen]`,
+//! ...), keeps such occurrences open, since a C caller, a contract client or a Python import
+//! does call across.
 //!
 //! Each edit names what placed it. `RESOLVED`: a graph edge whose resolver bound that reference
 //! (the referencing file's scope or an exact imported-name binding for a bare name, a self-method
@@ -35,8 +42,17 @@
 //! whose receiver is the owning type. `LEXICAL_EXACT`: only the spelling places it — an edge
 //! that matched the name "through an import of the defining module", a member reached through a
 //! module alias, an edge with no position of its own, a route literal found on its endpoint's
-//! line. Such a site is renamed but keeps the plan `PARTIAL`. No language server runs here, so
-//! no edit claims `EXACT_LSP`.
+//! line, a method call proven by the method's name alone. Such a site is renamed but keeps the
+//! plan `PARTIAL`. No language server runs here, so no edit claims `EXACT_LSP`.
+//!
+//! A method is named through its type or called on a value. A Rust path through the owning type —
+//! `Type::name`, `Self::name`, `<Type>::name`, an alias or re-export of the type — is resolved
+//! like any other path (see `rename_paths::methods`) and is `EXTRACTED`; a `.name(..)` call is
+//! renamed, with `LEXICAL_EXACT` provenance, only when nothing else the language could dispatch
+//! it to carries the name (see [`super::rename_calls`]). When call sites stay unproven, renaming
+//! the declaration alone would leave them calling a name that no longer exists, so the rename is
+//! `BLOCKED` with the sites listed instead of planned. A Rust module is `NOT_SUPPORTED`: its
+//! name is also its file's name and every path's first segment.
 //!
 //! A route or a label that is not an identifier is rewritten as text. Every other spelling of
 //! that text — code, a string, a comment — is listed and keeps the plan `PARTIAL`, and a route
@@ -188,18 +204,23 @@ pub(super) enum Role {
     /// A name in an import or re-export from the declaring module; `binds` when it brings the
     /// name into the file's scope unaliased.
     Import { binds: bool },
-    /// A Rust path that resolves to the declaring module: qualified, so nothing captures it.
+    /// A Rust path that resolves to the declaring module, or to a method's own type: qualified,
+    /// so nothing captures it.
     Path,
+    /// A `.name(..)` call of a method no other symbol of its language could answer to (see
+    /// [`super::rename_calls`]): proven by the name, not by a resolution.
+    MethodCall,
 }
 
 impl Role {
     /// The stronger of two proofs of the same site.
     fn strongest(self, other: Self) -> Self {
         let rank = |role: Self| match role {
-            Self::Declaration => 3,
-            Self::Import { binds: true } => 2,
-            Self::Import { binds: false } | Self::Path => 1,
-            Self::Reference => 0,
+            Self::Declaration => 4,
+            Self::Import { binds: true } => 3,
+            Self::Import { binds: false } | Self::Path => 2,
+            Self::Reference => 1,
+            Self::MethodCall => 0,
         };
         if rank(other) > rank(self) {
             other
@@ -213,6 +234,8 @@ impl Role {
 pub(super) struct Scope {
     pub id: String,
     pub declaring: String,
+    /// The declaration's 1-based line, as the graph reports it.
+    pub line: u32,
     /// The enclosing declaration's name, as the parser reports it.
     pub owner: Option<String>,
     /// Declared directly in a module, so it is bound in its file's scope.
@@ -267,6 +290,18 @@ pub(super) struct Rename {
     pub explained: BTreeSet<(String, usize)>,
     /// `None` for a route or literal rewrite, which has no scope to check.
     pub scope: Option<Scope>,
+    /// Sites proven by the method's name alone (a call no other symbol could answer to): their
+    /// edits are `LEXICAL_EXACT`, each is listed in `unbacked`, and the plan warns
+    /// `METHOD_CALLS_MATCHED_BY_UNIQUE_NAME`.
+    pub lexical: BTreeSet<(String, Site)>,
+    /// For a method: why its `.name(..)` calls were not attributed to it by the name.
+    pub call_proof: Option<&'static str>,
+    /// For a method: how many unexplained occurrences are written as calls or paths, each a
+    /// caller the plan would leave calling the old name. Set by the repository net.
+    pub call_sites: usize,
+    /// Shorthand properties (`{ name }`) of a script symbol the plan would leave reading a name
+    /// that no longer exists, by file and line. Set by the repository net.
+    pub dangling: Vec<(String, u32)>,
 }
 
 impl Rename {
@@ -421,6 +456,10 @@ fn placed(
         completeness: Completeness::Partial,
         explained: BTreeSet::new(),
         scope: None,
+        lexical: BTreeSet::new(),
+        call_proof: None,
+        call_sites: 0,
+        dangling: Vec::new(),
     })
 }
 
@@ -533,6 +572,9 @@ pub(super) fn sites(
         return Err(super::not_found(state.graph(), symbol));
     };
     let file = file.replace('\\', "/");
+    if node.kind == NodeKind::Module && super::rename_calls::family(&file) == Some("rust") {
+        return Err(module_refusal(node.id.as_str(), &old_name));
+    }
     if rename_checks::reserved(&file, new_name) {
         return Err(json!({
             "status": "INVALID_NEW_NAME",
@@ -549,6 +591,25 @@ pub(super) fn sites(
         column: span.start.column,
     };
     symbol_sites(state, target, old_name, new_name)
+}
+
+/// The refusal for a Rust module: its name is its file's name (`x.rs`, `x/mod.rs`) and the first
+/// segment of every `x::item` path, and this backend moves no file and resolves no path through
+/// a module it renames. Renaming the `mod x;` line and its `use` leaves alone leaves a crate that
+/// cannot find the module.
+fn module_refusal(id: &str, name: &str) -> Value {
+    json!({
+        "status": "NOT_SUPPORTED",
+        "symbol": id,
+        "reason": format!(
+            "`{name}` is a Rust module: renaming it means moving its file ({name}.rs or \
+             {name}/mod.rs) and rewriting every `{name}::` path, which rename_symbol does not do; \
+             nothing was planned"
+        ),
+        "next": "move the module's file with git and rewrite its `mod` line and paths by hand, \
+                 then rebuild the graph. A module declared inline (`mod x { .. }`) is refused \
+                 the same way, because its paths are not resolved either.",
+    })
 }
 
 /// The declaration a rename starts from.
@@ -604,8 +665,19 @@ fn symbol_sites(
         owned: method || !module_level,
     };
     let mut proven = prove_by_edges(state, &claiming, &occurrences, &claims);
+    let mut call_proof = None;
     let binds = if method {
-        Binds::default()
+        let target = super::rename_calls::Method {
+            id: &id,
+            file: &file,
+            name: &old_name,
+        };
+        let calls = super::rename_calls::prove(state, &target, &occurrences, &mut proven);
+        call_proof = calls.unproven;
+        Binds {
+            other: calls.other,
+            ..Binds::default()
+        }
     } else {
         let proving = Proving {
             file: &file,
@@ -633,6 +705,7 @@ fn symbol_sites(
         scope: Some(Scope {
             id,
             declaring: file,
+            line,
             owner,
             module_level,
             method,
@@ -641,6 +714,10 @@ fn symbol_sites(
             explicit: binds.explicit,
             globbed: binds.globbed,
         }),
+        lexical: BTreeSet::new(),
+        call_proof,
+        call_sites: 0,
+        dangling: Vec::new(),
     };
     proven.settle_into(&occurrences, &mut found);
     if found.edits() == 0 {
@@ -730,14 +807,14 @@ struct Binds {
 /// The sites one rename proved, by file and byte offset: the strongest role and the strongest
 /// provenance any proof gave each.
 #[derive(Default)]
-struct Proven {
+pub(super) struct Proven {
     roles: BTreeMap<String, BTreeMap<usize, Role>>,
     proofs: BTreeMap<String, BTreeMap<usize, Provenance>>,
 }
 
 impl Proven {
     /// Records one proven site, keeping the stronger proof when two prove the same offset.
-    fn add(&mut self, path: String, offset: usize, role: Role, provenance: Provenance) {
+    pub(super) fn add(&mut self, path: String, offset: usize, role: Role, provenance: Provenance) {
         let entry = self
             .roles
             .entry(path.clone())
@@ -755,12 +832,22 @@ impl Proven {
     }
 
     /// Drops a reference proof (never a declaration or an import) from the plan.
-    fn drop_reference(&mut self, path: &str, offset: usize) {
+    pub(super) fn drop_reference(&mut self, path: &str, offset: usize) {
         if let Some(sites) = self.roles.get_mut(path)
             && sites.get(&offset) == Some(&Role::Reference)
         {
             sites.remove(&offset);
         }
+    }
+
+    /// The offset of the symbol's own declaration in `path`, once it is recorded.
+    pub(super) fn declaration(&self, path: &str) -> Option<usize> {
+        self.roles.get(path).and_then(|sites| {
+            sites
+                .iter()
+                .find(|(_, role)| **role == Role::Declaration)
+                .map(|(offset, _)| *offset)
+        })
     }
 
     /// What placed the site; a site no proof recorded is a text match, never more.
@@ -788,22 +875,43 @@ impl Proven {
                     continue;
                 };
                 let provenance = self.provenance(path, *offset);
+                // A call only the method's name proves (see `rename_calls`).
+                let by_name = roles.get(offset) == Some(&Role::MethodCall);
+                if by_name {
+                    found.lexical.insert((path.clone(), site));
+                }
                 if !provenance.is_backed() {
                     let context = code
                         .get(path)
                         .and_then(|found| found.iter().find(|at| at.start == *offset))
                         .map_or("CODE", |at| at.context.as_str());
+                    let (kind, reason) = if by_name {
+                        (
+                            "METHOD_CALL_MATCHED_BY_NAME",
+                            format!(
+                                "a `.{}(..)` call renamed because no other method, standard name \
+                                 or dependency carries that name; no resolver proves its \
+                                 receiver's type",
+                                found.old_name
+                            ),
+                        )
+                    } else {
+                        (
+                            "NAME_MATCHED_SITE",
+                            format!(
+                                "renamed on a graph edge that only matched the name `{}` (no \
+                                 binding resolved it, or the edge carries no position of its \
+                                 own); no scope or import proves this site names the symbol",
+                                found.old_name
+                            ),
+                        )
+                    };
                     found.unbacked.push(json!({
                         "file": path,
                         "line": site.line,
                         "context": context,
-                        "kind": "NAME_MATCHED_SITE",
-                        "reason": format!(
-                            "renamed on a graph edge that only matched the name `{}` (no binding \
-                             resolved it, or the edge carries no position of its own); no scope \
-                             or import proves this site names the symbol",
-                            found.old_name
-                        ),
+                        "kind": kind,
+                        "reason": reason,
                     }));
                 }
                 sites.push(site);
@@ -852,6 +960,25 @@ fn prove_by_scope(
         binds.explicit.insert((file.to_owned(), Vec::new()));
     }
     let imported = rename_checks::import_sites(state, file, name, sources);
+    // `ns.name` of an `import * as ns` of the declaring module, the namespace never rebound in
+    // its file: the import statement and the syntax prove it.
+    for (path, namespace) in &imported.namespaces {
+        let Some(source) = sources.get(path) else {
+            continue;
+        };
+        for offset in rename_checks::namespace_members(path, source, namespace, name) {
+            proven.add(path.clone(), offset, Role::Path, parsed);
+        }
+    }
+    for (path, namespace) in &imported.shadowed {
+        let Some(source) = sources.get(path) else {
+            continue;
+        };
+        for offset in rename_checks::namespace_members(path, source, namespace, name) {
+            proven.drop_reference(path, offset);
+            binds.other.insert((path.clone(), offset));
+        }
+    }
     for (path, offset, bound) in imported.sites {
         if bound {
             binds.explicit.insert((path.clone(), Vec::new()));
@@ -919,7 +1046,7 @@ fn prove_by_scope(
 }
 
 /// Code occurrences of a name by file, and the text of each file that has one.
-type Occurrences = (BTreeMap<String, Vec<Occurrence>>, BTreeMap<String, String>);
+pub(super) type Occurrences = (BTreeMap<String, Vec<Occurrence>>, BTreeMap<String, String>);
 
 /// Every code occurrence of `name` in every indexed file, and the text of each file that has one.
 fn code_occurrences(state: &RepositoryState, name: &str) -> Occurrences {
@@ -1067,6 +1194,20 @@ pub(super) fn conflict_answer(conflicts: &[Value]) -> Value {
     })
 }
 
+/// A rename's `warnings`: `GRAPH_PROVEN_SITES_ONLY` unless it is `COMPLETE`, and
+/// `METHOD_CALLS_MATCHED_BY_UNIQUE_NAME` when some call is renamed by the method's name alone
+/// (such a site is `LEXICAL_EXACT`, so that plan is `PARTIAL` too).
+pub(super) fn warnings(completeness: Completeness, by_name: bool) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if !completeness.is_complete() {
+        warnings.push("GRAPH_PROVEN_SITES_ONLY");
+    }
+    if by_name {
+        warnings.push("METHOD_CALLS_MATCHED_BY_UNIQUE_NAME");
+    }
+    warnings
+}
+
 pub(super) fn rename_symbol(
     state: &RepositoryState,
     tokens: &crate::token::TokenStore,
@@ -1100,6 +1241,11 @@ pub(super) fn rename_symbol(
     let Some(found) = renames.first() else {
         return json!({"status": "NO_EDITS", "reason": "nothing was resolved to rename"});
     };
+    if let Some(refusal) = super::rename_calls::left_calls(state, found, &renames)
+        .or_else(|| rename_checks::left_dangling(found))
+    {
+        return refusal;
+    }
     let mut answer = json!({
         "status": "PLANNED",
         "completeness": found.completeness.as_str(),
@@ -1112,17 +1258,14 @@ pub(super) fn rename_symbol(
         "uncertainCount": found.uncertain_count,
         "textOccurrences": found.text,
         "textOccurrenceCount": found.text_count,
-        "warnings": if found.completeness.is_complete() {
-            Vec::new()
-        } else {
-            vec!["GRAPH_PROVEN_SITES_ONLY"]
-        },
+        "warnings": warnings(found.completeness, !found.lexical.is_empty()),
         "next": "call rename_symbol again with the identical symbol and new_name, \
                  mode=\"apply\", and this confirm_token. Every uncertainReference is a site this \
                  plan does not prove: an occurrence of the old name it does not edit, or a \
                  renamed site only the spelling places; review them yourself before relying on \
                  a PARTIAL rename. textOccurrences are strings and comments that spell the old \
-                 name; they are not edited and do not make the plan PARTIAL.",
+                 name, and code in another language that cannot call the symbol; they are not \
+                 edited and do not make the plan PARTIAL.",
     });
     // The plan is previewed here rather than by a second call, and the confirmation rides in
     // this answer. The agent then applies with the token alone — it never has to echo back the

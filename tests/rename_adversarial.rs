@@ -471,29 +471,20 @@ fn a_batch_method_rename_leaves_the_same_named_module_alone() {
             "use crate::edits;\n\npub struct Rename {\n    pub n: usize,\n}\n\nimpl Rename {\n    pub fn edits(&self) -> usize {\n        self.n + edits::count()\n    }\n}\n\npub fn total(all: &[Rename]) -> usize {\n    all.iter().map(|r| r.edits()).sum::<usize>()\n}\n",
         ),
     ];
-    let (_, answer) = run(
+    // No other function, method or field is named `edits` (a module is never called with a dot),
+    // so `r.edits()` is the method's call and is renamed with it; the module's paths are not.
+    let (root, answer) = run(
         "batch-method",
         &files,
         &[("edits", "src/plan.rs", None, "edit_count")],
         true,
-        false,
+        true,
     );
     assert_eq!(status(&answer), "PREVIEW_OK", "{answer:?}");
-    assert_eq!(completeness(&answer), "PARTIAL", "{answer:?}");
-    let plan = format!("{:?}", answer.get("plan"));
-    assert_eq!(plan.matches("edit_count").count(), 1, "{plan}");
-    let first = answer
-        .get("uncertainReferences")
-        .and_then(Value::as_array)
-        .and_then(|entries| entries.first().cloned())
-        .unwrap_or(Value::Null);
+    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
     assert_eq!(
-        (
-            first.get("line").and_then(Value::as_u64),
-            first.get("form").and_then(Value::as_str)
-        ),
-        (Some(14), Some("METHOD_CALL")),
-        "{answer:?}"
+        read(&root, "src/plan.rs"),
+        "use crate::edits;\n\npub struct Rename {\n    pub n: usize,\n}\n\nimpl Rename {\n    pub fn edit_count(&self) -> usize {\n        self.n + edits::count()\n    }\n}\n\npub fn total(all: &[Rename]) -> usize {\n    all.iter().map(|r| r.edit_count()).sum::<usize>()\n}\n"
     );
     let (_, bare) = run(
         "batch-method-bare",

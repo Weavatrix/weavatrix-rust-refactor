@@ -21,6 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use syn::spanned::Spanned;
 use weavatrix_rust::{NodeKind, RepositoryState};
 
+mod methods;
+
+pub(super) use methods::{MethodWanted, Shape, method_sites, owner_of_method};
+
 /// A Rust crate, named by its root (`<prefix>src/`, or a single-file target), and a module in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModulePath {
@@ -92,6 +96,13 @@ struct Parsed {
     variants: BTreeSet<usize>,
     /// What function bodies bind.
     locals: Locals,
+    /// Module-level `impl` blocks, which hold associated functions and methods.
+    impls: Vec<methods::ImplBlock>,
+    /// Module-level `trait` blocks, by byte range.
+    traits: Vec<(usize, usize)>,
+    /// Module-level `type X = ...;` items: the alias's offset and name, and every identifier its
+    /// target names.
+    aliases: Vec<(usize, String, Vec<String>)>,
 }
 
 /// One module-level item.
@@ -350,6 +361,15 @@ fn parse_all<'a>(
     sources: &'a BTreeMap<String, String>,
     files: &BTreeSet<String>,
 ) -> Vec<RustFile<'a>> {
+    parse_with(sources, files, &BTreeMap::new())
+}
+
+/// [`parse_all`], reusing the code-only texts in `codes` rather than blanking those files again.
+fn parse_with<'a>(
+    sources: &'a BTreeMap<String, String>,
+    files: &BTreeSet<String>,
+    codes: &BTreeMap<String, String>,
+) -> Vec<RustFile<'a>> {
     let mut parsed = Vec::new();
     for (path, source) in sources {
         if !is_rust(path) {
@@ -368,7 +388,10 @@ fn parse_all<'a>(
             source,
             module,
             parsed: file,
-            code: crate::lexical::code_only(path, source),
+            code: codes
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| crate::lexical::code_only(path, source)),
         });
     }
     parsed
@@ -1328,6 +1351,7 @@ fn collect(items: &[syn::Item], inside: &[String], parsed: &mut Parsed) {
                             .map(|variant| variant.ident.span().byte_range().start),
                     );
                 }
+                methods::note_item(other, parsed);
                 if let Some((ident, values, types)) = item_ident(other) {
                     parsed.items.push(Declared {
                         offset: ident.span().byte_range().start,
