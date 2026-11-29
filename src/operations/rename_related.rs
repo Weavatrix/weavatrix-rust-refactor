@@ -265,8 +265,15 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
     }
     match dry_run {
         Ok(report) => {
+            let capacity = super::apply::capacity_outlook(root, &tree, &envelope);
+            if let Some(refusal) = capacity
+                .as_ref()
+                .and_then(|outlook| outlook.refusal("PREVIEW_BLOCKED"))
+            {
+                return refusal;
+            }
             let token = tokens.issue(&envelope, root);
-            json!({
+            let mut answer = json!({
                 "status": "PREVIEW_OK",
                 "completeness": batch.completeness.as_str(),
                 "backend": "graph+lexical",
@@ -286,7 +293,9 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
                 "expiresAt": token.expires_at,
                 "next": "call again with the identical renames, mode=\"apply\", and this \
                          confirm_token. The token is single-use and bound to this exact plan.",
-            })
+            });
+            super::apply::record_eviction(&mut answer, capacity.as_ref());
+            answer
         }
         Err(error) => json!({
             "status": "PREVIEW_BLOCKED",

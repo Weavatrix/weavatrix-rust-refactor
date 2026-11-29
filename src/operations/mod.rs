@@ -8,6 +8,7 @@
 //! `BLOCKED`. Neither answer is a missing tool.
 
 mod apply;
+mod apply_capacity;
 mod apply_eol;
 mod apply_failure;
 mod apply_ledger;
