@@ -722,6 +722,101 @@ fn a_rust_abi_and_every_qualifier_before_fn_belong_to_the_declaration() {
     );
 }
 
+#[test]
+fn a_line_above_joins_a_declaration_only_when_it_can_belong_to_nothing_else() {
+    // Each case starts at `at`, the way the parser's span does; `want` is where the range
+    // starts once the lines above are weighed.
+    for (path, source, at, want) in [
+        // Rust qualifiers above `fn`, across a blank line too.
+        (
+            "src/a.rs",
+            "pub(crate) unsafe\nfn gone() {}\n",
+            "fn gone",
+            "pub(crate) unsafe",
+        ),
+        ("src/a.rs", "pub\n\nfn gone() {}\n", "fn gone", "pub"),
+        // What ends the item above never does.
+        (
+            "src/a.rs",
+            "fn keep() {}\nfn gone() {}\n",
+            "fn gone",
+            "fn gone",
+        ),
+        (
+            "src/a.rs",
+            "const K: u8 = 1;\nfn gone() {}\n",
+            "fn gone",
+            "fn gone",
+        ),
+        (
+            "src/a.rs",
+            "#[inline]\nfn gone() {}\n",
+            "fn gone",
+            "fn gone",
+        ),
+        // GNU-style C: a return type alone at the margin above a name at the margin.
+        (
+            "src/a.c",
+            "static char *\ncompute(void)\n{\n}\n",
+            "compute",
+            "static char *",
+        ),
+        (
+            "src/a.c",
+            "int\n*compute(void)\n{\n}\n",
+            "compute",
+            "int\n*compute",
+        ),
+        // An access specifier, a statement, a type before the name on its own line, an indented
+        // line or a comment are not a return type.
+        (
+            "src/a.cpp",
+            "class A {\npublic:\nA();\n};\n",
+            "A();",
+            "A();",
+        ),
+        (
+            "src/a.c",
+            "int x;\ncompute(void)\n{\n}\n",
+            "compute",
+            "compute",
+        ),
+        (
+            "src/a.c",
+            "FOO_DECLARE\nint compute(void);\n",
+            "compute",
+            "int compute",
+        ),
+        (
+            "src/a.c",
+            "  int\ncompute(void)\n{\n}\n",
+            "compute",
+            "compute",
+        ),
+        (
+            "src/a.c",
+            "/* int */\ncompute(void)\n{\n}\n",
+            "compute",
+            "compute",
+        ),
+        // A template header goes with what it templates, at any indentation.
+        (
+            "src/a.hpp",
+            "struct S {\n  template <typename T, typename U = std::vector<T>>\n  void put(T value);\n};\n",
+            "put",
+            "template <typename T",
+        ),
+    ] {
+        let start = source.find(at).expect("start");
+        let range = super::range_from(source, path, start).expect("a range");
+        assert!(
+            source[range.start..].starts_with(want),
+            "{source:?} from {at:?}: starts at {:?}",
+            &source[range.start..]
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Literals the tokenizer misreads
 // ---------------------------------------------------------------------------------------------

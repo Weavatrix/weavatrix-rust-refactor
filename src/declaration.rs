@@ -50,8 +50,9 @@ pub struct DeclarationRange {
     pub start: usize,
     /// One past the last byte: the closing brace, or the terminating `;` (an initializer's
     /// `;` after its braces too). Where a line break ends a statement, the last token before
-    /// it; a list member's `,`. For a Python block, one past the newline that ends its last body
-    /// line.
+    /// it; a list member's `,`; the last token before the bracket that closes the scope around a
+    /// one-line container's last member (`class A { x = 1 }`). For a Python block, one past the
+    /// newline that ends its last body line.
     pub end: usize,
     /// Whether the end was matched to a body, or is only the signature line.
     ///
@@ -88,29 +89,51 @@ pub fn body_lines(source: &str, path: &str, name: &str, line: u32) -> (u32, u32)
 /// `line` — `pub fn` above, `j()` on the graph's line — and no other one's does. Otherwise the
 /// range starts at the code on `line` that names it, or nowhere: a `const fn new` the parser
 /// does not record under its name is never measured as the `fn new` of another `impl`.
+///
+/// A proven range never ends before the name it was measured for. A parser declaration whose
+/// name span holds a `,` outside every bracket, or that measures to an end before its own name,
+/// is not one declaration: an enum body `ALPHA, BETA, GAMMA` recorded once, as `GAMMA` on
+/// `ALPHA`'s line. Measuring from its start measures `ALPHA`, or all three, so it is never
+/// taken; neither is the code on `line` when what starts there ends before the name.
 #[must_use]
 pub fn locate(source: &str, path: &str, name: &str, line: u32) -> Option<DeclarationRange> {
     let language = language_of(path);
     let lexed = language.map(|language| lexed(source, language));
-    let measure_at = |start: usize| measure(source, language, lexed.as_ref(), start);
+    // The declaration measured from `start`, unless its proven end falls short of `name_end`.
+    let measure_to = |start: usize, name_end: usize| {
+        let measured = measure(source, language, lexed.as_ref(), start);
+        (!measured.range.end_proven || measured.range.end >= name_end).then_some(measured)
+    };
     let declarations = weavatrix_parse::extract_path(path, source)
         .map(|facts| facts.declarations)
         .unwrap_or_default();
-    let named = declarations
-        .iter()
-        .filter(|candidate| candidate.name == name);
-    if let Some(on_line) = named.clone().find(|candidate| candidate.span.line == line) {
-        return Some(measure_at(on_line.span.start).range);
+    let named = declarations.iter().filter(|candidate| {
+        candidate.name == name
+            && lexed.as_ref().is_none_or(|lexed| {
+                !names_a_list(
+                    source,
+                    &lexed.tokens,
+                    candidate.span.start,
+                    candidate.span.end,
+                )
+            })
+    });
+    if let Some(on_line) = named
+        .clone()
+        .filter(|candidate| candidate.span.line == line)
+        .find_map(|candidate| measure_to(candidate.span.start, candidate.span.end))
+    {
+        return Some(on_line.range);
     }
     let mut reaching = named
-        .map(|candidate| measure_at(candidate.span.start))
+        .filter_map(|candidate| measure_to(candidate.span.start, candidate.span.end))
         .filter(|measured| measured.reaches(source, line));
     if let (Some(only), None) = (reaching.next(), reaching.next()) {
         return Some(only.range);
     }
     let tokens = lexed.as_ref().map(|lexed| lexed.tokens.as_slice());
-    let start = line_names(source, language.zip(tokens), line, name)?;
-    Some(measure_at(start).range)
+    let (start, name_end) = line_names(source, language.zip(tokens), line, name)?;
+    measure_to(start, name_end).map(|measured| measured.range)
 }
 
 /// The range of the declaration that begins at byte `start`, which the caller located itself,
@@ -344,6 +367,25 @@ fn declaration_floor(source: &str, start: usize) -> usize {
         .map_or(start, |rest| start + rest.find('\n').unwrap_or(rest.len()))
 }
 
+/// Whether the parser's span `start..end` — a declaration's modifiers and name — holds a `,`
+/// outside every bracket, so it spans a list of members rather than one declaration.
+fn names_a_list(source: &str, tokens: &[Token], start: usize, end: usize) -> bool {
+    let first = tokens.partition_point(|token| token.end <= start);
+    let mut depth = 0_u32;
+    for token in tokens[first..].iter().take_while(|token| token.start < end) {
+        if token.kind != TokenKind::Punctuation {
+            continue;
+        }
+        match token.text(source) {
+            "(" | "[" | "{" | "<" => depth += 1,
+            ")" | "]" | "}" | ">" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Where the declaration named `name` on `line` starts, when the parser recorded none there.
 ///
 /// The code that names it starts after whatever ends the statement before it on that line (`;`,
@@ -351,12 +393,14 @@ fn declaration_floor(source: &str, start: usize) -> usize {
 /// measuring `gone` from the line start would measure `keep`. Indentation is never part of it,
 /// and neither is a Rust attribute in front of it, which is attached trivia. A language without
 /// a tokenizer starts at the first code of the line that holds the word.
+///
+/// Returns the start and the end of the name, which a proven range must reach.
 fn line_names(
     source: &str,
     lexed: Option<(Language, &[Token])>,
     line: u32,
     name: &str,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     let offset = fallback_start(source, line)?;
     let row = source[offset..].split('\n').next().unwrap_or("");
     if let Some((language, tokens)) = lexed
@@ -364,9 +408,13 @@ fn line_names(
             token.line == line && token.kind == TokenKind::Identifier && token.text(source) == name
         })
     {
-        return Some(statement_start(source, tokens, language, index));
+        return Some((
+            statement_start(source, tokens, language, index),
+            tokens[index].end,
+        ));
     }
-    contains_word(row, name).then(|| offset + (row.len() - row.trim_start().len()))
+    let start = offset + (row.len() - row.trim_start().len());
+    contains_word(row, name).then_some((start, start))
 }
 
 /// The first token of the statement on the line of token `index`, which names the declaration.
@@ -552,8 +600,12 @@ fn skip_raw_string(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, q
 /// ends at a `;` outside every bracket. An initializer's braces (`= { a: 1 }`, Rust's
 /// `= Foo { a: 1 }`) are its body, and the `;` after them still ends it. Where a line break can
 /// end a statement it ends a declaration that has no body ([`statement`]), and a `,` ends a list
-/// member (`A = 1,`). Returns `None` when nothing ends it — a file that ends mid-declaration — so
-/// the caller knows the end is unproven rather than being handed a plausible guess.
+/// member (`A = 1,`, an enum constant `ALPHA,`). An arrow function's body completes its
+/// initializer: no line after it continues the expression. A closing bracket that no bracket of
+/// the declaration opened closes the
+/// scope around it, so the declaration ends before it. Returns `None` when nothing ends it — a
+/// file that ends mid-declaration — so the caller knows the end is unproven rather than being
+/// handed a plausible guess.
 fn declaration_bounds(
     source: &str,
     tokens: &[Token],
@@ -589,9 +641,18 @@ struct Matcher<'a> {
     initializer: Initializer,
     /// A list member, which a `,` ends.
     member: bool,
+    /// A type alias, whose `=` leads a type rather than an expression.
+    type_alias: bool,
     grouping: u32,
     angle: u32,
     type_literal: u32,
+    /// Open `?` of conditional expressions in an initializer, outside every bracket.
+    ternary: u32,
+    /// The `:` that last closed one of them: a `{` right after it is an object, not a type.
+    ternary_colon: Option<usize>,
+    /// The body is an arrow function's (`= () => { ... }`): once it closes, nothing on the next
+    /// line continues the initializer, since an arrow function is never an operand.
+    arrow_body: bool,
     depth: u32,
     open: Option<usize>,
     close: Option<usize>,
@@ -616,10 +677,18 @@ impl<'a> Matcher<'a> {
             } else {
                 Initializer::Never
             },
-            member: line_breaks && statement::member_led(source, tokens, first),
+            member: if line_breaks {
+                statement::member_led(source, tokens, first)
+            } else {
+                statement::bare_member(source, tokens, first)
+            },
+            type_alias: line_breaks && statement::type_alias(source, tokens, first),
             grouping: 0,
             angle: 0,
             type_literal: 0,
+            ternary: 0,
+            ternary_colon: None,
+            arrow_body: false,
             depth: 0,
             open: None,
             close: None,
@@ -635,6 +704,29 @@ impl<'a> Matcher<'a> {
 
     fn assigned(&self) -> bool {
         self.initializer == Initializer::Assigned
+    }
+
+    /// Whether the code being matched is an expression: an initializer after `=`, which a type
+    /// alias's `=` does not begin, and which an arrow function's closed body completes.
+    fn expression(&self) -> bool {
+        self.assigned() && !self.type_alias && !(self.arrow_body && self.close.is_some())
+    }
+
+    /// Whether `prior`, the code token before a body's `{`, is the `>` of an arrow `=>`.
+    fn after_arrow(&self, prior: Option<&Token>) -> bool {
+        self.typed()
+            && prior.is_some_and(|prior| {
+                let at = self
+                    .tokens
+                    .partition_point(|token| token.start < prior.start);
+                prior.text(self.source) == ">"
+                    && at
+                        .checked_sub(1)
+                        .and_then(|before| self.tokens.get(before))
+                        .is_some_and(|before| {
+                            before.end == prior.start && before.text(self.source) == "="
+                        })
+            })
     }
 
     fn ended(&self, end: usize) -> Bounds {
@@ -659,14 +751,12 @@ impl<'a> Matcher<'a> {
             | TokenKind::BlockComment => return None,
             _ => {}
         }
+        let before = self.last.map(|(last, _)| last);
         self.last = Some((token, false));
         if !is_code(token) {
             return None;
         }
-        let follows = self.previous.map(|previous| previous.text(self.source));
-        let adjacent = self
-            .previous
-            .is_some_and(|previous| previous.end == token.start);
+        let prior = self.previous;
         self.previous = Some(token);
         if token.kind != TokenKind::Punctuation {
             return None;
@@ -683,7 +773,17 @@ impl<'a> Matcher<'a> {
             }
             return None;
         }
-        self.outer_token(index, text, follows, adjacent)
+        // A closing bracket no opening one of this declaration matches closes the scope around
+        // it: the last member of `class A { x = 1 }` or `struct P { x: u8 }` ends before it.
+        let unmatched = match text {
+            ")" | "]" => self.grouping == 0,
+            "}" => self.grouping == 0 && self.angle == 0,
+            _ => false,
+        };
+        if unmatched && let Some(before) = before {
+            return Some(self.ended(before.end));
+        }
+        self.outer_token(index, text, prior)
     }
 
     /// A token inside the body: only braces count, until the one that closes it.
@@ -706,14 +806,10 @@ impl<'a> Matcher<'a> {
     }
 
     /// A token outside every body and type literal.
-    fn outer_token(
-        &mut self,
-        index: usize,
-        text: &str,
-        follows: Option<&str>,
-        adjacent: bool,
-    ) -> Option<Bounds> {
+    fn outer_token(&mut self, index: usize, text: &str, prior: Option<&Token>) -> Option<Bounds> {
         let token = &self.tokens[index];
+        let follows = prior.map(|prior| prior.text(self.source));
+        let adjacent = prior.is_some_and(|prior| prior.end == token.start);
         let after_body = self.close.is_some();
         let flat = self.grouping == 0 && self.angle == 0;
         let typed = self.typed();
@@ -723,7 +819,14 @@ impl<'a> Matcher<'a> {
             // After an initializer's body, braces are an expression: `{ a } : { b }`.
             "{" if after_body => self.grouping += 1,
             "}" if after_body => self.grouping = self.grouping.saturating_sub(1),
-            "<" if typed && self.grouping == 0 => self.angle += 1,
+            // In an expression `<` compares unless it plainly opens type arguments.
+            "<" if typed
+                && self.grouping == 0
+                && (!self.expression()
+                    || statement::opens_type_arguments(self.source, self.tokens, index)) =>
+            {
+                self.angle += 1;
+            }
             // `=>` and `->` are arrows, not the end of a type argument list.
             ">" if typed
                 && self.grouping == 0
@@ -732,10 +835,19 @@ impl<'a> Matcher<'a> {
                 self.last = Some((token, self.angle > 0));
                 self.angle = self.angle.saturating_sub(1);
             }
+            "?" if flat && self.expression() && self.conditional(index) => self.ternary += 1,
+            ":" if flat && self.ternary > 0 => {
+                self.ternary -= 1;
+                self.ternary_colon = Some(token.start);
+            }
             "{" if flat => {
-                if typed && follows == Some(":") && !self.assigned() {
+                // A `{` after `:` is a type literal — a return type `(): { a: number } =>`, an
+                // annotation `x: { a: number }` — unless that `:` is a conditional's.
+                let branch = prior.is_some_and(|prior| Some(prior.start) == self.ternary_colon);
+                if typed && follows == Some(":") && !branch {
                     self.type_literal = 1;
                 } else {
+                    self.arrow_body = self.after_arrow(prior);
                     self.open = Some(token.start);
                     self.depth = 1;
                 }
@@ -754,12 +866,34 @@ impl<'a> Matcher<'a> {
         None
     }
 
+    /// Whether the `?` at token `index` opens a conditional expression, not `?.` or `??`.
+    fn conditional(&self, index: usize) -> bool {
+        let token = &self.tokens[index];
+        let glued = |other: Option<&Token>| {
+            other.is_some_and(|other| {
+                (other.end == token.start || other.start == token.end)
+                    && matches!(other.text(self.source), "?" | ".")
+            })
+        };
+        !glued(
+            index
+                .checked_sub(1)
+                .and_then(|before| self.tokens.get(before)),
+        ) && !glued(self.tokens.get(index + 1))
+    }
+
     /// A line break ends a statement when nothing before it is open, the last token can end one,
     /// and the next line does not continue it.
     fn line_break(&self, index: usize) -> Option<Bounds> {
         let (last, closed_angle) = self.last.filter(|_| self.statement_may_end())?;
         (statement::can_end(self.source, last, closed_angle, self.language)
-            && !statement::continues(self.source, self.tokens, index + 1, self.language))
+            && !statement::continues(
+                self.source,
+                self.tokens,
+                index + 1,
+                self.language,
+                self.expression(),
+            ))
         .then(|| self.ended(last.end))
     }
 
@@ -1025,24 +1159,119 @@ const C_STATEMENT_WORDS: [&str; 14] = [
     "co_return",
 ];
 
-/// `start` widened back over modifiers on the same line that the parser's span left out:
-/// `public static` before a Java or C# return type, `private async` before a TypeScript class
-/// member, `static inline int` before a C++ function name, `pub(crate) unsafe extern "C"`
-/// before a Rust `fn`.
+/// `start` widened back over modifiers that the parser's span left out: `public static` before a
+/// Java or C# return type, `private async` before a TypeScript class member, `static inline int`
+/// before a C++ function name, `pub(crate) unsafe extern "C"` before a Rust `fn`.
+///
+/// They are usually on the declaration's own line. Two kinds may sit on lines above it, and
+/// leaving them behind attaches them to whatever follows: Rust qualifiers (`unsafe extern "C"`
+/// above `fn`), which can only ever qualify the next item, and in C and C++ a return type on its
+/// own line (GNU style `static int` above `compute(int x)`) or a `template <...>` header.
 fn with_modifiers(source: &str, tokens: &[Token], language: Language, start: usize) -> usize {
-    let Some(mut cursor) = tokens.iter().position(|token| token.start >= start) else {
+    let Some(first) = tokens.iter().position(|token| token.start >= start) else {
         return start;
     };
+    let mut cursor = modifiers_on_line(source, tokens, language, first);
+    // A C name with its return type on its own line: nothing before it but `*`, `&` or a
+    // qualifying `Class::`, no type word followed by a space (`int compute`).
+    let bare_name = (cursor..first).all(|index| {
+        tokens[index].kind != TokenKind::Identifier
+            || tokens
+                .get(index + 1)
+                .is_some_and(|next| next.kind == TokenKind::Punctuation)
+    });
+    while let Some(above) = modifiers_above(source, tokens, language, cursor, bare_name) {
+        cursor = above;
+    }
+    if cursor == first {
+        start
+    } else {
+        tokens[cursor].start
+    }
+}
+
+/// The first token of the modifiers that end on the line above the line token `cursor` starts,
+/// when they belong to the declaration there.
+fn modifiers_above(
+    source: &str,
+    tokens: &[Token],
+    language: Language,
+    cursor: usize,
+    bare_name: bool,
+) -> Option<usize> {
+    let rust = language == Language::Rust;
+    if !rust && !matches!(language, Language::C | Language::Cpp) {
+        return None;
+    }
+    let last = line_above(tokens, cursor, rust)?;
+    let walked = modifiers_on_line(source, tokens, language, last + 1);
+    if walked > last {
+        return None;
+    }
+    // A Rust qualifier at the end of a line can only qualify the item after it.
+    if rust {
+        return Some(walked);
+    }
+    // In C and C++ the whole line must be the declaration's: a `template <...>` header, or a
+    // return type at the left margin above a name at the left margin. An access specifier or a
+    // label (`public:`) ends with `:`, and a macro's last line follows a `\`.
+    let at_margin = |index: usize| index == 0 || tokens[index - 1].kind == TokenKind::Newline;
+    let first_on_line = tokens[..walked]
+        .iter()
+        .rev()
+        .take_while(|token| token.kind != TokenKind::Newline)
+        .all(|token| token.kind == TokenKind::Whitespace);
+    if !first_on_line {
+        return None;
+    }
+    if tokens[walked].text(source) == "template" {
+        return Some(walked);
+    }
+    let after_backslash = line_above(tokens, walked, false).is_some_and(|before| {
+        tokens[before].kind == TokenKind::Punctuation && tokens[before].text(source) == "\\"
+    });
+    (bare_name
+        && at_margin(walked)
+        && at_margin(cursor)
+        && tokens[last].text(source) != ":"
+        && !after_backslash)
+        .then_some(walked)
+}
+
+/// The last token of the code on the line above the line token `cursor` starts, when `cursor` is
+/// the first code on its line. Only a line directly above counts, unless `blank_lines`.
+fn line_above(tokens: &[Token], cursor: usize, blank_lines: bool) -> Option<usize> {
+    let mut index = cursor;
+    let mut newlines = 0_u32;
+    while let Some(previous) = index.checked_sub(1) {
+        match tokens[previous].kind {
+            TokenKind::Whitespace | TokenKind::Indent => {}
+            TokenKind::Newline => newlines += 1,
+            _ => break,
+        }
+        index = previous;
+    }
+    let last = index.checked_sub(1)?;
+    (newlines == 1 || (newlines > 1 && blank_lines)).then_some(last)
+}
+
+/// The first token of the modifiers on the line of token `cursor` that end right before it, or
+/// `cursor` when there are none.
+fn modifiers_on_line(
+    source: &str,
+    tokens: &[Token],
+    language: Language,
+    mut cursor: usize,
+) -> usize {
     let words = modifier_words(language);
     let c_like = matches!(language, Language::C | Language::Cpp);
-    let mut widened = start;
     loop {
         let mut previous = cursor;
         while previous > 0 && matches!(tokens[previous - 1].kind, TokenKind::Whitespace) {
             previous -= 1;
         }
         let Some(token) = previous.checked_sub(1).map(|index| &tokens[index]) else {
-            break;
+            break cursor;
         };
         let text = token.text(source);
         let accepted = match token.kind {
@@ -1058,14 +1287,12 @@ fn with_modifiers(source: &str, tokens: &[Token], language: Language, start: usi
             _ => false,
         };
         if accepted {
-            widened = token.start;
             cursor = previous - 1;
             continue;
         }
         if language == Language::Rust
             && let Some(first) = rust_qualifier(source, tokens, previous - 1)
         {
-            widened = tokens[first].start;
             cursor = first;
             continue;
         }
@@ -1077,13 +1304,11 @@ fn with_modifiers(source: &str, tokens: &[Token], language: Language, start: usi
                 .iter()
                 .all(|token| token.kind != TokenKind::Newline)
         {
-            widened = tokens[open].start;
             cursor = open;
             continue;
         }
-        break;
+        break cursor;
     }
-    widened
 }
 
 /// The first token of a Rust qualifier that ends at token `index` and is more than one word:
