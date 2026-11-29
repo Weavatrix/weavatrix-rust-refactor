@@ -23,16 +23,20 @@
 //! declaration as one block ([`indent`]): content written at column zero, or copied from a plan's
 //! `before` text (first line bare, later lines at their file columns), lands at the
 //! declaration's level, comments and kept attributes included, while lines that continue a
-//! multi-line string literal keep their text. When both shapes fit, the first reading the gate
-//! below and the declaration's owner accept is planned. A Python statement indented less than
-//! the content's first code line fits no reading and is `BLOCKED` with its line.
+//! multi-line string literal or a shell heredoc keep their text and column ([`heredoc`]). When
+//! both shapes fit, the first reading the gate below and the declaration's owner accept is
+//! planned. A Python statement indented less than the content's first code line fits no reading
+//! and is `BLOCKED` with its line. Content that goes in front of a line start (an insertion
+//! there, or a replacement of a Python block, whose end is one) ends with the file's line
+//! ending, so its last line never joins the line after it.
 //!
 //! The edited file is checked before anything is planned. Rust is parsed by `syn`, and a result
 //! that does not parse is `BLOCKED`. Every other tokenized language gets only the lexical gate of
 //! [`super::syntax_gate`] (literals, delimiters, Python block structure), which passes code a
 //! compiler rejects, so those plans stay `PARTIAL` and warn `SYNTAX_CHECK_LEXICAL_ONLY`. Where
-//! the parser recorded the declaration, the edited file must still give it the same owner: a
-//! Python method dedented to module level parses, and is no longer the method. A replacement
+//! the parser recorded the declaration, the edited file must still give it the same owner (in
+//! JavaScript and TypeScript, the same enclosing `{ ... }` block): a Python method dedented to
+//! module level parses, and is no longer the method. A replacement
 //! identical to the text it replaces is `NO_CHANGE`. A replacement that changes the signature
 //! of a function, or any part of a type (its body included: for a struct, enum, class or trait
 //! the body is its shape), is checked against every indexed file with [`NameNet`]: the name,
@@ -43,6 +47,7 @@
 //! (`NAME_ALREADY_DECLARED`; in JavaScript and TypeScript, the same `{ ... }` block) keeps it
 //! `PARTIAL` too.
 
+mod heredoc;
 mod indent;
 mod trivia;
 
@@ -761,34 +766,34 @@ fn replace(anchor: &Anchor, content: &str) -> Result<Vec<Target>, Value> {
             .map(|after| Target::new(open, close.saturating_add(1), after, Scope::Body))
             .collect());
     }
-    let brought = language.map_or_else(Vec::new, |language| {
-        trivia::leading_items(content, language).0
-    });
+    let brings_trivia =
+        language.is_some_and(|language| !trivia::leading_items(content, language).0.is_empty());
     let attached = source
         .get(declaration.leading..declaration.start)
         .unwrap_or_default();
-    let with_trivia = !brought.is_empty() && !attached.is_empty();
+    let with_trivia = brings_trivia && !attached.is_empty();
     let start = if with_trivia {
         declaration.leading
     } else {
         declaration.start
     };
     // The end of a Python block is a line start, where trailing indentation would only push
-    // whatever follows the declaration.
+    // whatever follows the declaration, and a last line without its line ending would take that
+    // line in.
     let content = if at_line_start(source, declaration.end) {
-        indent::without_trailing_indentation(content)
+        ending_its_line(source, indent::without_trailing_indentation(content))
     } else {
-        content
+        content.to_owned()
     };
     let readings = match line_indentation_before(source, start) {
-        Some(indent) => readings_of(content, indent, FirstLine::AfterIndent, language)?,
+        Some(indent) => readings_of(&content, indent, FirstLine::AfterIndent, language)?,
         // A declaration that shares its line with other code: no column to place lines at.
-        None => vec![content.to_owned()],
+        None => vec![content],
     };
     Ok(readings
         .into_iter()
         .map(|reading| match language.filter(|_| with_trivia) {
-            Some(language) => with_trivia_target(anchor, &reading, &brought, attached, language),
+            Some(language) => with_trivia_target(anchor, &reading, attached, language),
             None => Target::new(
                 declaration.start,
                 declaration.end,
@@ -801,14 +806,18 @@ fn replace(anchor: &Anchor, content: &str) -> Result<Vec<Target>, Value> {
 
 /// A replacement whose content opens with trivia of its own, over the declaration and its
 /// attached trivia.
+///
+/// `content` is one placed reading. The trivia it brings is found in that text, never in the
+/// content as written: placing lines shifts every offset after the first line.
 fn with_trivia_target(
     anchor: &Anchor,
     content: &str,
-    brought: &[trivia::Item],
     attached: &str,
     language: Language,
 ) -> Target {
     let declaration = &anchor.declaration;
+    let (brought, _) = trivia::leading_items(content, language);
+    let brought = brought.as_slice();
     let (old, old_end) = trivia::leading_items(attached, language);
     let (after, removed) = if old_end < attached.len() {
         // Trivia that is not only attributes and comments cannot be split by kind: the content
@@ -858,6 +867,18 @@ fn at_line_start(source: &str, offset: usize) -> bool {
     offset
         .checked_sub(1)
         .is_none_or(|index| source.as_bytes().get(index) == Some(&b'\n'))
+}
+
+/// `content` for a place in front of a line start, ending with the file's line ending: without
+/// one its last line and the line it lands in front of would be one line (`x = 1` before
+/// `@classmethod` is `x = 1    @classmethod`, the matrix product `1 @ classmethod`). Empty
+/// content stays empty.
+fn ending_its_line(source: &str, content: &str) -> String {
+    if content.is_empty() || content.ends_with('\n') {
+        content.to_owned()
+    } else {
+        format!("{content}{}", with_line_endings_of(source, "\n"))
+    }
 }
 
 /// The replacement when the content opens with trivia of its own: each kind it brings replaces
@@ -955,8 +976,9 @@ fn insert_before(anchor: &Anchor, content: &str) -> Result<Vec<Target>, Value> {
         )]);
     };
     let at = leading.saturating_sub(prefix.len());
+    let content = ending_its_line(source, indent::without_trailing_indentation(content));
     let readings = readings_of(
-        indent::without_trailing_indentation(content),
+        &content,
         prefix,
         FirstLine::LineStart,
         language_of(&anchor.file),
@@ -972,14 +994,14 @@ fn insert_after(anchor: &Anchor, content: &str) -> Result<Vec<Target>, Value> {
     let at = past_trailing_comment(source, &anchor.file, anchor.declaration.end);
     let (content, first) = if at_line_start(source, at) {
         (
-            indent::without_trailing_indentation(content),
+            ending_its_line(source, indent::without_trailing_indentation(content)),
             FirstLine::LineStart,
         )
     } else {
-        (content, FirstLine::Continues)
+        (content.to_owned(), FirstLine::Continues)
     };
     let indent = indentation_at(source, anchor.declaration.start);
-    let readings = readings_of(content, indent, first, language_of(&anchor.file))?;
+    let readings = readings_of(&content, indent, first, language_of(&anchor.file))?;
     Ok(readings
         .into_iter()
         .map(|after| Target::new(at, at, after, Scope::After))
@@ -1146,6 +1168,11 @@ fn dropped_declaration(anchor: &Anchor, rewritten: &str, target: &Target) -> Opt
 /// and the class no longer has the method. Checked where the parser recorded the original, for
 /// a replacement and for an insertion before it; never for a document heading, whose level is
 /// its text.
+///
+/// In JavaScript and TypeScript the enclosing `{ ... }` block is compared instead of the
+/// parser's owner: the parser makes a declaration that follows a braceless arrow function
+/// (`export const triple = (v) => v * 3`) that function's member, so inserting another one in
+/// front of it changes the owner while nothing moves.
 fn moved_declaration(anchor: &Anchor, rewritten: &str, target: &Target) -> Option<Value> {
     let name_start = anchor.name_start?;
     if matches!(anchor.kind, None | Some(DeclarationKind::Heading)) {
@@ -1167,7 +1194,16 @@ fn moved_declaration(anchor: &Anchor, rewritten: &str, target: &Target) -> Optio
                     Scope::Body | Scope::After => false,
                 }
         })?;
-    if now.owner == anchor.owner {
+    let moved = match language_of(&anchor.file) {
+        Some(language @ (Language::JavaScript | Language::TypeScript)) => {
+            let before = innermost_block(&blocks_of(&anchor.source, language), name_start)
+                .map(|open| shifted(open, target));
+            let after = innermost_block(&blocks_of(rewritten, language), now.span.start);
+            before != after.map(Some)
+        }
+        _ => now.owner != anchor.owner,
+    };
+    if !moved {
         return None;
     }
     let place = |owner: &Option<String>| {
@@ -1175,19 +1211,33 @@ fn moved_declaration(anchor: &Anchor, rewritten: &str, target: &Target) -> Optio
             .as_ref()
             .map_or_else(|| "the top level".to_owned(), |owner| format!("`{owner}`"))
     };
+    let movement = if now.owner == anchor.owner {
+        "into another `{ ... }` block".to_owned()
+    } else {
+        format!("from {} to {}", place(&anchor.owner), place(&now.owner))
+    };
     Some(json!({
         "status": "BLOCKED",
         "reason": format!(
-            "{}: as written, the edit moves `{}` from {} to {}: its lines do not keep the \
+            "{}: as written, the edit moves `{}` {movement}: its lines do not keep the \
              declaration's block. Write the content at the declaration's indentation, or as one \
              block whose first code line is at column zero.",
-            anchor.file,
-            anchor.name,
-            place(&anchor.owner),
-            place(&now.owner)
+            anchor.file, anchor.name,
         ),
         "symbol": anchor.label,
     }))
+}
+
+/// Where an offset of the original source is in the edited file; `None` inside the text the
+/// edit replaces.
+fn shifted(offset: usize, target: &Target) -> Option<usize> {
+    if offset < target.start {
+        Some(offset)
+    } else if offset >= target.end {
+        Some(offset - (target.end - target.start) + target.after.len())
+    } else {
+        None
+    }
 }
 
 /// The replacement's declaration, located in the edited file the way the original was.
@@ -1261,11 +1311,6 @@ fn squeezed(text: &str) -> String {
 /// tuple, `(u32,)` or `return (a,)`, is what makes it a tuple, and stays; after a name, `(`
 /// opens an argument or parameter list, where a trailing comma means nothing.
 fn normalized(language: Option<Language>, text: &str) -> String {
-    /// Words before `(` that make it a parenthesised expression, not a call.
-    const BEFORE_EXPRESSION: [&str; 17] = [
-        "return", "yield", "in", "not", "and", "or", "if", "elif", "while", "await", "assert",
-        "del", "is", "lambda", "else", "match", "case",
-    ];
     let Some(language) = language else {
         return squeezed(text);
     };
@@ -1280,18 +1325,7 @@ fn normalized(language: Option<Language>, text: &str) -> String {
         let word = token.text(text);
         if token.kind == TokenKind::Punctuation {
             match word {
-                "(" => {
-                    let list = index
-                        .checked_sub(1)
-                        .and_then(|at| tokens.get(at))
-                        .is_some_and(|previous| match previous.kind {
-                            TokenKind::Identifier => {
-                                !BEFORE_EXPRESSION.contains(&previous.text(text))
-                            }
-                            _ => matches!(previous.text(text), ")" | "]" | ">"),
-                        });
-                    open.push((list, 0));
-                }
+                "(" => open.push((opens_list(text, &tokens, index), 0)),
                 "[" | "{" => open.push((true, 0)),
                 ")" | "]" | "}" => {
                     open.pop();
@@ -1314,6 +1348,42 @@ fn normalized(language: Option<Language>, text: &str) -> String {
         words.push(word);
     }
     words.join(" ")
+}
+
+/// Whether the `(` at `tokens[index]` opens an argument or parameter list, where a trailing
+/// comma means nothing: after a name that is no keyword (`f(`, `Fn(`, `@cache(`), after a call or
+/// an index (`f()(`, `x[0](`), or after generic arguments (`f::<T>(`, `f<T>(`).
+///
+/// Everything else may be a tuple, whose one-element comma is the tuple: after a keyword
+/// (`return (a,)`, `*const (u32,)`, `&mut (u32,)`, `impl X for (u32,)`), and after the arrows
+/// `->` and `=>`, which the tokenizer splits into `-` `>` and `=` `>` (`-> (u32,)`). An unknown
+/// case keeps the comma: a false `SIGNATURE_CHANGED` only asks for a look, a false match plans a
+/// broken build as complete.
+fn opens_list(text: &str, tokens: &[Token], index: usize) -> bool {
+    /// Words before `(` that make it a parenthesised expression, a tuple type or a pattern.
+    const BEFORE_TUPLE: [&str; 33] = [
+        "return", "yield", "in", "not", "and", "or", "if", "elif", "while", "await", "assert",
+        "del", "is", "lambda", "else", "match", "case", "with", "raise", "except", "for", "from",
+        "mut", "const", "dyn", "impl", "as", "let", "break", "ref", "move", "where", "static",
+    ];
+    let Some(previous) = index.checked_sub(1).and_then(|at| tokens.get(at)) else {
+        return false;
+    };
+    let word = previous.text(text);
+    match previous.kind {
+        TokenKind::Identifier => !BEFORE_TUPLE.contains(&word),
+        TokenKind::Punctuation if matches!(word, ")" | "]") => true,
+        TokenKind::Punctuation if word == ">" => {
+            let arrow = index
+                .checked_sub(2)
+                .and_then(|at| tokens.get(at))
+                .is_some_and(|before| {
+                    before.end == previous.start && matches!(before.text(text), "-" | "=")
+                });
+            !arrow
+        }
+        _ => false,
+    }
 }
 
 /// What callers depend on, before and after the edit, or `None` when the edit cannot change it.
@@ -1796,6 +1866,25 @@ mod tests {
             normalized(rust, "fn f(x: (u32,))"),
             normalized(rust, "fn f(x: (u32))"),
             "the comma of a one-element tuple is the tuple"
+        );
+        for (with_comma, without) in [
+            ("pub fn f() -> (u32,)", "pub fn f() -> (u32)"),
+            ("cell: *const (u32,)", "cell: *const (u32)"),
+            ("cell: &mut (u32,)", "cell: &mut (u32)"),
+            ("let (a,) = x;", "let (a) = x;"),
+            ("impl T for (u32,) {}", "impl T for (u32) {}"),
+            ("match x { _ => (1,) }", "match x { _ => (1) }"),
+        ] {
+            assert_ne!(
+                normalized(rust, with_comma),
+                normalized(rust, without),
+                "{with_comma} is a one-element tuple"
+            );
+        }
+        assert_eq!(
+            normalized(rust, "f::<u8>(\n    a,\n)"),
+            normalized(rust, "f::<u8>(a)"),
+            "a turbofish call is still a call"
         );
         let python = Some(Language::Python);
         assert_eq!(

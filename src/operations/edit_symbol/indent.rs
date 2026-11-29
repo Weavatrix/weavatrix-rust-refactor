@@ -17,8 +17,11 @@
 //! where that line has spaces, fits no reading: it is refused with the line it is on, since any
 //! placement would move it, or the declaration, into another block. In a braced language the
 //! same line is only cosmetic and goes to the declaration's indentation.
+//!
+//! A shell or Terraform heredoc is a string literal the tokenizer reads as code: its body and its
+//! terminator keep their columns too ([`super::heredoc`]).
 
-use super::trivia;
+use super::{heredoc, trivia};
 use weavatrix_parse::{Language, TokenKind, tokenize};
 
 /// Where the content's first line lands in the file.
@@ -37,7 +40,8 @@ pub(super) enum FirstLine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
     Blank,
-    /// Begins inside a multi-line string literal, template or unterminated token.
+    /// Begins inside a multi-line string literal, template or unterminated token, or is a
+    /// heredoc's body or terminator.
     Literal,
     /// Begins inside a block comment.
     InComment,
@@ -255,13 +259,14 @@ fn unplaced(index: usize, anchor: usize, indent: &str, base: &str) -> String {
 fn lines_of(content: &str, language: Option<Language>) -> Vec<Line<'_>> {
     let tokens = language.map_or_else(Vec::new, |language| tokenize(content, language));
     let significant = language.is_some_and(|language| language.syntax().significant_indentation);
+    let in_heredoc = heredoc::lines(content, &tokens, language);
     let mut lines = Vec::new();
     let mut offset = 0_usize;
     // Tokens before `cursor` end at or before the current line's first byte.
     let mut cursor = 0_usize;
     let mut depth = 0_u32;
     let mut backslash = false;
-    for text in content.split('\n') {
+    for (index, text) in content.split('\n').enumerate() {
         while let Some(token) = tokens.get(cursor).filter(|token| token.end <= offset) {
             match token.kind {
                 TokenKind::Whitespace
@@ -303,6 +308,8 @@ fn lines_of(content: &str, language: Option<Language>) -> Vec<Line<'_>> {
             .map(|token| token.kind);
         let row = if text.trim().is_empty() {
             Row::Blank
+        } else if in_heredoc.contains(&index) {
+            Row::Literal
         } else {
             match spanning {
                 Some(TokenKind::BlockComment) => Row::InComment,
