@@ -345,10 +345,8 @@ fn names_in(directory: &Path) -> Arc<BTreeSet<String>> {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| {
-                        matches!(
-                            name,
-                            "target" | ".git" | "tests" | "benches" | "examples" | "fuzz"
-                        )
+                        matches!(name, "target" | "tests" | "benches" | "examples" | "fuzz")
+                            || crate::operations::is_tool_state_name(name)
                     });
                 if !skipped {
                     pending.push(path);

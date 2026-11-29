@@ -309,6 +309,9 @@ fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: 
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
+    if let Err(refusal) = super::apply_paths::reserved(&envelope) {
+        return refusal;
+    }
     // The token is bound to the plan, and the plan was just recomputed from the current graph.
     // A batch whose sites moved therefore fails here rather than writing something else.
     // The lock is already held, so a busy repository does not spend the token, and neither do

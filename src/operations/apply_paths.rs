@@ -57,6 +57,57 @@ pub(super) fn check(root: &Path, plan: &EditPlan, stale: &str) -> Result<(), Val
     Ok(())
 }
 
+/// Every path a plan reads or writes, with the entry that names it: text edits, rename sources
+/// and destinations, deletes and creates.
+fn named_paths(plan: &EditPlan) -> Vec<(String, &str)> {
+    let mut named = plan
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (format!("files[{index}]"), file.path.as_str()))
+        .collect::<Vec<_>>();
+    for (key, fields) in [
+        ("renames", &["from", "to"][..]),
+        ("deletes", &["path"][..]),
+        ("creates", &["path"][..]),
+    ] {
+        for (index, entry) in entries(plan, key).iter().enumerate() {
+            for field in fields {
+                if let Some(path) = entry.get(*field).and_then(Value::as_str) {
+                    named.push((format!("{key}[{index}].{field}"), path));
+                }
+            }
+        }
+    }
+    named
+}
+
+/// Refuses a plan that names a path under `.git`, `.hg`, `.svn` or `.weavatrix`, at the root or
+/// in a child repository.
+///
+/// Those directories hold version-control and tool state — pre-edit backups, undo receipts, the
+/// apply order — that no refactor writes. weavatrix-worktree reserves only its own
+/// `.weavatrix/worktree`; a graph built before `.weavatrix` ignored itself can still name a file
+/// elsewhere in it, so every writer checks here, at preview and again at apply.
+///
+/// # Errors
+///
+/// `INVALID_PLAN` naming the entry and the path.
+pub(super) fn reserved(plan: &EditPlan) -> Result<(), Value> {
+    let Some((entry, path)) = named_paths(plan)
+        .into_iter()
+        .find(|(_, path)| crate::operations::is_tool_state_path(path))
+    else {
+        return Ok(());
+    };
+    let mut refusal = invalid(format!(
+        "{entry}: {path} is version-control or tool state (under .git, .hg, .svn or \
+         .weavatrix), which no plan reads or writes. Nothing was written."
+    ));
+    refusal["file"] = Value::from(path);
+    Err(refusal)
+}
+
 /// Repository-relative directories apply will create for the plan's destinations, shallowest
 /// first.
 pub(super) fn planned_directories(root: &Path, plan: &EditPlan) -> Vec<String> {

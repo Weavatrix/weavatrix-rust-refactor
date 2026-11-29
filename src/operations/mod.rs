@@ -293,6 +293,20 @@ fn intends_to_write(name: &str, arguments: &Value) -> bool {
     }
 }
 
+/// Whether a directory entry named `name` is version-control or tool state that no walk reads
+/// and no plan writes: `.git`, `.hg`, `.svn` or `.weavatrix`, compared without case.
+pub(crate) fn is_tool_state_name(name: &str) -> bool {
+    [".git", ".hg", ".svn", ".weavatrix"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Whether a repository-relative path lies under tool state ([`is_tool_state_name`]) at any
+/// depth — the root's own `.weavatrix` or a child repository's.
+pub(crate) fn is_tool_state_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(is_tool_state_name)
+}
+
 /// The tool catalog, taken from the frozen contract.
 #[must_use]
 pub fn catalog() -> Value {

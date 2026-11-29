@@ -317,8 +317,12 @@ fn syntax_review(root: &Path, plan: &EditPlan) -> SyntaxReview {
 /// through `apply_edit_plan`): call it after the worktree dry run passes and before issuing a
 /// token. The refusal carries `syntaxRegressions: [{path, message}]`. `None` is not a proof the
 /// result parses — only that no check that ran saw it break; see `syntax_gate::check_kind`.
-/// The plan is judged with its line endings as apply will write them.
+/// The plan is judged with its line endings as apply will write them. A plan that names tool
+/// state (`.git`, `.weavatrix`) is refused first, as `INVALID_PLAN` naming the path.
 pub(super) fn syntax_preview_refusal(root: &Path, plan: &EditPlan) -> Option<Value> {
+    if let Err(refusal) = super::apply_paths::reserved(plan) {
+        return Some(refusal);
+    }
     let (normalized, _) = super::apply_eol::normalize(root, plan);
     let regressions = syntax_regressions(root, &normalized);
     (!regressions.is_empty()).then(|| syntax_refusal("PREVIEW_BLOCKED", &regressions))
@@ -561,7 +565,9 @@ fn preview_answer(
     notes: (&PlanNotes, Value),
 ) -> Value {
     let (notes, carried) = notes;
-    if let Err(refusal) = check_creates(root, plan) {
+    if let Err(refusal) =
+        super::apply_paths::reserved(plan).and_then(|()| check_creates(root, plan))
+    {
         return refusal;
     }
     let (normalized, converted) = super::apply_eol::normalize(root, plan);
@@ -662,7 +668,9 @@ fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan, notes: &PlanNotes) 
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
-    if let Err(refusal) = check_creates(root, plan) {
+    if let Err(refusal) =
+        super::apply_paths::reserved(plan).and_then(|()| check_creates(root, plan))
+    {
         return refusal;
     }
     let (plan, converted) = super::apply_eol::normalize(root, plan);

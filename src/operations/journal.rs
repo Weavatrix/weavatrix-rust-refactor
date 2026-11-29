@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 
 const JOURNAL_NAME: &str = "refactor-journal.json";
 const LOCK_NAME: &str = "refactor-write.lock";
+/// The file that keeps `.weavatrix` out of version control and out of the indexer.
+const IGNORE_NAME: &str = ".gitignore";
 
 struct HeldLock {
     root: PathBuf,
@@ -46,6 +48,30 @@ fn control_dir(root: &Path) -> PathBuf {
 
 fn journal_path(root: &Path) -> PathBuf {
     control_dir(root).join(JOURNAL_NAME)
+}
+
+/// Creates `.weavatrix` when it is missing, and gives it a `.gitignore` holding the single
+/// pattern `*` when it has none.
+///
+/// Everything this crate and weavatrix-worktree keep there is per-machine state: pre-edit
+/// backups, undo receipts, the apply order, the lock. Without the ignore file every apply shows
+/// up in `git status` as untracked files, and the indexer — which honours `.gitignore` — reads
+/// the backups as if they were source. An existing `.gitignore` is never overwritten: whoever
+/// wrote it decided what it says.
+fn ensure_control_dir(root: &Path) -> std::io::Result<PathBuf> {
+    let dir = control_dir(root);
+    std::fs::create_dir_all(&dir)?;
+    let ignore = dir.join(IGNORE_NAME);
+    if ignore.symlink_metadata().is_err()
+        && let Ok(mut file) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&ignore)
+    {
+        use std::io::Write as _;
+        let _ = file.write_all(b"*\n");
+    }
+    Ok(dir)
 }
 
 fn load(root: &Path) -> Journal {
@@ -86,10 +112,9 @@ fn load(root: &Path) -> Journal {
 }
 
 fn store(root: &Path, journal: &Journal) {
-    let dir = control_dir(root);
-    if std::fs::create_dir_all(&dir).is_err() {
+    let Ok(dir) = ensure_control_dir(root) else {
         return;
-    }
+    };
     let mut undos = Vec::new();
     for id in &journal.undos {
         undos.push(Value::String(id.clone()));
@@ -305,7 +330,7 @@ fn open_lock(root: &Path) -> Result<File, Value> {
     if linked(&dir) {
         return Err(busy("the repository control directory is a symbolic link"));
     }
-    if let Err(error) = std::fs::create_dir_all(&dir) {
+    if let Err(error) = ensure_control_dir(root) {
         return Err(busy(format!("the repository could not be locked: {error}")));
     }
     let path = dir.join(LOCK_NAME);

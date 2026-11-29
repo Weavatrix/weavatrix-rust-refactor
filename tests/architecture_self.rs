@@ -80,8 +80,9 @@ fn the_catalog_has_exactly_one_source() {
 }
 
 /// Source bytes go through weavatrix-worktree. `journal.rs` is the one exception: it writes the
-/// apply-order file and the cross-process lock under `.weavatrix`, and it removes an empty
-/// directory a rename created. Worktree 0.2.1 records neither.
+/// apply-order file, the cross-process lock and the `.gitignore` that keeps `.weavatrix` out of
+/// version control and the indexer, all under `.weavatrix`, and it removes an empty directory a
+/// rename created. Worktree 0.2.1 records none of them.
 #[test]
 fn no_engine_writes_to_the_filesystem() {
     for (path, text) in rust_sources() {
@@ -106,8 +107,15 @@ fn no_engine_writes_to_the_filesystem() {
     assert!(
         production.contains(".weavatrix")
             && production.contains("refactor-journal.json")
-            && production.contains("refactor-write.lock"),
-        "journal.rs may write only the apply-order file and the write lock under .weavatrix"
+            && production.contains("refactor-write.lock")
+            && production.contains(".gitignore"),
+        "journal.rs may write only the apply-order file, the write lock and the self-ignore file \
+         under .weavatrix"
+    );
+    // The self-ignore file is created, never replaced: a `.gitignore` someone wrote stays theirs.
+    assert!(
+        production.contains("create_new(true)"),
+        "journal.rs must create .weavatrix/.gitignore only when it does not exist"
     );
 }
 
