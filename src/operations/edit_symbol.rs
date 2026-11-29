@@ -31,13 +31,17 @@
 //! included: for a struct, enum, class or trait the body is its shape), is checked against every
 //! indexed file with [`NameNet`]: the name, and for a type every member name the replacement
 //! drops. An occurrence no edit accounts for keeps the plan `PARTIAL` and is listed under
-//! `uncertainReferences`. A name the edit declares that the file already declares at the same
-//! level (`NAME_ALREADY_DECLARED`) keeps it `PARTIAL` too.
+//! `uncertainReferences`; so does a file that scan could not read (`UNREADABLE_FILES`). A name
+//! the edit declares that the file already declares or imports at the same level
+//! (`NAME_ALREADY_DECLARED`) keeps it `PARTIAL` too, and so does a replaced declaration the
+//! parser never recorded, whose
+//! replacement could not be read back (`DECLARATION_NOT_REREAD`). The label is decided by
+//! [`OpenPoints`]: `COMPLETE` carries no warning.
 
 mod trivia;
 
 use super::edits::{position, with_line_endings_of};
-use super::name_net::{Explained, NameNet, bare_name};
+use super::name_net::{Explained, NameNet, OpenPoints, bare_name};
 use super::syntax_gate::{self, CheckKind, Syntax};
 use crate::coordinates::utf16_offset;
 use crate::declaration::{DeclarationRange, body_range, locate, range_from};
@@ -287,7 +291,13 @@ pub(super) fn edit_symbol(state: &RepositoryState, arguments: &Value) -> Value {
     }
     let net = signature_net(state, &anchor, &rewritten, &target);
     let duplicates = duplicate_names(&anchor, &rewritten, &target);
-    planned(&anchor, &target, gate, net.as_ref(), &duplicates)
+    let evidence = Evidence {
+        gate,
+        rewritten: &rewritten,
+        affected: net.as_ref(),
+        duplicates: &duplicates,
+    };
+    planned(&anchor, &target, &evidence)
 }
 
 fn arguments_of(arguments: &Value) -> Result<(Operation, &str, &str), Value> {
@@ -1146,13 +1156,64 @@ fn dropped_members(path: &str, before: &str, after: &str, name: &str) -> Vec<Str
         .collect()
 }
 
-/// Names an insertion or a replacement declares that the file already declares at the same
-/// level. The declaration a replacement replaces is not one of them.
+/// Names an insertion or a replacement declares that the file already declares or imports at
+/// the same level. The declaration a replacement replaces is not one of them.
 ///
-/// Rust parses a second `fn helper` without complaint and then refuses to compile it (E0428);
-/// Python and JavaScript quietly let the later one win. Neither is a result to call complete.
-/// A body replacement declares nothing at the file's levels.
+/// Rust parses a second `fn helper` without complaint and then refuses to compile it (E0428),
+/// and refuses one beside `use crate::b::helper;` (E0255); JavaScript refuses a declaration
+/// beside an import of its name, and Python quietly lets the later one win. None is a result to
+/// call complete. A body replacement declares nothing at the file's levels.
 fn duplicate_names(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<String> {
+    let mut names = declared_twice(anchor, rewritten, target);
+    for name in imported_twice(anchor, rewritten, target) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Names the edit declares that an import of the same level binds: for Rust, a `use` item of
+/// the same item list, read by `syn`; for another language, any import of the file beside a
+/// top-level declaration.
+fn imported_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<String> {
+    if target.scope == Scope::Body {
+        return Vec::new();
+    }
+    let replacing = target.scope.replaces_declaration();
+    let written = written_span(target);
+    let names = if language_of(&anchor.file) == Some(Language::Rust) {
+        super::rust_imports::imported_beside(rewritten, written).unwrap_or_default()
+    } else {
+        let Some(facts) = weavatrix_parse::extract_path(&anchor.file, rewritten) else {
+            return Vec::new();
+        };
+        let bound = facts
+            .imports
+            .iter()
+            .filter(|import| !import.reexport)
+            .flat_map(|import| import.names.iter())
+            .collect::<BTreeSet<_>>();
+        facts
+            .declarations
+            .iter()
+            .filter(|declaration| {
+                declaration.owner.is_none()
+                    && written.contains(&declaration.span.start)
+                    && bound.contains(&declaration.name)
+            })
+            .map(|declaration| declaration.name.clone())
+            .collect()
+    };
+    names
+        .into_iter()
+        .filter(|name| !(replacing && *name == anchor.name))
+        .collect()
+}
+
+/// Names an insertion or a replacement declares that the file already declares at the same
+/// level.
+fn declared_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<String> {
     if target.scope == Scope::Body {
         return Vec::new();
     }
@@ -1188,52 +1249,64 @@ fn duplicate_names(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<Str
 // The answer
 // ---------------------------------------------------------------------------------------------
 
-fn planned(
-    anchor: &Anchor,
-    target: &Target,
+/// What the edited file and the repository proved about one planned edit.
+struct Evidence<'a> {
     gate: Gate,
-    affected: Option<&Affected>,
-    duplicates: &[String],
-) -> Value {
+    /// The whole file as the plan leaves it.
+    rewritten: &'a str,
+    affected: Option<&'a Affected>,
+    duplicates: &'a [String],
+}
+
+/// The plan's completeness: `COMPLETE` only when `syn` parsed the edited file, the declaration's
+/// end is proven where it matters, a changed signature or shape left no unexplained occurrence
+/// and no unread file, the edit declares no name twice, drops no attribute, and a replaced
+/// declaration was read back.
+fn completeness(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> OpenPoints {
+    let mut completeness = OpenPoints::new();
+    completeness.syntax(&anchor.file, evidence.rewritten);
+    // An insertion before the declaration does not depend on where it ends.
+    let end_matters = target.scope != Scope::Before;
+    completeness.open_if(
+        end_matters && !anchor.declaration.end_proven,
+        "DECLARATION_END_UNPROVEN",
+    );
+    // A replacement whose declaration the parser never recorded skipped the check that the
+    // content still declares the symbol (a heading's new text is its new name, by design).
+    completeness.open_if(
+        target.scope.replaces_declaration() && anchor.kind.is_none(),
+        "DECLARATION_NOT_REREAD",
+    );
+    if let Some(affected) = evidence.affected {
+        completeness
+            .open_if(!affected.net.unexplained.is_empty(), "SIGNATURE_CHANGED")
+            .open_if(!affected.net.unreadable.is_empty(), "UNREADABLE_FILES")
+            .open_if(affected.truncated, "MEMBER_SCAN_TRUNCATED");
+    }
+    completeness
+        .open_if(!evidence.duplicates.is_empty(), "NAME_ALREADY_DECLARED")
+        .open_if(!target.removed.is_empty(), "ATTRIBUTES_REMOVED");
+    completeness
+}
+
+fn planned(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Value {
     let Some(plan) = plan_for(anchor, target) else {
         return super::stale_graph(&anchor.file);
     };
-    let truncated = affected.is_some_and(|affected| affected.truncated);
-    let affected = affected
+    let duplicates = evidence.duplicates;
+    let affected = evidence
+        .affected
         .filter(|affected| affected.truncated || !affected.net.code_is_clear())
         .map(|affected| &affected.net);
-    // An insertion before the declaration does not depend on where it ends.
-    let end_matters = target.scope != Scope::Before;
-    let mut warnings = Vec::new();
-    match gate {
-        Gate::Parsed => {}
-        Gate::Lexical => warnings.push("SYNTAX_CHECK_LEXICAL_ONLY"),
-        Gate::Unchecked => warnings.push("SYNTAX_CHECK_NOT_PERFORMED"),
-    }
-    if end_matters && !anchor.declaration.end_proven {
-        warnings.push("DECLARATION_END_UNPROVEN");
-    }
-    if affected.is_some() {
-        warnings.push("SIGNATURE_CHANGED");
-    }
-    if truncated {
-        warnings.push("MEMBER_SCAN_TRUNCATED");
-    }
-    if !duplicates.is_empty() {
-        warnings.push("NAME_ALREADY_DECLARED");
-    }
-    if !target.removed.is_empty() {
-        warnings.push("ATTRIBUTES_REMOVED");
-    }
-    let complete = warnings.is_empty();
+    let completeness = completeness(anchor, target, evidence);
     let mut answer = json!({
         "status": "PLANNED",
-        "completeness": if complete { "COMPLETE" } else { "PARTIAL" },
+        "completeness": completeness.label(),
         "symbol": anchor.label,
         "scope": target.scope.as_str(),
-        "syntaxCheck": gate.as_str(),
+        "syntaxCheck": evidence.gate.as_str(),
         "plan": plan,
-        "warnings": warnings,
+        "warnings": completeness.warnings(),
         "next": "apply with apply_edit_plan (preview -> confirm).",
     });
     if let Some(object) = answer.as_object_mut() {

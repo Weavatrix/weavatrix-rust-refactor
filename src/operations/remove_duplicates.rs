@@ -20,15 +20,21 @@
 //!
 //! The deletion removes whole lines: the attached attributes, decorators and docs with the
 //! body, a trailing comment or member separator, and the gap it leaves. A copy that shares a
-//! line with other code stays. Each file is parsed after its deletions; a result that does not
-//! parse is not planned. Every copy that stays says why. The plan is not written here.
+//! line with other code stays. Each file goes through the syntax gate after its deletions — a
+//! `syn` parse for Rust, the lexical check (literals, delimiters, Python blocks) for the rest —
+//! and a result the gate refuses is not planned. Every copy that stays says why; one that stays
+//! only because its removal could not be proven safe is marked `unproven`, and a call scoped to
+//! a declaration whose copies all stay with one of those answers `UNPROVEN`.
+//!
+//! The plan is `COMPLETE` only when `syn` parsed every edited file; a plan the lexical gate alone
+//! checked is `PARTIAL` and warns `SYNTAX_CHECK_LEXICAL_ONLY`. The plan is not written here.
 
 mod imports;
 mod members;
 mod scope;
 mod usage;
 
-use super::name_net::{Explained, NameNet, bare_name};
+use super::name_net::{Explained, NameNet, OpenPoints, bare_name};
 use super::syntax_gate::{self, Syntax};
 use crate::coordinates::utf16_offset;
 use crate::declaration::locate;
@@ -38,7 +44,7 @@ use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
 use members::{Decl, declarations};
 use scope::{Modules, Sources, same_block, tidy_span};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use weavatrix_rust::{NodeKind, RepositoryState};
 
 const MAX_DELETIONS: usize = 200;
@@ -52,17 +58,29 @@ const METHOD_ELSEWHERE: &str = "a method on another type or in another block is 
 struct Verdicts {
     deleted: BTreeMap<usize, String>,
     kept: BTreeMap<usize, String>,
+    /// Kept copies that stay because their removal could not be proven safe — a name the net
+    /// cannot explain, an extent or a file that could not be read — rather than because
+    /// something is known to need them.
+    unproven: BTreeSet<usize>,
 }
 
 impl Verdicts {
     fn delete(&mut self, index: usize, reason: String) {
         self.kept.remove(&index);
+        self.unproven.remove(&index);
         self.deleted.insert(index, reason);
     }
 
     fn keep(&mut self, index: usize, reason: impl Into<String>) {
         self.deleted.remove(&index);
+        self.unproven.remove(&index);
         self.kept.insert(index, reason.into());
+    }
+
+    /// Keeps a copy whose removal the evidence could not prove safe.
+    fn keep_unproven(&mut self, index: usize, reason: impl Into<String>) {
+        self.keep(index, reason);
+        self.unproven.insert(index);
     }
 }
 
@@ -311,8 +329,12 @@ impl Planner<'_, '_> {
         let mut candidates = Vec::new();
         for cluster in clusters {
             match self.anchor(&net, &family_decls, cluster) {
-                Some(reason) => {
+                Some(Anchor::Known(reason)) => {
                     self.verdicts.keep(cluster[0], reason);
+                    anchored.push(cluster.clone());
+                }
+                Some(Anchor::Unproven(reason)) => {
+                    self.verdicts.keep_unproven(cluster[0], reason);
                     anchored.push(cluster.clone());
                 }
                 None => candidates.push(cluster.clone()),
@@ -350,7 +372,7 @@ impl Planner<'_, '_> {
                     ),
                 );
             } else {
-                self.verdicts.keep(
+                self.verdicts.keep_unproven(
                     cluster[0],
                     format!(
                         "the name occurs where no copy that stays explains it: {}",
@@ -362,25 +384,35 @@ impl Planner<'_, '_> {
     }
 
     /// Why a cluster's first copy must stay whatever the others do, if it must.
-    fn anchor(&self, net: &NameNet, family: &[&Decl], cluster: &[usize]) -> Option<String> {
+    fn anchor(&self, net: &NameNet, family: &[&Decl], cluster: &[usize]) -> Option<Anchor> {
         let decl = &self.decls[cluster[0]];
         if let Some(bound) = &decl.bound {
-            return Some(format!("never removed: {bound}"));
+            return Some(Anchor::Known(format!("never removed: {bound}")));
         }
         if let Some(pinned) = decl.pinned {
-            return Some(pinned.to_owned());
+            return Some(Anchor::Known(pinned.to_owned()));
         }
         if cluster.iter().any(|index| self.decls[*index].used) {
-            return Some("another symbol still uses this copy".to_owned());
+            return Some(Anchor::Known(
+                "another symbol still uses this copy".to_owned(),
+            ));
         }
         let own = usage::own_file(net, decl, family);
         (!own.unexplained.is_empty()).then(|| {
-            format!(
+            Anchor::Unproven(format!(
                 "used in its own file where no graph edge reaches: {}",
                 own.summary(&decl.name)
-            )
+            ))
         })
     }
+}
+
+/// Why a copy stays whatever the others do.
+enum Anchor {
+    /// Something is known to need it: a binding, an export, a use edge.
+    Known(String),
+    /// Its name occurs where no edge explains it: it may be used, and nothing proves it is not.
+    Unproven(String),
 }
 
 /// The bytes each deletion removes, merged per file, after every deletion that cannot be
@@ -403,6 +435,11 @@ fn gate(
             Ok(merged) => {
                 spans.insert(file, merged);
             }
+            Err(reason) if [UNREAD, EXTENT_UNPROVEN].contains(&reason) => {
+                for index in indexes {
+                    verdicts.keep_unproven(index, reason);
+                }
+            }
             Err(reason) => {
                 for index in indexes {
                     verdicts.keep(index, reason);
@@ -413,6 +450,10 @@ fn gate(
     spans
 }
 
+const UNREAD: &str = "the file can no longer be read, so the deletion cannot be checked";
+const EXTENT_UNPROVEN: &str =
+    "the declaration's full extent is not proven, so it cannot be removed whole";
+
 fn file_spans(
     sources: &mut Sources<'_>,
     decls: &[Decl],
@@ -420,14 +461,12 @@ fn file_spans(
     indexes: &[usize],
 ) -> Result<Vec<(usize, usize)>, &'static str> {
     let (Some(source), Some(code)) = (sources.text(file), sources.code(file)) else {
-        return Err("the file can no longer be read, so the deletion cannot be checked");
+        return Err(UNREAD);
     };
     let mut spans = Vec::new();
     for index in indexes {
         let decl = &decls[*index];
-        let span = decl
-            .removal
-            .ok_or("the declaration's full extent is not proven, so it cannot be removed whole")?;
+        let span = decl.removal.ok_or(EXTENT_UNPROVEN)?;
         if indexes.iter().any(|other| {
             let other = &decls[*other];
             other.id != decl.id && decl.leading < other.end && other.leading < decl.end
@@ -531,7 +570,7 @@ fn respond(
     spans: &BTreeMap<String, Vec<(usize, usize)>>,
     scoped: bool,
 ) -> Value {
-    let kept = rows(decls, &verdicts.kept);
+    let kept = rows(decls, &verdicts.kept, &verdicts.unproven);
     if verdicts.deleted.len() > MAX_DELETIONS {
         return json!({
             "status": "BLOCKED",
@@ -541,6 +580,15 @@ fn respond(
         });
     }
     if verdicts.deleted.is_empty() {
+        if scoped && !verdicts.unproven.is_empty() {
+            return json!({
+                "status": "UNPROVEN",
+                "reason": "no copy of this declaration can be shown safe to remove: the kept \
+                           copies marked unproven may still be used, and nothing proves they \
+                           are not; each says why",
+                "kept": kept,
+            });
+        }
         let reason = if verdicts.kept.is_empty() && scoped {
             "the declaration has no exact duplicate"
         } else if verdicts.kept.is_empty() {
@@ -558,15 +606,43 @@ fn respond(
         Ok(plan) => plan,
         Err(refusal) => return refusal,
     };
+    let completeness = completeness(sources, spans);
     json!({
         "status": "PLANNED",
-        "completeness": "PARTIAL",
-        "deleted": rows(decls, &verdicts.deleted),
+        "completeness": completeness.label(),
+        "deleted": rows(decls, &verdicts.deleted, &BTreeSet::new()),
         "kept": kept,
         "plan": plan,
-        "warnings": ["INDEXED_FILES_ONLY"],
+        "warnings": completeness.warnings(),
         "next": "apply with apply_edit_plan (preview -> confirm).",
     })
+}
+
+/// The plan's completeness. Every deletion already stands on its evidence — a same-scope twin
+/// every reference resolves past, or a copy no edge, binding or export needs whose name the
+/// repository-wide net fully explains — so what is left to prove is that each edited file still
+/// parses: `syn` proves a Rust file, and the lexical gate of every other language leaves the
+/// plan `PARTIAL`. A kept copy is not an open point.
+fn completeness(
+    sources: &mut Sources<'_>,
+    spans: &BTreeMap<String, Vec<(usize, usize)>>,
+) -> OpenPoints {
+    let mut completeness = OpenPoints::new();
+    for (file, ranges) in spans {
+        let edited = sources.text(file).and_then(|source| {
+            let mut rewritten = (*source).to_owned();
+            for (start, end) in ranges.iter().rev() {
+                rewritten.get(*start..*end)?;
+                rewritten.replace_range(*start..*end, "");
+            }
+            Some(rewritten)
+        });
+        match edited {
+            Some(edited) => completeness.syntax(file, &edited),
+            None => completeness.open(super::name_net::SYNTAX_CHECK_FAILED),
+        };
+    }
+    completeness
 }
 
 fn plan_for(
@@ -618,21 +694,31 @@ fn position(source: &str, offset: usize) -> Option<(u32, u32)> {
     Some((line, column))
 }
 
-fn rows(decls: &[Decl], verdicts: &BTreeMap<usize, String>) -> Vec<Value> {
+fn rows(
+    decls: &[Decl],
+    verdicts: &BTreeMap<usize, String>,
+    unproven: &BTreeSet<usize>,
+) -> Vec<Value> {
     let mut indexes = verdicts.keys().copied().collect::<Vec<_>>();
     sort_by_place(decls, &mut indexes);
     indexes
         .into_iter()
         .map(|index| {
             let decl = &decls[index];
-            json!({
+            let mut row = json!({
                 "id": decl.id,
                 "symbol": decl.name,
                 "kind": decl.kind,
                 "file": decl.file,
                 "line": decl.line,
                 "reason": verdicts.get(&index).map_or("", String::as_str),
-            })
+            });
+            if unproven.contains(&index)
+                && let Some(object) = row.as_object_mut()
+            {
+                object.insert("unproven".to_owned(), Value::from(true));
+            }
+            row
         })
         .collect()
 }

@@ -25,8 +25,15 @@
 //!   first copy's file that every other copy's module can reach, where every name in the window
 //!   must mean the same item, and every trait a method call may resolve through must be in scope
 //!   alike.
+//!
+//! A window kept for want of proof is marked `unproven`, and a call scoped to a function whose
+//! window stays with one of those answers `UNPROVEN`. The plan is `COMPLETE` when `syn` parses
+//! every edited file and no extracted window calls a method from a module other than the
+//! helper's; whether an import there names a trait is read from its name, so such a plan is
+//! `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`.
 
 use super::edits::{self, ByteEdit};
+use super::name_net::OpenPoints;
 use super::rust_scope::{self, Place, Scope};
 use super::rust_type::render_type;
 use crate::evidence::read_source;
@@ -235,6 +242,9 @@ struct Window {
     helper: String,
     edits: BTreeMap<String, Vec<ByteEdit>>,
     sites: usize,
+    /// The window calls a method and a copy sits in another module than the helper: the traits
+    /// in scope there were matched with the helper's by name.
+    traits_by_name: bool,
 }
 
 pub(super) fn extract_window(state: &RepositoryState, arguments: &Value) -> Value {
@@ -298,16 +308,39 @@ pub(super) fn extract_window(state: &RepositoryState, arguments: &Value) -> Valu
             })
         })
         .collect::<Vec<_>>();
+    let completeness = completeness(state, &windows);
     let mut answer = json!({
         "status": "PLANNED",
-        "completeness": "PARTIAL",
+        "completeness": completeness.label(),
         "extracted": extracted,
         "plan": plan,
-        "warnings": ["EXPLICIT_TYPES_ONLY", "TRAIT_IMPORTS_MATCHED_BY_NAME"],
+        "warnings": completeness.warnings(),
         "next": NEXT,
     });
     report_kept(&mut answer, kept, focus.is_some());
     answer
+}
+
+/// The plan's completeness. Every extracted window already stands on its evidence: a written
+/// type for every binding that crosses, a pass mode its uses prove, every name meaning the same
+/// item where the helper goes. Open points: an edited file `syn` does not parse, and a window
+/// that calls a method from another module than the helper's, where the traits in scope were
+/// matched by name. A window kept for want of proof is not one: it is not edited.
+fn completeness(state: &RepositoryState, windows: &[Window]) -> OpenPoints {
+    let mut completeness = OpenPoints::new();
+    for (file, file_edits) in merged(windows) {
+        match read_source(state.root(), &file)
+            .and_then(|source| edits::rewrite(&source, &file_edits))
+        {
+            Some(rewritten) => completeness.syntax(&file, &rewritten),
+            None => completeness.open(super::name_net::SYNTAX_CHECK_FAILED),
+        };
+    }
+    completeness.open_if(
+        windows.iter().any(|window| window.traits_by_name),
+        "TRAIT_IMPORTS_MATCHED_BY_NAME",
+    );
+    completeness
 }
 
 /// `NO_EDITS`, or `UNPROVEN` when the selected function's window stayed for want of proof.
@@ -1624,11 +1657,13 @@ fn build_window(
         return Err("the edit does not parse".to_owned());
     }
     reserved.insert(helper.clone());
+    let traits_by_name = files.len() > 1 && rust_scope::words(&helper_file, body).methods;
     Ok(Window {
         helper_file,
         helper,
         edits,
         sites: ordered.len(),
+        traits_by_name,
     })
 }
 

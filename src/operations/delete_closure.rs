@@ -9,10 +9,19 @@
 //! in `exclusive`, and only the selected route is planned; `connected` takes that handler and its
 //! direct callers too. A function deletion also removes the one route that passes it as a handler.
 //! Two such routes block `exclusive`. A repository is refused. A file nothing else uses is
-//! deleted as a file; exclusive mode refuses a file another file still imports. Connected mode
-//! deletes that file and the relative import statements that name it. A named import of a
-//! deleted symbol is removed in the same plan. A symbol with no source span is `NOT_A_SYMBOL`.
-//! The operation returns an edit plan. It does not write.
+//! deleted as a file; exclusive mode refuses a file another file still imports or that Cargo
+//! builds as a crate root (`src/lib.rs`, `src/main.rs`, `src/bin/*`, `build.rs`, a path the
+//! manifest names), and answers `UNPROVEN` for one whose module name occurs in code or a string
+//! no edge explains. Connected mode deletes that file and the relative import statements that
+//! name it. A named import of a deleted symbol is removed in the same plan. A symbol with no
+//! source span is `NOT_A_SYMBOL`. The operation returns an edit plan. It does not write.
+//!
+//! The plan is `COMPLETE` only when `syn` parses every file it cuts, it leaves no use behind
+//! (`affected`), reports no unexplained occurrence alongside it, deletes no exported callee a
+//! consumer outside the repository may still call (`EXTERNAL_CONSUMERS_POSSIBLE`), and, for a
+//! file, deletes no crate root (`CRATE_ROOT`) and leaves no child module file behind
+//! (`CHILD_MODULES_LEFT`); each open point is a warning, and a file only the lexical gate
+//! checked warns `SYNTAX_CHECK_LEXICAL_ONLY`.
 //!
 //! Three checks stand between the walk and a plan:
 //!
@@ -36,6 +45,7 @@
 mod extent;
 mod implicit;
 mod review;
+mod roots;
 mod surface;
 
 use crate::plan::{PlanBuilder, sha256_of};
@@ -1341,19 +1351,107 @@ fn planned(
         Vec::new()
     };
     affected.extend(findings.affected);
+    let exported = exported_members(call.walk, closure);
+    let mut completeness = completeness(cuts, sources, !affected.is_empty(), &findings.notes);
+    completeness.open_if(!exported.is_empty(), "EXTERNAL_CONSUMERS_POSSIBLE");
     json!({
         "status": "PLANNED",
         "scope": scope_name(call.scope),
-        "completeness": "PARTIAL",
+        "completeness": completeness.label(),
         "symbol": call.label,
         "deleted": member_rows(call.walk, closure),
         "kept": kept_rows(call.walk, kept),
         "affected": outsider_rows(call.walk, &affected),
         "unexplainedOccurrences": findings.notes,
+        "externalConsumers": exported,
         "plan": plan,
-        "warnings": ["GRAPH_PROVEN_USES_ONLY", "NAME_OCCURRENCES_CHECKED"],
-        "next": "apply with apply_edit_plan (preview -> confirm). Review kept, affected and unexplainedOccurrences before confirming.",
+        "warnings": completeness.warnings(),
+        "next": "apply with apply_edit_plan (preview -> confirm). Review kept, affected, \
+                 unexplainedOccurrences and externalConsumers before confirming.",
     })
+}
+
+/// The callees and handlers the walk took in that are exported (`pub`, `export`): no use edge
+/// in the repository reaches them from outside the closure, but a consumer outside the
+/// repository is invisible, so that they serve the closure alone is not proven. They are deleted
+/// as the closure asks, and the plan stays `PARTIAL` (`EXTERNAL_CONSUMERS_POSSIBLE`) — the
+/// evidence `remove_duplicates` keeps such a copy for and `extract_duplicate` refuses it on.
+fn exported_members(walk: &Walk<'_>, closure: &Closure) -> Vec<Value> {
+    closure
+        .order
+        .iter()
+        .filter(|index| {
+            matches!(
+                closure.roles.get(*index).copied(),
+                Some("callee" | "handler")
+            )
+        })
+        .filter_map(|index| {
+            let node = walk.graph.node_at(*index)?;
+            let exported = crate::evidence::Risk::assess(node, None)
+                .blocking()
+                .contains(&"EXTERNAL_CONSUMERS");
+            let span = node.span.as_ref()?;
+            exported.then(|| {
+                json!({
+                    "id": node.id.as_str(),
+                    "symbol": node.label.as_str(),
+                    "kind": node.kind.as_str(),
+                    "role": closure.roles.get(index).copied().unwrap_or("callee"),
+                    "file": span.file.as_str(),
+                    "line": span.start.line,
+                    "reason": "exported: no use inside this repository reaches it from outside \
+                               the closure, but consumers outside the repository are invisible",
+                })
+            })
+        })
+        .collect()
+}
+
+/// The plan's completeness. Every deletion already stands on its evidence — a proven extent, no
+/// use edge from outside the closure, no unexplained use of its name — or the plan was refused or
+/// the member kept. What can still be open: a file whose result only the lexical gate checked
+/// (or that does not parse at all), uses the plan leaves behind (`affected`: callers of a
+/// `connected` referrer, file-level uses), and the occurrences reported alongside the plan
+/// (`unexplainedOccurrences`: a referrer's other uses, a comment or string naming a deleted
+/// symbol, a file nobody read). The framework binding a deleted declaration carried goes with
+/// it, as asked, and is not open.
+fn completeness(
+    cuts: &[Cut],
+    sources: &Sources,
+    affected: bool,
+    notes: &[Value],
+) -> super::name_net::OpenPoints {
+    let mut completeness = super::name_net::OpenPoints::new();
+    let files = cuts
+        .iter()
+        .map(|cut| cut.file.as_str())
+        .collect::<BTreeSet<_>>();
+    for file in files {
+        match sources
+            .text(file)
+            .and_then(|text| extent::without(text, file, cuts))
+        {
+            Some(after) => completeness.syntax(file, &after),
+            None => completeness.open(super::name_net::SYNTAX_CHECK_FAILED),
+        };
+    }
+    completeness.open_if(affected, "AFFECTED_USES_REMAIN");
+    let count = |note: &Value, key: &str| note.get(key).and_then(Value::as_u64).unwrap_or(0);
+    for note in notes {
+        let unread = note
+            .get("unreadableFiles")
+            .and_then(Value::as_array)
+            .is_some_and(|files| !files.is_empty());
+        completeness
+            .open_if(
+                count(note, "unexplainedCodeCount") > 0,
+                "UNEXPLAINED_OCCURRENCES",
+            )
+            .open_if(count(note, "uncertainTextCount") > 0, "UNCERTAIN_TEXT")
+            .open_if(unread, "UNREADABLE_FILES");
+    }
+    completeness
 }
 
 fn plan_of(cuts: &[Cut], sources: &Sources) -> Result<Value, Value> {
@@ -1519,7 +1617,24 @@ fn delete_contained_files(state: &RepositoryState, label: &str, scope: Scope) ->
             &outsiders,
         );
     }
+    let root = roots::crate_root(state, label);
+    if scope == Scope::Exclusive
+        && let Some(reason) = root.as_deref()
+    {
+        return blocked(
+            graph,
+            scope,
+            label,
+            &format!(
+                "{reason}: Cargo builds it with no `mod` line or graph edge naming it, so \
+                 deleting it removes that target, and a manifest left with no target does not \
+                 build. Exclusive mode refuses so other contracts stay intact. Nothing was planned."
+            ),
+            &[],
+        );
+    }
     let mut builder = PlanBuilder::new("delete_closure");
+    let mut children = Vec::new();
     for path in &paths {
         let Some(text) = crate::evidence::read_source(state.root(), path) else {
             return json!({
@@ -1527,6 +1642,7 @@ fn delete_contained_files(state: &RepositoryState, label: &str, scope: Scope) ->
                 "reason": format!("{path} could not be read, so no deletion was planned"),
             });
         };
+        children.extend(roots::out_of_line_modules(path, &text));
         builder = builder.delete_path(path, &sha256_of(&text));
     }
     let imports = super::delete_imports::statement_spans(state, &paths, &[], &[]);
@@ -1535,6 +1651,10 @@ fn delete_contained_files(state: &RepositoryState, label: &str, scope: Scope) ->
         Ok(cuts) => extent::merged(cuts),
         Err(refusal) => return refusal,
     };
+    let (module, net) = module_net(state, label, &cuts);
+    if scope == Scope::Exclusive && module_in_use(&net) {
+        return module_unproven(scope, label, &module, &net);
+    }
     if let Some(refusal) = gate(scope, label, &cuts, &sources) {
         return refusal;
     }
@@ -1547,18 +1667,113 @@ fn delete_contained_files(state: &RepositoryState, label: &str, scope: Scope) ->
     } else {
         Vec::new()
     };
-    json!({
+    let notes = module_notes(&module, &net);
+    let mut completeness = completeness(&cuts, &sources, !affected.is_empty(), &notes);
+    completeness
+        .open_if(root.is_some(), "CRATE_ROOT")
+        .open_if(!children.is_empty(), "CHILD_MODULES_LEFT");
+    let mut answer = json!({
         "status": "PLANNED",
         "scope": scope_name(scope),
-        "completeness": "PARTIAL",
+        "completeness": completeness.label(),
         "symbol": label,
         "deleted": file_rows(graph, &inside),
         "kept": [],
         "affected": affected,
+        "unexplainedOccurrences": notes,
         "plan": builder.build(),
-        "warnings": ["GRAPH_PROVEN_USES_ONLY"],
-        "next": "apply with apply_edit_plan (preview -> confirm). Review kept and affected before confirming.",
+        "warnings": completeness.warnings(),
+        "next": "apply with apply_edit_plan (preview -> confirm). Review affected and unexplainedOccurrences before confirming.",
+    });
+    if let Some(object) = answer.as_object_mut() {
+        if let Some(reason) = root {
+            object.insert("crateRoot".to_owned(), reason.into());
+        }
+        if !children.is_empty() {
+            object.insert("childModules".to_owned(), Value::from(children));
+        }
+    }
+    answer
+}
+
+/// The answer for an exclusive file delete whose module name occurs where no edge explains it.
+fn module_unproven(
+    scope: Scope,
+    label: &str,
+    module: &str,
+    net: &super::name_net::NameNet,
+) -> Value {
+    json!({
+        "status": "UNPROVEN",
+        "scope": scope_name(scope),
+        "symbol": label,
+        "reason": format!(
+            "no graph edge from outside uses this file, but its module name `{module}` occurs \
+             where the graph cannot see: {}. Nothing was planned.",
+            net.summary(module)
+        ),
+        "unexplainedOccurrences": net.report(),
+        "outsiders": [],
     })
+}
+
+/// The module name's occurrences reported with a file delete, when there are any.
+fn module_notes(module: &str, net: &super::name_net::NameNet) -> Vec<Value> {
+    if net.is_clear() {
+        return Vec::new();
+    }
+    let mut note = net.report();
+    if let Some(object) = note.as_object_mut() {
+        object.insert("symbol".to_owned(), module.into());
+        object.insert("role".to_owned(), "module".into());
+    }
+    vec![note]
+}
+
+/// The name other code reaches a file's module by, and its occurrences that neither the file
+/// itself nor the plan's import cuts explain.
+///
+/// Graph edges miss a Rust path inside a macro argument, a dynamic `import()` or `require()` of a
+/// computed path, a plugin list that names the module in a string, an `importlib` call. The name
+/// is the file's stem, or its directory's for a `mod.rs`, `index.*` or `__init__.py`; a stem
+/// that is no identifier (`my-module`) is searched by its longest identifier part.
+fn module_net(
+    state: &RepositoryState,
+    path: &str,
+    cuts: &[Cut],
+) -> (String, super::name_net::NameNet) {
+    let normalized = path.replace('\\', "/");
+    let mut parts = normalized.rsplit('/');
+    let file = parts.next().unwrap_or_default();
+    let stem = file.split_once('.').map_or(file, |(stem, _)| stem);
+    let stem = if matches!(stem, "mod" | "index" | "__init__") {
+        parts.next().unwrap_or(stem)
+    } else {
+        stem
+    };
+    let module = stem
+        .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .max_by_key(|part| part.len())
+        .unwrap_or(stem)
+        .to_owned();
+    let mut explained = super::name_net::Explained::new();
+    explained.range(&normalized, 0, usize::MAX);
+    for cut in cuts {
+        explained.range(&cut.file, cut.start, cut.end);
+    }
+    let net = super::name_net::NameNet::scan(state, &module, &explained);
+    (module, net)
+}
+
+/// Code, a string, or a file nobody read: the module may still be reached. A comment is not a
+/// use; it is reported with the plan.
+fn module_in_use(net: &super::name_net::NameNet) -> bool {
+    !net.unexplained.is_empty()
+        || !net.unreadable.is_empty()
+        || net
+            .text
+            .iter()
+            .any(|found| found.occurrence.context == crate::lexical::Context::StringText)
 }
 
 fn indexes_in_files(graph: &Graph, paths: &[String]) -> BTreeSet<NodeIndex> {

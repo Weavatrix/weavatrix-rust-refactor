@@ -1302,6 +1302,85 @@ fn compiled_block(info: &str) -> bool {
         })
 }
 
+// ---------------------------------------------------------------------------------------------
+// OpenPoints from evidence
+// ---------------------------------------------------------------------------------------------
+
+/// The syntax gate checked only literals, delimiters and (for Python) block structure: code a
+/// compiler or interpreter rejects can pass it.
+pub(crate) const SYNTAX_CHECK_LEXICAL_ONLY: &str = "SYNTAX_CHECK_LEXICAL_ONLY";
+/// No syntax check exists for the edited file's language.
+pub(crate) const SYNTAX_CHECK_NOT_PERFORMED: &str = "SYNTAX_CHECK_NOT_PERFORMED";
+/// The edited file does not pass the syntax gate (it may not have passed it before the edit).
+pub(crate) const SYNTAX_CHECK_FAILED: &str = "SYNTAX_CHECK_FAILED";
+
+/// A plan's `OpenPoints`, decided from the evidence its operation gathered.
+///
+/// `COMPLETE` means every claim the plan makes is proven — the graph edges and parser ranges it
+/// rests on, the name net it ran, a real parse of every file it edits (Rust, by `syn`) — and
+/// nothing the plan leaves behind is unexplained. Each open point is recorded under the warning
+/// code that names it, and any one of them makes the plan `PARTIAL`; the codes are the answer's
+/// `warnings`, so a `PARTIAL` label always says why and a `COMPLETE` one carries none.
+///
+/// A candidate the operation leaves untouched with a stated reason — a kept copy, an import left
+/// in place — is not an open point: applying the plan does not depend on it.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct OpenPoints {
+    open: Vec<String>,
+}
+
+impl OpenPoints {
+    /// No open point yet.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records an open point under its warning code, once.
+    pub(crate) fn open(&mut self, warning: &str) -> &mut Self {
+        if !self.open.iter().any(|known| known == warning) {
+            self.open.push(warning.to_owned());
+        }
+        self
+    }
+
+    /// Records `warning` when `open` holds.
+    pub(crate) fn open_if(&mut self, open: bool, warning: &str) -> &mut Self {
+        if open {
+            self.open(warning);
+        }
+        self
+    }
+
+    /// What the syntax gate proves about `edited`, the full text of a file the plan writes, read
+    /// again rather than taken on trust: a `syn` parse proves it; the lexical gate is
+    /// [`SYNTAX_CHECK_LEXICAL_ONLY`]; a language with no check is [`SYNTAX_CHECK_NOT_PERFORMED`];
+    /// a file the gate refuses is [`SYNTAX_CHECK_FAILED`].
+    pub(crate) fn syntax(&mut self, path: &str, edited: &str) -> &mut Self {
+        use super::syntax_gate::{CheckKind, Syntax, check, check_kind};
+        let warning = match (check_kind(path), check(path, edited)) {
+            (CheckKind::Parsed, Syntax::Proven) => return self,
+            (CheckKind::Lexical, Syntax::Proven) => SYNTAX_CHECK_LEXICAL_ONLY,
+            (CheckKind::None, _) | (_, Syntax::Unchecked) => SYNTAX_CHECK_NOT_PERFORMED,
+            (_, Syntax::Refused(_)) => SYNTAX_CHECK_FAILED,
+        };
+        self.open(warning)
+    }
+
+    /// `COMPLETE` with no open point, `PARTIAL` otherwise.
+    pub(crate) fn label(&self) -> &'static str {
+        if self.open.is_empty() {
+            "COMPLETE"
+        } else {
+            "PARTIAL"
+        }
+    }
+
+    /// The open points, in the order they were recorded: the answer's `warnings`.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        self.open.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Explained, NameNet};
