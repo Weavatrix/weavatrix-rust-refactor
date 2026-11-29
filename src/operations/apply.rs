@@ -445,6 +445,9 @@ pub(super) fn apply_generated_plan(
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
+    // The recomputed plan carries no notes; what the preview said it left open rides beside
+    // the token the producing tool issued.
+    let previewed = tokens.notes(confirm_token);
     if let Some(refusal) = tokens.consume(confirm_token, &plan, root) {
         return refusal;
     }
@@ -452,7 +455,12 @@ pub(super) fn apply_generated_plan(
         Ok(tree) => tree,
         Err(refusal) => return refusal,
     };
-    write_plan(root, &tree, &plan, &PlanNotes::read(plan_value))
+    let notes = if previewed.is_null() {
+        PlanNotes::read(plan_value)
+    } else {
+        PlanNotes::read(&previewed)
+    };
+    write_plan(root, &tree, &plan, &notes)
 }
 
 /// `apply_edit_plan`: preview verifies, apply writes.
@@ -826,7 +834,8 @@ fn preview_plan(root: &Path, tree: &Worktree, plan: &EditPlan) -> Result<Preview
 /// A plan that moves, deletes or creates paths. When a destination's directory does not exist
 /// yet the worktree cannot dry-run the plan at all, so the checks it would have made — source
 /// and delete hashes, existence, the destination chain — are made by
-/// [`super::apply_paths::check`] before the text edits are dry-run on their own.
+/// [`super::apply_paths::check`], the worktree's own source rules by [`probe_sources`], and the
+/// text edits are dry-run on their own.
 fn preview_moves(root: &Path, tree: &Worktree, plan: &EditPlan) -> Result<Previewed, PreviewError> {
     let operations = as_worktree_plan(plan).map_err(PreviewError::Plan)?;
     match tree.dry_run_plan(&operations) {
@@ -836,6 +845,7 @@ fn preview_moves(root: &Path, tree: &Worktree, plan: &EditPlan) -> Result<Previe
         }
         Err(error) if destination_parent_missing(&error, plan) => {
             super::apply_paths::check(root, plan, "PREVIEW_BLOCKED").map_err(PreviewError::Plan)?;
+            probe_sources(root, tree, plan)?;
             let (files, total) =
                 preview_edits(tree, plan).map_err(|error| PreviewError::Tree(error, false))?;
             Ok((
@@ -845,6 +855,28 @@ fn preview_moves(root: &Path, tree: &Worktree, plan: &EditPlan) -> Result<Previe
             ))
         }
         Err(error) => Err(PreviewError::Tree(error, true)),
+    }
+}
+
+/// Dry-runs the plan with each destination in a new directory standing in an existing one, so
+/// the worktree checks every source — read-only, hard-linked, its filesystem, its hash — as it
+/// will at apply. A preview that passed must not be followed by an apply that fails on a source.
+/// A refusal that names a stand-in is about the stand-in, not the plan: the planned
+/// destinations were checked by [`super::apply_paths::check`].
+fn probe_sources(root: &Path, tree: &Worktree, plan: &EditPlan) -> Result<(), PreviewError> {
+    let Some((probe, stand_ins)) = super::apply_paths::rerooted(root, plan) else {
+        return Ok(());
+    };
+    let operations = as_worktree_plan(&probe).map_err(PreviewError::Plan)?;
+    match tree.dry_run_plan(&operations) {
+        Err(error)
+            if !error
+                .path()
+                .is_some_and(|path| stand_ins.contains_key(path)) =>
+        {
+            Err(PreviewError::Tree(error, true))
+        }
+        _ => Ok(()),
     }
 }
 

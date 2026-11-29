@@ -7,7 +7,10 @@
 //! preview had passed. This module makes those checks itself, from the same facts the worktree
 //! reads: every rename source and delete target exists as a regular file with the planned
 //! sha256, every destination is new, and every destination's parent chain stays inside the
-//! repository through real directories.
+//! repository through real directories. The worktree's own rules for a source (not read-only,
+//! not hard-linked, on the repository's filesystem) are then run by the worktree itself, on a
+//! copy of the plan whose new-directory destinations stand in an existing directory
+//! ([`rerooted`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -71,6 +74,95 @@ pub(super) fn planned_directories(root: &Path, plan: &EditPlan) -> Vec<String> {
     found.sort();
     found.dedup();
     found
+}
+
+/// The plan with every destination whose directory does not exist yet moved into the deepest
+/// directory of its path that does exist, under a name nothing in the repository or the plan
+/// uses, and the map from each such stand-in back to the planned destination. `None` when no
+/// destination needs one, or no free name was found.
+///
+/// The worktree can dry-run this plan: what it then checks about the sources — that each is a
+/// regular, writable, singly linked file on the repository's filesystem with the planned hash
+/// — is everything it will check at apply, made by the code that will make it, rather than a
+/// copy of those rules here. A refusal about a stand-in itself is not the plan's: the planned
+/// destinations are checked by [`check`].
+pub(super) fn rerooted(
+    root: &Path,
+    plan: &EditPlan,
+) -> Option<(EditPlan, BTreeMap<String, String>)> {
+    let mut taken = ["renames", "creates"]
+        .iter()
+        .flat_map(|key| entries(plan, key))
+        .filter_map(|entry| {
+            entry
+                .get("to")
+                .or_else(|| entry.get("path"))
+                .and_then(Value::as_str)
+        })
+        .map(portable_path_key)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut rerooted = plan.clone();
+    let mut stand_ins = BTreeMap::new();
+    for (key, field) in [("renames", "to"), ("creates", "path")] {
+        let Some(list) = rerooted
+            .extensions
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for entry in list {
+            let Some(path) = entry.get(field).and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            if missing_ancestors(root, &path).is_empty() {
+                continue;
+            }
+            let stand_in = stand_in(root, &path, &taken)?;
+            taken.insert(portable_path_key(&stand_in));
+            if let Some(object) = entry.as_object_mut() {
+                object.insert(field.to_owned(), stand_in.clone().into());
+            }
+            stand_ins.insert(stand_in, path);
+        }
+    }
+    (!stand_ins.is_empty()).then_some((rerooted, stand_ins))
+}
+
+/// A free path for `path` in the deepest of its ancestors that exists: its missing components
+/// joined with `.`, numbered when that name is taken.
+fn stand_in(root: &Path, path: &str, taken: &std::collections::BTreeSet<String>) -> Option<String> {
+    let components = path
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect::<Vec<_>>();
+    let parents = components.len().saturating_sub(1);
+    let mut existing = 0;
+    let mut cursor = root.to_path_buf();
+    for component in &components[..parents] {
+        cursor.push(component);
+        if !cursor.is_dir() {
+            break;
+        }
+        existing += 1;
+    }
+    let base = components[..existing].join("/");
+    let name = components[existing..].join(".");
+    (0..64).find_map(|attempt| {
+        let leaf = if attempt == 0 {
+            name.clone()
+        } else {
+            format!("{attempt}.{name}")
+        };
+        let candidate = if base.is_empty() {
+            leaf
+        } else {
+            format!("{base}/{leaf}")
+        };
+        let free = std::fs::symlink_metadata(root.join(&candidate)).is_err()
+            && !taken.contains(&portable_path_key(&candidate));
+        free.then_some(candidate)
+    })
 }
 
 fn entries<'plan>(plan: &'plan EditPlan, key: &str) -> &'plan [Value] {

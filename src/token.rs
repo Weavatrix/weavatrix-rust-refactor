@@ -146,6 +146,24 @@ impl TokenStore {
             .map(|plan| (plan, notes))
     }
 
+    /// Keeps `notes` beside a live confirmation that was issued without any.
+    ///
+    /// A planner that previews its own plan issues the token before its answer is complete;
+    /// the notes it then reports (completeness, uncertain references, warnings) are attached
+    /// here so whoever applies with the token alone still hears them. Notes already stored are
+    /// never replaced, and an unknown token is left alone.
+    pub fn attach_notes(&self, presented: &str, notes: Value) {
+        if notes.is_null() {
+            return;
+        }
+        if let Ok(mut issued) = self.0.lock()
+            && let Some(token) = issued.get_mut(presented)
+            && token.notes.is_null()
+        {
+            token.notes = notes;
+        }
+    }
+
     /// The notes a live confirmation was issued with, without spending it; `null` for an
     /// unknown token or one issued without notes.
     pub fn notes(&self, presented: Option<&str>) -> Value {

@@ -7,9 +7,11 @@
 //! keyword. Python is also checked for its block structure — an opener without an indented body,
 //! an unexpected indent, a dedent onto no enclosing level, tabs and spaces that disagree, a
 //! block header with no `:`, a line that ends on an operator — and for import statements in
-//! another language's syntax. JSON that does not parse as JSON (comments, trailing commas) falls
-//! back to the lexical check. A language with no tokenizer is reported as unchecked; a plan must
-//! not claim that check ran.
+//! another language's syntax. A `.jsonc` file and a `.json` file whose reader accepts comments
+//! (`tsconfig.json`, VS Code settings, …) are parsed as JSON with comments; any other `.json`
+//! file that was not strict JSON before the plan falls back to that parse, then to the lexical
+//! check. A file a plan creates gets no lexical fallback: new JSON must parse. A language with
+//! no tokenizer is reported as unchecked; a plan must not claim that check ran.
 //!
 //! The lexical checks are a floor, not a parser: they can pass a file a compiler rejects. They
 //! never fail a file the language accepts, which is what lets [`regression`] refuse an edit on
@@ -65,7 +67,11 @@ fn extension(path: &str) -> Option<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Check {
     Rust,
+    /// Strict JSON.
     Json,
+    /// JSON with `//` and `/* */` comments and trailing commas, as TypeScript and VS Code read
+    /// their configuration files.
+    Jsonc,
     /// The tokenizer's checks; `script` adds the JavaScript/TypeScript statement checks, which
     /// are left off for JSX, whose text content the tokenizer cannot tell from code.
     Tokens {
@@ -77,26 +83,47 @@ enum Check {
 /// The checks `path` gets, strongest first. A later check is a fallback for a file the
 /// stronger one refuses before any edit — JSON with comments, say — never a second opinion on a
 /// file the stronger one accepted.
+///
+/// A `.jsonc` file, and a `.json` file whose reader is known to accept comments (`tsconfig`,
+/// `jsconfig`, `VSCode` and dev-container settings, `ESLint`, Deno), is parsed as JSON with
+/// comments from the start: a comment added to one is not a break. Any other `.json` file is
+/// parsed strictly, and only a file that is already not strict JSON falls back to the JSONC
+/// parse.
 fn checks(path: &str) -> Vec<Check> {
     let Some(extension) = extension(path) else {
         return Vec::new();
     };
     let lower = extension.to_ascii_lowercase();
+    let lexical_json = Check::Tokens {
+        language: Language::JavaScript,
+        script: false,
+    };
     match lower.as_str() {
         "rs" => vec![Check::Rust],
-        "json" | "jsonc" => vec![
-            Check::Json,
-            Check::Tokens {
-                language: Language::JavaScript,
-                script: false,
-            },
-        ],
+        "jsonc" => vec![Check::Jsonc, lexical_json],
+        "json" if reads_comments(path) => vec![Check::Jsonc, lexical_json],
+        "json" => vec![Check::Json, Check::Jsonc, lexical_json],
         _ => Language::from_extension(&lower).map_or_else(Vec::new, |language| {
             let script = matches!(language, Language::JavaScript | Language::TypeScript)
                 && !matches!(lower.as_str(), "jsx" | "tsx");
             vec![Check::Tokens { language, script }]
         }),
     }
+}
+
+/// A `.json` file whose well-known reader accepts comments and trailing commas.
+fn reads_comments(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let mut parts = normalized.rsplit('/');
+    let name = parts.next().unwrap_or_default();
+    let in_vscode = parts.next() == Some(".vscode");
+    in_vscode
+        || name.starts_with("tsconfig")
+        || name.starts_with("jsconfig")
+        || matches!(
+            name,
+            "devcontainer.json" | ".devcontainer.json" | ".eslintrc.json" | "deno.json"
+        )
 }
 
 /// What one check said about one text.
@@ -110,8 +137,18 @@ enum Outcome {
 impl Check {
     const fn kind(self) -> CheckKind {
         match self {
-            Self::Rust | Self::Json => CheckKind::Parsed,
+            Self::Rust | Self::Json | Self::Jsonc => CheckKind::Parsed,
             Self::Tokens { .. } => CheckKind::Lexical,
+        }
+    }
+
+    /// The check in words, for a reason that says which one judged a file.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust parse",
+            Self::Json => "strict JSON parse",
+            Self::Jsonc => "JSON-with-comments parse",
+            Self::Tokens { .. } => "lexical check",
         }
     }
 
@@ -119,6 +156,7 @@ impl Check {
         match self {
             Self::Rust => rust_file(source),
             Self::Json => json_file(source),
+            Self::Jsonc => jsonc_file(source),
             Self::Tokens { language, script } => match lexical_error(source, language, script) {
                 Some(message) => Outcome::Fail(message),
                 None => Outcome::Pass,
@@ -156,19 +194,20 @@ pub(super) fn examine(path: &str, before: Option<&str>, after: &str) -> Examinat
     let weaker = |check: Check| {
         (check != strongest).then(|| {
             format!(
-                "it does not pass the {} check{}, so only the {} check ran",
-                strongest.kind().label(),
+                "it does not pass the {}{}, so the {} ({}) judged it",
+                strongest.name(),
                 if before.is_some() {
                     " (it did not before this plan either)"
                 } else {
                     ""
                 },
+                check.name(),
                 check.kind().label()
             )
         })
     };
     let Some(before) = before else {
-        return examine_new(&levels, after, &weaker);
+        return examine_new(strongest, &levels, after, &weaker);
     };
     let mut first_failure = None;
     let mut held = None;
@@ -192,9 +231,9 @@ pub(super) fn examine(path: &str, before: Option<&str>, after: &str) -> Examinat
                 || "the syntax check could not run".to_owned(),
                 |message| {
                     format!(
-                        "it did not pass the {} check before this plan ({message}), so no \
-                         check can tell what the plan breaks",
-                        strongest.kind().label()
+                        "it did not pass the {} before this plan ({message}), so no check can \
+                         tell what the plan breaks",
+                        strongest.name()
                     )
                 },
             )),
@@ -221,13 +260,22 @@ pub(super) fn examine(path: &str, before: Option<&str>, after: &str) -> Examinat
 
 /// A created file: the first check its content passes is its gate; failing every check is a
 /// regression reported in the strongest check's words.
+///
+/// Only checks as strong as the strongest one count. A fallback exists for a file that was
+/// already outside the strongest check before a plan touched it; a file the plan writes from
+/// nothing has no such history, so new JSON that no JSON parse accepts is refused rather than
+/// passed on the lexical check's word.
 fn examine_new(
+    strongest: Check,
     levels: &[Check],
     after: &str,
     weaker: &dyn Fn(Check) -> Option<String>,
 ) -> Examination {
     let mut first_failure = None;
-    for check in levels {
+    for check in levels
+        .iter()
+        .filter(|check| check.kind() == strongest.kind())
+    {
         match check.run(after) {
             Outcome::Pass => {
                 return Examination {
@@ -330,6 +378,106 @@ fn json_file(source: &str) -> Outcome {
     }
 }
 
+/// JSON with comments, as TypeScript and VS Code read it: `//` and `/* */` comments and a comma
+/// before a closing bracket are allowed. Both are blanked out — line breaks kept, so a parser
+/// error still names the right line — and the rest is parsed as strict JSON.
+fn jsonc_file(source: &str) -> Outcome {
+    match without_comments(source) {
+        Ok(text) => json_file(&text),
+        Err(message) => Outcome::Fail(message),
+    }
+}
+
+/// `source` with its comments and trailing commas replaced by spaces; an unterminated block
+/// comment is an error.
+fn without_comments(source: &str) -> Result<String, String> {
+    let characters = source.chars().collect::<Vec<_>>();
+    let mut blanked = String::with_capacity(source.len());
+    let mut index = 0;
+    let mut line = 1;
+    let mut in_string = false;
+    // Where in `blanked` the last comma outside a string sits, while only blanks follow it.
+    let mut comma = None;
+    while let Some(&character) = characters.get(index) {
+        let next = characters.get(index + 1).copied();
+        index += 1;
+        if in_string {
+            blanked.push(character);
+            match character {
+                '\\' => {
+                    if let Some(escaped) = next {
+                        blanked.push(escaped);
+                        index += 1;
+                    }
+                }
+                '"' => in_string = false,
+                '\n' => line += 1,
+                _ => {}
+            }
+            continue;
+        }
+        match (character, next) {
+            ('/', Some('/')) => {
+                blanked.push(' ');
+                while let Some(&skipped) = characters.get(index) {
+                    if matches!(skipped, '\n' | '\r') {
+                        break;
+                    }
+                    blanked.push(' ');
+                    index += 1;
+                }
+            }
+            ('/', Some('*')) => {
+                let opened = line;
+                blanked.push_str("  ");
+                index += 1;
+                loop {
+                    match characters.get(index).copied() {
+                        None => {
+                            return Err(format!("line {opened}: unterminated block comment"));
+                        }
+                        Some('*') if characters.get(index + 1) == Some(&'/') => {
+                            blanked.push_str("  ");
+                            index += 2;
+                            break;
+                        }
+                        Some(kept @ ('\n' | '\r')) => {
+                            if kept == '\n' {
+                                line += 1;
+                            }
+                            blanked.push(kept);
+                            index += 1;
+                        }
+                        Some(_) => {
+                            blanked.push(' ');
+                            index += 1;
+                        }
+                    }
+                }
+            }
+            _ => {
+                match character {
+                    '"' => {
+                        in_string = true;
+                        comma = None;
+                    }
+                    ',' => comma = Some(blanked.len()),
+                    '}' | ']' => {
+                        if let Some(at) = comma.take() {
+                            blanked.replace_range(at..=at, " ");
+                        }
+                    }
+                    '\n' => line += 1,
+                    blank if blank.is_whitespace() => {}
+                    _ => comma = None,
+                }
+                blanked.push(character);
+            }
+        }
+    }
+    Ok(blanked)
+}
+
 /// `syn` runs on a thread of its own: its spans live in a thread-local source map that only
 /// a finished thread frees, and a long-running server checks every file it ever plans.
 fn rust_file(source: &str) -> Outcome {
@@ -411,12 +559,14 @@ fn lexical_error(source: &str, language: Language, script: bool) -> Option<Strin
 /// such a string on to its closing quote, so the bracket check alone never sees it.
 ///
 /// Python's triple-quoted strings may span lines and are skipped; JavaScript has none, and its
-/// template literals are not quoted with either character.
+/// template literals are not quoted with either character. A Python f-string (or 3.14 t-string)
+/// may break its line inside a `{…}` replacement field (PEP 701, Python 3.12), so only a break
+/// outside every field is refused there.
 fn single_line_string_error(source: &str, tokens: &[Token], script: bool) -> Option<String> {
-    for token in tokens
-        .iter()
-        .filter(|token| token.kind == TokenKind::String)
-    {
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind != TokenKind::String {
+            continue;
+        }
         let text = token.text(source);
         let Some(quote) = text
             .chars()
@@ -428,7 +578,14 @@ fn single_line_string_error(source: &str, tokens: &[Token], script: bool) -> Opt
         if !script && text.starts_with(&quote.to_string().repeat(3)) {
             continue;
         }
+        let formatted = !script
+            && index
+                .checked_sub(1)
+                .and_then(|previous| tokens.get(previous))
+                .is_some_and(|prefix| is_formatted_prefix(source, prefix, token));
         let mut line = token.line;
+        // How deep in replacement fields the scan is; always 0 outside an f-string.
+        let mut fields = 0_usize;
         let mut characters = text.chars().skip(1).peekable();
         while let Some(character) = characters.next() {
             match character {
@@ -443,6 +600,15 @@ fn single_line_string_error(source: &str, tokens: &[Token], script: bool) -> Opt
                     }
                     _ => {}
                 },
+                '{' if formatted => {
+                    if fields == 0 && characters.peek() == Some(&'{') {
+                        characters.next();
+                    } else {
+                        fields += 1;
+                    }
+                }
+                '}' if formatted && fields > 0 => fields -= 1,
+                '\n' if fields > 0 => line += 1,
                 '\n' => {
                     return Some(format!(
                         "line {line}: a {quote}-quoted string literal runs past the end of its line"
@@ -453,6 +619,18 @@ fn single_line_string_error(source: &str, tokens: &[Token], script: bool) -> Opt
         }
     }
     None
+}
+
+/// Whether `prefix`, the token right before a Python string, is a string prefix that makes it
+/// an f-string or t-string (`f`, `rf`, `Fr`, `t`, …), written flush against the quote.
+fn is_formatted_prefix(source: &str, prefix: &Token, string: &Token) -> bool {
+    if prefix.kind != TokenKind::Identifier || prefix.end != string.start {
+        return false;
+    }
+    let text = prefix.text(source);
+    text.len() <= 2
+        && text.chars().all(|letter| "rRbBuUfFtT".contains(letter))
+        && text.chars().any(|letter| "fFtT".contains(letter))
 }
 
 /// Whether the file holds JSX: a `</` or `/>` written as code. The tokenizer reads JSX text as
@@ -1137,7 +1315,7 @@ export default function () {}
     }
 
     #[test]
-    fn json_is_parsed_and_json_with_comments_falls_back_to_the_lexical_check() {
+    fn json_is_parsed_and_json_with_comments_falls_back_to_the_jsonc_parse() {
         assert_eq!(check_kind("package.json"), CheckKind::Parsed);
         assert_eq!(refused("package.json", "{\"a\": [1, 2]}\n"), None);
         assert_eq!(refused("package.json", "\u{feff}{\"a\": 1}\n"), None, "BOM");
@@ -1152,17 +1330,27 @@ export default function () {}
             "without a before, a file only the lexical check passes is not proven"
         );
         let jsonc = "{\n  // comment\n  \"a\": 1,\n}\n";
-        assert!(matches!(check("tsconfig.json", jsonc), Syntax::Unchecked));
-        let examined = examine("tsconfig.json", Some(jsonc), jsonc);
-        assert_eq!(examined.gate, CheckKind::Lexical);
+        // A plain .json file with comments: not strict JSON, so the JSONC parse judges it.
+        assert!(matches!(check("cfg/app.json", jsonc), Syntax::Unchecked));
+        let examined = examine("cfg/app.json", Some(jsonc), jsonc);
+        assert_eq!(examined.gate, CheckKind::Parsed);
         assert!(
             examined
                 .reason
-                .is_some_and(|reason| reason.contains("PARSED"))
+                .is_some_and(|reason| reason.contains("JSON-with-comments"))
         );
-        let broken = examine("tsconfig.json", Some(jsonc), "{\n  \"a\": [1,\n}\n");
-        assert_eq!(broken.gate, CheckKind::Lexical);
+        let broken = examine("cfg/app.json", Some(jsonc), "{\n  \"a\": [1,\n}\n");
+        assert_eq!(broken.gate, CheckKind::Parsed);
         assert!(broken.regression.is_some());
+        // JSON5 in a .json file passes no JSON parse; only the lexical check is left.
+        let unquoted = "{\n  a: 1,\n}\n";
+        let lexical = examine("cfg/app.json", Some(unquoted), "{\n  a: 2,\n}\n");
+        assert_eq!(lexical.gate, CheckKind::Lexical);
+        assert!(
+            lexical
+                .reason
+                .is_some_and(|reason| reason.contains("lexical check"))
+        );
         let lost_comma = examine(
             "a.json",
             Some("{\"a\": 1, \"b\": 2}"),
@@ -1194,5 +1382,82 @@ export default function () {}
         let none = examine("notes.toml", Some("a = 1"), "a = 2");
         assert_eq!(none.gate, CheckKind::None);
         assert_eq!(CheckKind::Lexical.label(), "LEXICAL");
+    }
+
+    #[test]
+    fn files_read_as_json_with_comments_take_comments() {
+        let strict = "{\n  \"a\": 1\n}\n";
+        let commented = "{\n  // a note\n  \"a\": 1, /* inline */\n}\n";
+        for path in [
+            "cfg/settings.jsonc",
+            "tsconfig.json",
+            "packages/web/tsconfig.build.json",
+            "jsconfig.json",
+            ".vscode/settings.json",
+            ".devcontainer/devcontainer.json",
+        ] {
+            assert_eq!(check_kind(path), CheckKind::Parsed, "{path}");
+            let examined = examine(path, Some(strict), commented);
+            assert_eq!(examined.gate, CheckKind::Parsed, "{path}");
+            assert!(examined.regression.is_none(), "{path}");
+            assert!(examined.reason.is_none(), "{path}: the strongest check ran");
+            let broken = examine(path, Some(strict), "{\n  \"a\": 1\n  \"b\": 2\n}\n");
+            assert!(
+                broken.regression.is_some(),
+                "{path}: a lost comma still breaks it"
+            );
+        }
+        assert!(
+            examine("cfg/app.json", Some(strict), commented)
+                .regression
+                .is_some(),
+            "a comment in a strict JSON file is a break"
+        );
+        let unterminated = examine(
+            "tsconfig.json",
+            Some(strict),
+            "{\n  /* open\n  \"a\": 1\n}\n",
+        );
+        assert!(unterminated.regression.is_some());
+        assert_eq!(
+            refused("tsconfig.json", "{\"a\": \"// not a comment\"}"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_created_json_file_must_parse_as_some_json() {
+        let missing_comma = examine("web/package.json", None, "{\"name\": \"x\" \"v\": \"1\"}\n");
+        assert_eq!(missing_comma.gate, CheckKind::Parsed);
+        assert!(missing_comma.regression.is_some());
+        let commented = examine("web/new.json", None, "{\n  // note\n  \"a\": 1\n}\n");
+        assert_eq!(commented.gate, CheckKind::Parsed);
+        assert!(commented.regression.is_none());
+        assert!(
+            commented
+                .reason
+                .is_some_and(|reason| reason.contains("strict JSON"))
+        );
+    }
+
+    #[test]
+    fn a_python_f_string_field_may_span_lines() {
+        assert_eq!(
+            refused("pkg/f.py", "value = 1\ngreeting = f\"{\n    value\n}\"\n"),
+            None
+        );
+        assert_eq!(
+            refused("pkg/f.py", "x = rf'{\n  a\n}' + Fr\"{{\" + t'{b\n}'\n"),
+            None
+        );
+        let reason = refused("pkg/f.py", "s = f\"one\ntwo {x}\"\n").expect("refused");
+        assert!(reason.contains("runs past the end of its line"), "{reason}");
+        let reason = refused("pkg/f.py", "s = f\"{{\n}}\"\n").expect("refused");
+        assert!(
+            reason.contains("runs past the end of its line"),
+            "an escaped brace opens no field: {reason}"
+        );
+        let reason = refused("pkg/f.py", "s = b\"{\n}\"\n").expect("refused");
+        assert!(reason.contains("runs past the end of its line"), "{reason}");
     }
 }

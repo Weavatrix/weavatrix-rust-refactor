@@ -473,8 +473,9 @@ fn every_written_file_reports_which_check_ran_and_a_lexical_one_is_named_in_a_wa
     assert_eq!(gate_name(&preview, "cfg/a.toml"), "NONE", "{preview:?}");
     assert_eq!(
         gate_name(&preview, "cfg/tsconfig.json"),
-        "LEXICAL",
-        "JSON with comments does not parse as JSON, so only the lexical check ran: {preview:?}"
+        "PARSED",
+        "TypeScript reads tsconfig.json as JSON with comments, and that is what parsed it: \
+         {preview:?}"
     );
     assert_eq!(
         gate_name(&preview, "src/broken.rs"),

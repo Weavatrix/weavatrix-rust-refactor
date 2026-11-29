@@ -179,7 +179,9 @@ fn completeness(
 ///
 /// The plan is what an agent hands to `apply_edit_plan`; notes left beside it in the planner's
 /// answer never reach the applier, which then cannot repeat them. The uncertain list is capped
-/// here as it is in an apply answer, with the full count beside it.
+/// here as it is in an apply answer, with the full count beside it: the larger of the list's
+/// length and the count the planner declared (`uncertainCount` or `uncertainReferenceCount`),
+/// since a planner's own list is often capped already.
 pub(super) fn stamp_into_plan(answer: &mut Value) {
     let Some(object) = answer.as_object_mut() else {
         return;
@@ -192,7 +194,15 @@ pub(super) fn stamp_into_plan(answer: &mut Value) {
         .get("uncertainReferences")
         .or_else(|| object.get("uncertain"))
         .and_then(Value::as_array)
-        .cloned();
+        .cloned()
+        .unwrap_or_default();
+    let declared = ["uncertainCount", "uncertainReferenceCount"]
+        .iter()
+        .filter_map(|key| object.get(*key).and_then(Value::as_u64))
+        .filter_map(|count| usize::try_from(count).ok())
+        .max()
+        .unwrap_or(0);
+    let total = uncertain.len().max(declared);
     let warnings = object
         .get("warnings")
         .filter(|value| value.is_array())
@@ -208,18 +218,18 @@ pub(super) fn stamp_into_plan(answer: &mut Value) {
     {
         plan.insert("completeness".to_owned(), completeness);
     }
-    if let Some(uncertain) = uncertain
-        && !uncertain.is_empty()
-        && !plan.contains_key("uncertainReferences")
-    {
-        let total = uncertain.len();
+    if total > 0 && !plan.contains_key("uncertainReferences") {
         plan.insert(
             "uncertainReferences".to_owned(),
             Value::Array(uncertain.into_iter().take(UNCERTAIN_LISTED).collect()),
         );
-        if total > UNCERTAIN_LISTED {
-            plan.insert("uncertainReferenceCount".to_owned(), json!(total));
-        }
+    }
+    let listed = plan
+        .get("uncertainReferences")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if total > listed && !plan.contains_key("uncertainReferenceCount") {
+        plan.insert("uncertainReferenceCount".to_owned(), json!(total));
     }
     if let Some(warnings) = warnings
         && warnings
@@ -231,9 +241,64 @@ pub(super) fn stamp_into_plan(answer: &mut Value) {
     }
 }
 
+/// Stores the notes a planner's answer stamped into its plan beside the confirmation that
+/// answer carries, when the planner previewed its own plan and issued the token itself.
+///
+/// The planner issues its token before it has finished its answer, so the token knew nothing
+/// of the plan being `PARTIAL`; an agent that then applies with the token alone — through
+/// `apply_edit_plan` or the planner's own apply mode — must still be told.
+pub(super) fn attach_to_token(answer: &Value, tokens: &crate::token::TokenStore) {
+    let (Some(token), Some(plan)) = (
+        answer.get("confirmToken").and_then(Value::as_str),
+        answer.get("plan"),
+    ) else {
+        return;
+    };
+    let carried = PlanNotes::carried(plan);
+    if carried.as_object().is_some_and(|notes| !notes.is_empty()) {
+        tokens.attach_notes(token, carried);
+    }
+}
+
+/// Repeats the notes a confirmation was issued with on an `APPLIED` answer that a writer other
+/// than `apply_edit_plan`'s produced and that does not say them yet. Its own warnings are kept,
+/// after the plan's; a `PARTIAL` plan's `next` says so first.
+pub(super) fn repeat_on_apply(answer: &mut Value, notes: &Value) {
+    if notes.is_null()
+        || answer.get("status").and_then(Value::as_str) != Some("APPLIED")
+        || answer.get("completeness").is_some()
+    {
+        return;
+    }
+    let read = PlanNotes::read(notes);
+    let own = match answer.get("warnings") {
+        Some(Value::Array(entries)) => entries.iter().map(text_of).collect(),
+        _ => Vec::new(),
+    };
+    read.record(answer, own);
+    if read.partial()
+        && let Some(object) = answer.as_object_mut()
+    {
+        let next = object
+            .get("next")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        object.insert(
+            "next".to_owned(),
+            format!(
+                "the plan was PARTIAL: the uncertainReferences it lists were not changed and may \
+                 still need it; build and test. {next}"
+            )
+            .trim_end()
+            .into(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PlanNotes, UNCERTAIN_LISTED, stamp_into_plan};
+    use super::{PlanNotes, UNCERTAIN_LISTED, repeat_on_apply, stamp_into_plan};
     use blazingly_json::{Value, json};
 
     fn recorded(plan: &Value) -> Value {
@@ -291,5 +356,46 @@ mod tests {
         );
         assert_eq!(plan.get("uncertainReferenceCount"), Some(&json!(30)));
         assert_eq!(plan.get("warnings"), Some(&json!(["kept"])));
+    }
+
+    #[test]
+    fn a_planners_declared_count_wins_over_its_capped_list() {
+        let mut answer = json!({
+            "status": "PLANNED",
+            "completeness": "PARTIAL",
+            "uncertainReferences": (0..5).map(|line| json!({"line": line})).collect::<Vec<_>>(),
+            "uncertainCount": 210,
+            "plan": {"schemaVersion": "weavatrix.edit-plan.v1"},
+        });
+        stamp_into_plan(&mut answer);
+        let plan = answer.get("plan").expect("plan");
+        assert_eq!(plan.get("uncertainReferenceCount"), Some(&json!(210)));
+        let recorded = recorded(plan);
+        assert_eq!(recorded.get("uncertainReferenceCount"), Some(&json!(210)));
+        assert_eq!(
+            recorded.get("uncertainReferencesTruncated"),
+            Some(&json!(true))
+        );
+    }
+
+    #[test]
+    fn an_apply_answer_without_notes_gets_the_tokens() {
+        let mut applied = json!({"status": "APPLIED", "next": "undo with rollback_last_apply."});
+        repeat_on_apply(
+            &mut applied,
+            &json!({"completeness": "PARTIAL", "uncertainReferences": [{"line": 1}],
+                    "warnings": ["GRAPH_PROVEN_SITES_ONLY"]}),
+        );
+        assert_eq!(applied.get("completeness"), Some(&json!("PARTIAL")));
+        assert_eq!(applied.get("uncertainReferenceCount"), Some(&json!(1)));
+        assert!(
+            applied
+                .get("next")
+                .and_then(Value::as_str)
+                .is_some_and(|next| next.starts_with("the plan was PARTIAL"))
+        );
+        let mut refused = json!({"status": "STALE"});
+        repeat_on_apply(&mut refused, &json!({"completeness": "PARTIAL"}));
+        assert!(refused.get("completeness").is_none());
     }
 }
