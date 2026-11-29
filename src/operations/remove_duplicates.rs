@@ -282,11 +282,13 @@ impl Planner<'_, '_> {
         clusters
     }
 
+    /// Later copies in the scope of the first: only the last definition is live, and the copies
+    /// are equal, so one goes unless something runs each copy where it is written.
     fn same_scope(&mut self, cluster: &[usize]) {
         let first = &self.decls[cluster[0]];
         for &mate in &cluster[1..] {
             let decl = &self.decls[mate];
-            if let Some(bound) = &decl.bound {
+            if let Some(bound) = &decl.each_copy_bound {
                 self.verdicts.keep(mate, format!("never removed: {bound}"));
             } else {
                 self.verdicts.delete(

@@ -779,24 +779,26 @@ mod tests {
 
     #[test]
     fn a_bodyless_typescript_member_without_a_semicolon_does_not_reach_the_next_member() {
+        // `locate` ends a bodyless member at its line break; the range a `;`-and-brace matcher
+        // measured ran on to the end of the next body, which the net still has to catch.
         let cases = [
             (
                 "export abstract class Shape {\n  abstract area(): number\n  describe(): string {\n    return 'shape'\n  }\n}\n",
                 "area",
                 2,
-                Some(3),
+                Some(("'shape'\n  }", 3)),
             ),
             (
                 "export abstract class Shape {\n  abstract area(): Promise<number>\n}\nexport function f() {\n  return 1\n}\n",
                 "area",
                 2,
-                Some(3),
+                Some(("return 1\n}", 3)),
             ),
             (
                 "declare function legacy(): void\n\nexport function modern(): number {\n  return 1\n}\n",
                 "legacy",
                 1,
-                Some(3),
+                Some(("return 1\n}", 3)),
             ),
             (
                 "export class Widget\n  extends Base<\n    Props,\n    State\n  >\n  implements Shape {\n  render() {}\n}\n",
@@ -811,11 +813,24 @@ mod tests {
                 None,
             ),
         ];
-        for (source, name, line, escape) in cases {
+        for (source, name, line, overlong) in cases {
             let range = locate(source, "src/a.ts", name, line).expect("located");
+            assert_eq!(header_escape(source, "src/a.ts", &range), None, "{source}");
+            let Some((tail, escape)) = overlong else {
+                continue;
+            };
             assert_eq!(
-                header_escape(source, "src/a.ts", &range),
-                escape,
+                source[..range.end].matches('\n').count() + 1,
+                line as usize,
+                "the member ends on its own line: {source}"
+            );
+            let stretched = crate::declaration::DeclarationRange {
+                end: source.find(tail).expect("tail") + tail.len(),
+                ..range
+            };
+            assert_eq!(
+                header_escape(source, "src/a.ts", &stretched),
+                Some(escape),
                 "{source}"
             );
         }

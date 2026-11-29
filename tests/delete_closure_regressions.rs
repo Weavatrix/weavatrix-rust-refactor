@@ -187,7 +187,8 @@ fn an_object_literal_method_is_cut_with_its_separating_comma() {
 }
 
 /// `abstract area(): number` has no `;` and no body, so its measured end was `describe()`'s
-/// closing brace: the plan deleted `describe` too, without listing it.
+/// closing brace: the plan deleted `describe` too, without listing it. A line break ends it, so
+/// the plan deletes that one line and nothing of `describe`.
 #[test]
 fn a_typescript_member_without_semicolon_is_not_measured_into_the_next_member() {
     let shape = "export abstract class Shape {\n  abstract area(): number\n  describe(): string {\n    return 'shape'\n  }\n}\n";
@@ -196,15 +197,19 @@ fn a_typescript_member_without_semicolon_is_not_measured_into_the_next_member() 
         "ts-abstract",
         &[PACKAGE, ("src/c.ts", shape), ("src/d.ts", user)],
     );
-    let (answer, _) = plan_for(&root, "src/c.ts", "area");
-    assert_refused(&answer, "BLOCKED", "abstract member");
-    assert!(reason(&answer).contains("not proven"), "{answer:?}");
-    assert_eq!(read(&root, "src/c.ts"), shape);
+    let (answer, state) = plan_for(&root, "src/c.ts", "area");
+    assert_eq!(status(&answer), "PLANNED", "abstract member: {answer:?}");
+    assert_eq!(labels(&answer, "deleted"), vec!["area".to_owned()]);
+    apply(&state, &answer);
+    assert_eq!(
+        read(&root, "src/c.ts"),
+        "export abstract class Shape {\n  describe(): string {\n    return 'shape'\n  }\n}\n"
+    );
 }
 
 /// `declare function legacy(): void` was measured to the end of the next function, which the
-/// plan then absorbed as `contained`. As the selection it is refused; as a callee it stays, and
-/// the next function is never touched.
+/// plan then absorbed as `contained`. A line break ends it: as the selection or as a callee it
+/// goes alone, and the next function is never touched.
 #[test]
 fn a_declare_function_without_semicolon_never_takes_the_next_function() {
     let module =
@@ -214,9 +219,18 @@ fn a_declare_function_without_semicolon_never_takes_the_next_function() {
         "ts-declare",
         &[PACKAGE, ("src/a.ts", module), ("src/b.ts", user)],
     );
-    let (answer, _) = plan_for(&root, "src/a.ts", "legacy");
-    assert_refused(&answer, "BLOCKED", "declare as selection");
-    assert!(!labels(&answer, "deleted").contains(&"modern".to_owned()));
+    let (answer, state) = plan_for(&root, "src/a.ts", "legacy");
+    assert_eq!(
+        status(&answer),
+        "PLANNED",
+        "declare as selection: {answer:?}"
+    );
+    assert_eq!(labels(&answer, "deleted"), vec!["legacy".to_owned()]);
+    apply(&state, &answer);
+    assert_eq!(
+        read(&root, "src/a.ts"),
+        "export function modern(): number {\n  return 1\n}\n"
+    );
 
     let caller = "declare function legacy(): void\n\nexport function modern(): number {\n  return 1\n}\n\nexport function seed() {\n  legacy()\n}\n";
     let root = fixture(
@@ -227,10 +241,6 @@ fn a_declare_function_without_semicolon_never_takes_the_next_function() {
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
     assert!(
         !labels(&answer, "deleted").contains(&"modern".to_owned()),
-        "{answer:?}"
-    );
-    assert!(
-        kept_reason(&answer, "legacy").is_some_and(|why| why.contains("not proven")),
         "{answer:?}"
     );
     apply(&state, &answer);

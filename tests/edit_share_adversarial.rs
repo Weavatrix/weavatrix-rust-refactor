@@ -333,8 +333,9 @@ fn bodyless_typescript_variants_end_at_their_own_line() {
         first_before(&answer),
         "abstract load(): Promise<Array<number>>"
     );
+    // The line break after the closed type argument list ends the signature: a proven end.
     assert!(
-        warnings(&answer).contains(&"DECLARATION_END_UNPROVEN".to_owned()),
+        !warnings(&answer).contains(&"DECLARATION_END_UNPROVEN".to_owned()),
         "{answer:?}"
     );
 

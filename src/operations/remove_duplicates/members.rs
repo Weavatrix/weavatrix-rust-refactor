@@ -36,6 +36,10 @@ pub(super) struct Decl {
     pub removal: Option<(usize, usize)>,
     /// What calls it without naming it: an entry point or a framework binding.
     pub bound: Option<String>,
+    /// What runs *this copy* where it is written — an attribute, a decorator, a Go `init` — as
+    /// opposed to a name the runtime calls (`main`, `__str__`), which reaches only the last of
+    /// several definitions in one scope.
+    pub each_copy_bound: Option<String>,
     /// Why no evidence inside this repository can clear it: exported, or loads code dynamically.
     pub pinned: Option<&'static str>,
     /// Whether a use edge from outside its own declaration targets it.
@@ -99,6 +103,8 @@ pub(super) fn declarations(state: &RepositoryState, sources: &mut Sources<'_>) -
             None
         };
         let bound = binding(name, leading).or_else(|| runtime_bound(&file, name, leading));
+        // `binding` with no name reads the attached attributes and decorators alone.
+        let each_copy_bound = binding("", leading).or_else(|| runtime_bound(&file, name, leading));
         let attached = attached(&file, leading);
         found.push(Decl {
             id: node.id.as_str().to_owned(),
@@ -114,6 +120,7 @@ pub(super) fn declarations(state: &RepositoryState, sources: &mut Sources<'_>) -
             attached,
             removal: removal_span(&source, &range),
             bound,
+            each_copy_bound,
             pinned,
             used,
             uses: sites,

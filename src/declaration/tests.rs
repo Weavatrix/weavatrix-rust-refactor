@@ -198,15 +198,19 @@ fn a_declaration_sharing_a_line_takes_only_itself_and_the_blanks_beside_it() {
         removed(source, "src/lib.rs", "a", 1),
         "fn b() -> u32 { 2 }\nfn c() {}\n"
     );
+    // The blank between `a` and `b` belongs to `a`'s span, so the two spans never overlap; `b`
+    // alone leaves it behind as a trailing blank.
     assert_eq!(
         removed(source, "src/lib.rs", "b", 1),
-        "fn a() -> u32 { 1 }\nfn c() {}\n"
+        "fn a() -> u32 { 1 } \nfn c() {}\n"
     );
     let crlf = "fn a() {} fn b() {}  \r\nfn c() {}\r\n";
     assert_eq!(
         removed(crlf, "src/lib.rs", "b", 1),
-        "fn a() {}\r\nfn c() {}\r\n"
+        "fn a() {} \r\nfn c() {}\r\n"
     );
+    let nested = "impl A { fn b() -> u32 { 2 } }\n";
+    assert_eq!(removed(nested, "src/lib.rs", "b", 1), "impl A {}\n");
     let javascript = "function helper() { return 1 } export function user() { return helper() }\n";
     assert_eq!(
         removed(javascript, "src/a.mjs", "helper", 1),
@@ -670,4 +674,536 @@ fn a_declaration_without_a_proven_body_has_no_body_range() {
         end_proven: true,
     };
     assert_eq!(body_range("fn one() {}\n", "src/lib.rs", &stale), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rust qualifiers the parser span leaves out
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_rust_abi_and_every_qualifier_before_fn_belong_to_the_declaration() {
+    // The parser starts `extern "C" fn` at `fn`; a deletion from there leaves `extern "C"` to
+    // swallow the next item and the build fails.
+    for head in [
+        "extern \"C\" fn gone",
+        "extern \"system\" fn gone",
+        "extern fn gone",
+        "pub extern \"C\" fn gone",
+        "pub(crate) extern \"C\" fn gone",
+        "pub(in crate::a) unsafe extern \"C\" fn gone",
+        "unsafe extern \"C-unwind\" fn gone",
+        "pub const unsafe fn gone",
+        "pub(crate) const fn gone",
+        "const fn gone",
+        "pub async unsafe fn gone",
+    ] {
+        let source =
+            format!("fn keep() {{}}\n\n{head}() -> u8 {{\n    1\n}}\n\npub fn after() {{}}\n");
+        let range = located(&source, "src/lib.rs", "gone", 3);
+        assert!(range.end_proven, "{head}: {range:?}");
+        assert_eq!(
+            text(&source, &range),
+            format!("{head}() -> u8 {{\n    1\n}}"),
+            "{head}"
+        );
+        assert_eq!(
+            removed(&source, "src/lib.rs", "gone", 3),
+            "fn keep() {}\n\npub fn after() {}\n",
+            "{head}"
+        );
+    }
+    let attributed =
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn gone() -> u8 {\n    1\n}\n\npub fn after() {}\n";
+    let range = located(attributed, "src/lib.rs", "gone", 2);
+    assert_eq!(range.leading, 0, "{range:?}");
+    assert_eq!(
+        removed(attributed, "src/lib.rs", "gone", 2),
+        "pub fn after() {}\n"
+    );
+}
+
+#[test]
+fn a_line_above_joins_a_declaration_only_when_it_can_belong_to_nothing_else() {
+    // Each case starts at `at`, the way the parser's span does; `want` is where the range
+    // starts once the lines above are weighed.
+    for (path, source, at, want) in [
+        // Rust qualifiers above `fn`, across a blank line too.
+        (
+            "src/a.rs",
+            "pub(crate) unsafe\nfn gone() {}\n",
+            "fn gone",
+            "pub(crate) unsafe",
+        ),
+        ("src/a.rs", "pub\n\nfn gone() {}\n", "fn gone", "pub"),
+        // What ends the item above never does.
+        (
+            "src/a.rs",
+            "fn keep() {}\nfn gone() {}\n",
+            "fn gone",
+            "fn gone",
+        ),
+        (
+            "src/a.rs",
+            "const K: u8 = 1;\nfn gone() {}\n",
+            "fn gone",
+            "fn gone",
+        ),
+        (
+            "src/a.rs",
+            "#[inline]\nfn gone() {}\n",
+            "fn gone",
+            "fn gone",
+        ),
+        // GNU-style C: a return type alone at the margin above a name at the margin.
+        (
+            "src/a.c",
+            "static char *\ncompute(void)\n{\n}\n",
+            "compute",
+            "static char *",
+        ),
+        (
+            "src/a.c",
+            "int\n*compute(void)\n{\n}\n",
+            "compute",
+            "int\n*compute",
+        ),
+        // An access specifier, a statement, a type before the name on its own line, an indented
+        // line or a comment are not a return type.
+        (
+            "src/a.cpp",
+            "class A {\npublic:\nA();\n};\n",
+            "A();",
+            "A();",
+        ),
+        (
+            "src/a.c",
+            "int x;\ncompute(void)\n{\n}\n",
+            "compute",
+            "compute",
+        ),
+        (
+            "src/a.c",
+            "FOO_DECLARE\nint compute(void);\n",
+            "compute",
+            "int compute",
+        ),
+        (
+            "src/a.c",
+            "  int\ncompute(void)\n{\n}\n",
+            "compute",
+            "compute",
+        ),
+        (
+            "src/a.c",
+            "/* int */\ncompute(void)\n{\n}\n",
+            "compute",
+            "compute",
+        ),
+        // A template header goes with what it templates, at any indentation.
+        (
+            "src/a.hpp",
+            "struct S {\n  template <typename T, typename U = std::vector<T>>\n  void put(T value);\n};\n",
+            "put",
+            "template <typename T",
+        ),
+    ] {
+        let start = source.find(at).expect("start");
+        let range = super::range_from(source, path, start).expect("a range");
+        assert!(
+            source[range.start..].starts_with(want),
+            "{source:?} from {at:?}: starts at {:?}",
+            &source[range.start..]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Literals the tokenizer misreads
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn attributes_and_docs_after_a_misread_byte_string_stay_attached() {
+    // `b"\""` and `br"\"` open a phantom string in the tokenizer that swallows every attribute
+    // after them, so `#[test]` and `#[must_use]` were left behind by a deletion.
+    for (literal, line_ending) in [
+        ("b\"\\\"\"", "\n"),
+        ("b\"\\\"\"", "\r\n"),
+        ("br\"\\\"", "\n"),
+        ("br#\"a\"b\"#", "\n"),
+        ("cr\"\\\"", "\n"),
+    ] {
+        let source = [
+            "fn quote() -> usize {",
+            &format!("    {literal}.len()"),
+            "}",
+            "",
+            "/// Docs.",
+            "#[must_use]",
+            "#[inline]",
+            "pub fn kept() -> u8 {",
+            "    2",
+            "}",
+            "",
+            "#[test]",
+            "fn checks() {",
+            "    assert_eq!(kept(), 2);",
+            "}",
+            "",
+        ]
+        .join(line_ending);
+        let kept = located(&source, "src/lib.rs", "kept", 8);
+        assert!(kept.end_proven, "{literal}: {kept:?}");
+        assert!(
+            leading_text(&source, &kept).starts_with("/// Docs."),
+            "{literal}: {:?}",
+            leading_text(&source, &kept)
+        );
+        assert!(text(&source, &kept).ends_with(&format!("    2{line_ending}}}")));
+        let checks = located(&source, "src/lib.rs", "checks", 13);
+        assert!(checks.end_proven, "{literal}: {checks:?}");
+        assert!(
+            leading_text(&source, &checks).starts_with("#[test]"),
+            "{literal}: {:?}",
+            leading_text(&source, &checks)
+        );
+        let after = removed(&source, "src/lib.rs", "checks", 13);
+        assert!(!after.contains("#[test]"), "{literal}: {after:?}");
+        let after = removed(&source, "src/lib.rs", "kept", 8);
+        assert!(
+            !after.contains("#[must_use]") && !after.contains("Docs"),
+            "{literal}: {after:?}"
+        );
+    }
+}
+
+#[test]
+fn locating_every_declaration_of_a_file_lexes_it_again_at_most_once() {
+    // A second full lex on every locate made callers that locate every function quadratic.
+    let functions = 30;
+    let mut misread = String::from("fn quote() -> u8 {\n    b\"\\\"\"[0]\n}\n");
+    let mut plain = String::from("fn quote() -> char {\n    '\"'\n}\n");
+    for index in 0..functions {
+        let item = format!("\nfn f{index}() -> &'static str {{\n    \"}}{index}\"\n}}\n");
+        misread.push_str(&item);
+        plain.push_str(&item);
+    }
+    for (source, lexes) in [(&plain, 0), (&misread, 1)] {
+        let before = super::lexed::lexes();
+        for index in 0..functions {
+            let name = format!("f{index}");
+            let at = source.find(&format!("fn {name}()")).expect("function");
+            let line = u32::try_from(source[..at].matches('\n').count() + 1).expect("line");
+            let range = located(source, "src/lib.rs", &name, line);
+            assert!(range.end_proven, "{name}: {range:?}");
+            assert!(
+                text(source, &range).ends_with(&format!("\"}}{index}\"\n}}")),
+                "{name}: {range:?}"
+            );
+        }
+        assert!(super::lexed::lexes() - before <= lexes, "{source:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The line selects the declaration
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_same_named_declaration_on_another_line_is_never_taken_for_the_one_on_the_line() {
+    // The parser does not record `const fn new` under its name, so the only `new` it reports
+    // is `B::new`, six lines below.
+    for head in ["pub const fn", "pub const unsafe fn", "const fn"] {
+        let source = format!(
+            "pub struct A;\npub struct B;\n\nimpl A {{\n    {head} new() -> Self {{\n        A\n    }}\n}}\n\nimpl B {{\n    pub fn new() -> Self {{\n        B\n    }}\n}}\n"
+        );
+        let range = located(&source, "src/lib.rs", "new", 5);
+        assert_eq!(
+            text(&source, &range),
+            format!("{head} new() -> Self {{\n        A\n    }}"),
+            "{head}"
+        );
+        let other = located(&source, "src/lib.rs", "new", 11);
+        assert!(text(&source, &other).contains("        B\n"), "{other:?}");
+    }
+    // A signature split after `fn`: the graph names the identifier's line, the parser the
+    // keyword's, and the parser's declaration is still the one.
+    let split = "impl A {\n    pub fn\n    j() -> u32 {\n        1\n    }\n}\n";
+    if let Some(range) = locate(split, "src/lib.rs", "j", 3) {
+        assert!(
+            text(split, &range).starts_with("pub fn\n    j()"),
+            "{range:?}"
+        );
+    }
+    // A container that shares the name does not cover a member's line.
+    let python = "class run:\n    x = 1\n\n    def other(self):\n        return 2\n";
+    assert_eq!(locate(python, "pkg/m.py", "run", 4), None);
+}
+
+#[test]
+fn a_declaration_found_by_its_line_starts_at_its_own_code() {
+    // Indentation, and other code before it on the line, are not part of it.
+    let indented = "impl A {\n    pub const fn new() -> u8 {\n        1\n    }\n}\n";
+    let range = located(indented, "src/lib.rs", "new", 2);
+    assert!(
+        text(indented, &range).starts_with("pub const fn new()"),
+        "{range:?}"
+    );
+    let shared = "fn keep() -> u8 { 1 } const fn gone() -> u8 { 2 }\nfn after() {}\n";
+    let range = located(shared, "src/lib.rs", "gone", 1);
+    assert_eq!(text(shared, &range), "const fn gone() -> u8 { 2 }");
+    assert_eq!(
+        removed(shared, "src/lib.rs", "gone", 1),
+        "fn keep() -> u8 { 1 } \nfn after() {}\n"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Declarations a line break ends
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_field_or_value_without_a_semicolon_ends_with_its_line() {
+    // Without `;` the matcher took the next member's `{ ... }` as the field's body, so replacing
+    // the field deleted that member.
+    for (path, source, name, line, expected) in [
+        (
+            "a.mjs",
+            "class PB {\n    y = 0\n\n    incB(step = 1) {\n        return step;\n    }\n}\n",
+            "y",
+            2,
+            "y = 0",
+        ),
+        (
+            "a.mjs",
+            "class A {\n  #x = 0\n  incA() {\n    return 1;\n  }\n}\n",
+            "x",
+            2,
+            "#x = 0",
+        ),
+        (
+            "a.mjs",
+            "class A {\n  name\n  incQC() {\n    return 1;\n  }\n}\n",
+            "name",
+            2,
+            "name",
+        ),
+        (
+            "a.mjs",
+            "class A {\n  static count = 0\n  incQB() {\n    return 1;\n  }\n}\n",
+            "count",
+            2,
+            "static count = 0",
+        ),
+        (
+            "a.ts",
+            "class A {\n  count: number = 0\n  bump() {\n    return 1;\n  }\n}\n",
+            "count",
+            2,
+            "count: number = 0",
+        ),
+        (
+            "a.ts",
+            "class A {\n  private total = 0\n  grow() {\n    return 1;\n  }\n}\n",
+            "total",
+            2,
+            "private total = 0",
+        ),
+        (
+            "a.ts",
+            "abstract class A {\n  abstract foo(): void\n  bar() {\n    return 1;\n  }\n}\n",
+            "foo",
+            2,
+            "abstract foo(): void",
+        ),
+        (
+            "a.ts",
+            "interface I {\n  foo(): void\n  bar(): number\n}\nfunction g() {\n  return 1;\n}\n",
+            "foo",
+            2,
+            "foo(): void",
+        ),
+        (
+            "a.ts",
+            "type T = A | B\nfunction g() {\n  return 1;\n}\n",
+            "T",
+            1,
+            "type T = A | B",
+        ),
+        (
+            "a.ts",
+            "export const a = 1\n\nexport function b() {\n  return 2;\n}\n",
+            "a",
+            1,
+            "export const a = 1",
+        ),
+        (
+            "a.ts",
+            "class A {\n  items: Map<string, number> = new Map<string, number>()\n  add() {}\n}\n",
+            "items",
+            2,
+            "items: Map<string, number> = new Map<string, number>()",
+        ),
+        (
+            "a.go",
+            "package a\n\nvar x = 1\n\nfunc f() int {\n\treturn 2\n}\n",
+            "x",
+            3,
+            "var x = 1",
+        ),
+        (
+            "a.swift",
+            "let x = 1\n\nfunc f() -> Int {\n    return 2\n}\n",
+            "x",
+            1,
+            "let x = 1",
+        ),
+    ] {
+        let range = located(source, path, name, line);
+        assert_eq!(text(source, &range), expected, "{path} {name}: {range:?}");
+        assert!(range.end_proven, "{path} {name}: {range:?}");
+    }
+}
+
+#[test]
+fn a_line_break_inside_an_unfinished_declaration_does_not_end_it() {
+    for (path, source, name, line, expected) in [
+        (
+            "a.ts",
+            "class A {\n  handler = () => {\n    return 1;\n  }\n  next() {}\n}\n",
+            "handler",
+            2,
+            "handler = () => {\n    return 1;\n  }",
+        ),
+        (
+            "a.ts",
+            "export class A\n  extends B\n  implements C {\n  run() {}\n}\nconst z = 1;\n",
+            "A",
+            1,
+            "export class A\n  extends B\n  implements C {\n  run() {}\n}",
+        ),
+        (
+            "a.ts",
+            "function f()\n{\n  return 1;\n}\nconst z = 1;\n",
+            "f",
+            1,
+            "function f()\n{\n  return 1;\n}",
+        ),
+        (
+            "a.ts",
+            "type T =\n  | A\n  | B\nfunction g() {}\n",
+            "T",
+            1,
+            "type T =\n  | A\n  | B",
+        ),
+        (
+            "a.ts",
+            "class A {\n  value = compute()\n    .then((x) => x)\n  next() {}\n}\n",
+            "value",
+            2,
+            "value = compute()\n    .then((x) => x)",
+        ),
+        (
+            "a.ts",
+            "export const config = {\n  a: 1,\n};\nexport function g() {}\n",
+            "config",
+            1,
+            "export const config = {\n  a: 1,\n};",
+        ),
+        (
+            "a.go",
+            "package a\n\nvar m = map[string]int{\n\t\"a\": 1,\n}\n\nfunc f() {}\n",
+            "m",
+            3,
+            "var m = map[string]int{\n\t\"a\": 1,\n}",
+        ),
+    ] {
+        let range = located(source, path, name, line);
+        assert_eq!(text(source, &range), expected, "{path} {name}: {range:?}");
+        assert!(range.end_proven, "{path} {name}: {range:?}");
+    }
+    // A braced initializer keeps its braces as the body.
+    let source = "export const config = {\n  a: 1,\n};\n";
+    let range = located(source, "a.ts", "config", 1);
+    let (start, end) = body_range(source, "a.ts", &range).expect("body");
+    assert_eq!(&source[start..end], "\n  a: 1,\n");
+}
+
+#[test]
+fn a_rust_value_with_a_braced_initializer_ends_at_its_semicolon() {
+    // Ending at the struct literal's `}` left the `;` behind: an item-level `;` does not compile.
+    let source = "pub static S: Foo = Foo { a: 1 };\n\npub fn after() {}\n";
+    let range = located(source, "src/lib.rs", "S", 1);
+    assert_eq!(text(source, &range), "pub static S: Foo = Foo { a: 1 };");
+    assert_eq!(removed(source, "src/lib.rs", "S", 1), "pub fn after() {}\n");
+    let constant = "const C: Foo = Foo {\n    a: 1,\n};\nfn after() {}\n";
+    let range = located(constant, "src/lib.rs", "C", 1);
+    assert_eq!(
+        text(constant, &range),
+        "const C: Foo = Foo {\n    a: 1,\n};"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Declarations sharing a line
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_spans_of_two_declarations_on_one_line_never_overlap() {
+    for (source, first, second) in [
+        (
+            "pub struct Thing; impl Thing { pub fn make() -> Self { Thing } }\n",
+            "pub struct Thing;",
+            "impl Thing { pub fn make() -> Self { Thing } }",
+        ),
+        (
+            "use std::collections::HashMap; use std::collections::BTreeMap;\n",
+            "use std::collections::HashMap;",
+            "use std::collections::BTreeMap;",
+        ),
+        (
+            "fn a() -> u32 { 1 } fn b() -> u32 { 2 }\n",
+            "fn a() -> u32 { 1 }",
+            "fn b() -> u32 { 2 }",
+        ),
+    ] {
+        let whole = |start: usize, end: usize| DeclarationRange {
+            leading: start,
+            start,
+            end,
+            end_proven: true,
+        };
+        let a = source.find(first).expect("first");
+        let b = source.find(second).expect("second");
+        let spans = [whole(a, a + first.len()), whole(b, b + second.len())]
+            .map(|range| removal_span(source, &range).expect("a proven span"));
+        assert!(spans[0].1 <= spans[1].0, "{spans:?} in {source:?}");
+        let mut kept = source.to_owned();
+        for (start, end) in spans.iter().rev() {
+            kept.replace_range(*start..*end, "");
+        }
+        assert_eq!(kept.trim(), "", "{source:?}");
+    }
+}
+
+#[test]
+fn an_attribute_on_the_line_of_the_code_before_it_belongs_to_the_next_item() {
+    let source = "pub fn keep() -> u32 { 1 } #[cfg(test)] fn gone() -> u32 { 2 }\npub fn after() -> u32 {\n    3\n}\n";
+    let range = located(source, "src/lib.rs", "gone", 1);
+    assert_eq!(
+        leading_text(source, &range),
+        "#[cfg(test)] fn gone() -> u32 { 2 }"
+    );
+    let after = removed(source, "src/lib.rs", "gone", 1);
+    assert!(!after.contains("#[cfg(test)]"), "{after:?}");
+    assert!(after.starts_with("pub fn keep() -> u32 { 1 }"), "{after:?}");
+    let decorated = "class A {\n  one = 1; @Input() two = 2;\n}\n";
+    let range = located(decorated, "a.ts", "two", 2);
+    assert!(
+        decorated[range.leading..].starts_with("@Input() two"),
+        "{range:?}"
+    );
+    // An index at the end of other code is that code's, not an attribute.
+    let macro_line = "#define FIRST a[1]\nint first(void) { return 0; }\n";
+    let range = located(macro_line, "src/a.c", "first", 2);
+    assert_eq!(range.leading, range.start, "{range:?}");
 }
