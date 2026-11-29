@@ -101,6 +101,7 @@ impl Edits {
                 }
             }
             merged.retain(|edit| source.get(edit.start..edit.end) != Some(edit.after.as_str()));
+            close_trailing_gap(source, &mut merged);
             out.push((file.as_str(), source.as_str(), merged));
         }
         Ok(out)
@@ -137,6 +138,43 @@ impl Edits {
             builder = push_edits(builder, file, source, &edits)?;
         }
         Ok(builder)
+    }
+}
+
+/// A removal that runs to the end of the file (the moved item was the last one) also takes the
+/// blank lines before it, down to the line break that ends the code that stays: otherwise the
+/// file would end in a blank line, which rustfmt and most formatters reject. Blank lines that
+/// another edit already removes or follows are left alone.
+fn close_trailing_gap(source: &str, edits: &mut [ByteEdit]) {
+    let count = edits.len();
+    let floor = count
+        .checked_sub(2)
+        .and_then(|index| edits.get(index))
+        .map_or(0, |edit| edit.end);
+    let Some(last) = edits.last_mut() else {
+        return;
+    };
+    if last.end != source.len() || !last.after.is_empty() || last.start <= floor {
+        return;
+    }
+    let Some(head) = source.get(floor..last.start) else {
+        return;
+    };
+    let kept = head.trim_end();
+    if kept.is_empty() {
+        return;
+    }
+    let mut start = floor + kept.len();
+    let rest = source.get(start..).unwrap_or_default();
+    if rest.starts_with("\r\n") {
+        start += 2;
+    } else if rest.starts_with('\n') {
+        start += 1;
+    } else {
+        return;
+    }
+    if start < last.start {
+        last.start = start;
     }
 }
 
@@ -217,16 +255,6 @@ pub(super) fn free_names(code: &str) -> Vec<String> {
     names.sort_unstable();
     names.dedup();
     names
-}
-
-/// Whether `code` calls a method anywhere (`.name(`), which a trait import may be serving.
-pub(super) fn calls_methods(code: &str) -> bool {
-    words(code).into_iter().any(|(offset, word)| {
-        before(code, offset) == Before::Member
-            && code
-                .get(offset + word.len()..)
-                .is_some_and(|rest| rest.trim_start().starts_with(['(', ':']))
-    })
 }
 
 /// `text` with every range in `cut` blanked to spaces (newlines kept), so offsets stay valid.
@@ -319,7 +347,7 @@ pub(super) fn builds(code: &str, offset: usize, word: &str) -> bool {
 }
 
 /// The index of the bracket that closes the one opening at `open`, in `code`.
-fn closing(code: &str, open: usize) -> Option<usize> {
+pub(super) fn closing(code: &str, open: usize) -> Option<usize> {
     let mut depth = 0_i64;
     for (index, character) in code.get(open..)?.char_indices() {
         match character {
@@ -337,7 +365,7 @@ fn closing(code: &str, open: usize) -> Option<usize> {
 }
 
 /// Splits `text` on commas outside brackets and generic arguments (`->` is not a bracket).
-fn top_level_commas(text: &str) -> Vec<&str> {
+pub(super) fn top_level_commas(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0_i64;
     let mut start = 0;
@@ -361,7 +389,7 @@ fn top_level_commas(text: &str) -> Vec<&str> {
 
 /// The `(` that opens the parameter list of the `fn` whose keyword ends at `after`: past the
 /// name and any generic parameters, which may hold parentheses of their own (`F: Fn(u32)`).
-fn parameter_list(code: &str, after: usize) -> Option<usize> {
+pub(super) fn parameter_list(code: &str, after: usize) -> Option<usize> {
     let rest = code.get(after..)?;
     let name = rest.trim_start();
     let mut at = after + (rest.len() - name.len());
@@ -399,7 +427,7 @@ fn parameter_list(code: &str, after: usize) -> Option<usize> {
 }
 
 /// The part of a parameter or `let` pattern before its type annotation (a `:` that is not `::`).
-fn before_annotation(pattern: &str) -> &str {
+pub(super) fn before_annotation(pattern: &str) -> &str {
     let bytes = pattern.as_bytes();
     let mut depth = 0_i64;
     for (index, byte) in bytes.iter().enumerate() {

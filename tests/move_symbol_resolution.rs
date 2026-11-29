@@ -309,23 +309,54 @@ fn a_crate_path_to_a_crate_visible_sibling_still_moves() {
 }
 
 #[test]
-fn a_trait_imported_only_for_a_method_call_keeps_the_move_partial() {
+fn a_re_exported_trait_is_followed_to_its_methods_and_carried() {
+    // `crate::t::Twice` re-exports `t::inner::Twice`: the re-export is followed, the trait's
+    // methods are listed, and the moved method call takes the import with it.
     let root = repository(
-        "error-trait",
+        "reexported-trait",
         &[
-            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod t;\n"),
+            (
+                "src/t.rs",
+                "mod inner {\n    pub trait Twice {\n        fn twice(&self) -> u32;\n    }\n\n    impl Twice for u32 {\n        fn twice(&self) -> u32 {\n            self * 2\n        }\n    }\n}\n\npub use inner::Twice;\n",
+            ),
             (
                 "src/a.rs",
-                "use std::error::Error;\n\npub fn wrapped(error: &dyn Error) -> bool {\n    error.source().is_some()\n}\n\npub fn chained(error: &std::io::Error) -> bool {\n    error.source().is_some()\n}\n",
+                "use crate::t::Twice;\n\n#[must_use]\npub fn moved(x: u32) -> u32 {\n    x.twice()\n}\n",
             ),
             ("src/b.rs", B_PLAIN),
         ],
     );
-    let (answer, _) = plan(&root, "src/a.rs", "chained", "src/b.rs");
+    complete_move_builds(&root, "src/a.rs", "moved", "src/b.rs", "check");
+    let b = fs::read_to_string(root.join("src/b.rs")).expect("b.rs");
+    assert!(b.contains("use crate::t::Twice;"), "{b}");
+}
+
+#[test]
+fn a_trait_whose_methods_cannot_be_listed_keeps_the_move_partial() {
+    // `crate::t::Twice` comes through a glob re-export: what it names cannot be read from `t`,
+    // so whether the moved method call needs it stays open. (A standard trait such as
+    // `std::error::Error` is listed and carried: see `move_symbol_residuals`.)
+    let root = repository(
+        "glob-reexported-trait",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod t;\n"),
+            (
+                "src/t.rs",
+                "mod inner {\n    pub trait Twice {\n        fn twice(&self) -> u32;\n    }\n\n    impl Twice for u32 {\n        fn twice(&self) -> u32 {\n            self * 2\n        }\n    }\n}\n\npub use inner::*;\n",
+            ),
+            (
+                "src/a.rs",
+                "use crate::t::Twice;\n\n#[must_use]\npub fn moved(x: u32) -> u32 {\n    x.twice()\n}\n",
+            ),
+            ("src/b.rs", B_PLAIN),
+        ],
+    );
+    let (answer, _) = plan(&root, "src/a.rs", "moved", "src/b.rs");
     assert_eq!(status(&answer), "EVALUATED", "{answer:?}");
     assert_eq!(completeness(&answer), "PARTIAL", "{answer:?}");
     let uncertain = format!("{:?}", answer.get("uncertainReferences"));
-    assert!(uncertain.contains("std::error::Error"), "{uncertain}");
+    assert!(uncertain.contains("crate::t::Twice"), "{uncertain}");
 }
 
 #[test]
@@ -650,9 +681,10 @@ fn an_exported_destructured_binding_is_imported() {
     assert_eq!(status(&answer), "EVALUATED", "{answer:?}");
     apply(&state, &answer);
     let written = read(&root, "src/b.mjs");
+    // Names from one module share one statement.
     assert!(
-        written.contains("import { first } from './a.mjs';")
-            && written.contains("import { last } from './a.mjs';"),
+        written.contains("import { last, first } from './a.mjs';")
+            || written.contains("import { first, last } from './a.mjs';"),
         "{written}"
     );
     assert_eq!(node(&root, "src/main.mjs"), Ok(()));

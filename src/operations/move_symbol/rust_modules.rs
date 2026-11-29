@@ -137,6 +137,11 @@ pub(super) fn is_module_name(name: &str) -> bool {
         && !KEYWORDS.contains(&name)
 }
 
+/// Whether `word` is a Rust keyword (strict, reserved or weak-but-reserved in edition 2024).
+pub(super) fn is_keyword(word: &str) -> bool {
+    KEYWORDS.contains(&word)
+}
+
 const KEYWORDS: [&str; 52] = [
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
     "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
@@ -163,6 +168,30 @@ pub(super) fn module_file(
         (false, true) => Some(nested),
         _ => None,
     }
+}
+
+/// Where module `path` is written: the file, and the inline modules inside it that lead to the
+/// module (`src/b.rs` and `[inner]` for `crate::b::inner` declared as `mod inner { .. }`).
+pub(super) fn module_scope(
+    files: &mut Files<'_>,
+    prefix: &str,
+    root: &str,
+    path: &[String],
+) -> Option<(String, Vec<String>)> {
+    for depth in (0..=path.len()).rev() {
+        let (outer, inline) = (path.get(..depth)?, path.get(depth..)?);
+        let Some(file) = module_file(files, prefix, root, outer) else {
+            continue;
+        };
+        if inline.is_empty() {
+            return Some((file, Vec::new()));
+        }
+        return files
+            .parsed(&file)?
+            .has_inline(inline)
+            .then(|| (file, inline.to_vec()));
+    }
+    None
 }
 
 /// The crate roots that exist for `prefix`, library first.

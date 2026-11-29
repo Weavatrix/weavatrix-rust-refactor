@@ -160,23 +160,35 @@ fn members(
             }
         }
     }
-    let indexed = lost
-        .members
-        .iter()
-        .filter(|private| {
-            private
-                .member
-                .starts_with(|first: char| first.is_ascii_digit())
-        })
-        .filter(|private| {
-            private
+    // `w.0` reads a private tuple field: refused when the moved code names the tuple struct
+    // (like a named field), doubted when it does not. A receiver whose annotation the moved code
+    // writes (`pair: (u32, u32)`, `w: &W`) decides by that type instead.
+    for private in lost.members.iter().filter(|private| {
+        private
+            .member
+            .starts_with(|first: char| first.is_ascii_digit())
+    }) {
+        for receiver in reads_index(code, &private.member) {
+            let annotated = receiver.and_then(|receiver| annotation(code, receiver));
+            let owner_named = private
                 .owner
                 .as_deref()
-                .is_some_and(|owner| named.contains(owner))
-                && code.contains(&format!(".{}", private.member))
-        })
-        .map(label);
-    doubted.extend(indexed);
+                .is_some_and(|owner| named.contains(owner));
+            match (annotated, private.owner.as_deref()) {
+                (Some(written), Some(owner)) => {
+                    if text::words(written).iter().any(|(_, word)| *word == owner) {
+                        refused.insert(label(private));
+                    }
+                }
+                _ if owner_named => {
+                    refused.insert(label(private));
+                }
+                _ => {
+                    doubted.insert(label(private));
+                }
+            }
+        }
+    }
     let from = context.layout.from.rust_path();
     let to = context.layout.to.rust_path();
     for label in refused {
@@ -196,6 +208,49 @@ fn members(
             ),
         }));
     }
+}
+
+/// Every read of tuple field `index` of a value in `code` (`w.0`, `f().0`, `a[1].0`), not a
+/// float literal (`1.0`): the identifier read from, or `None` for another expression.
+fn reads_index<'c>(code: &'c str, index: &str) -> Vec<Option<&'c str>> {
+    code.match_indices(&format!(".{index}"))
+        .filter_map(|(at, found)| {
+            let follows = code
+                .get(at + found.len()..)
+                .and_then(|rest| rest.chars().next())
+                .is_none_or(|next| !next.is_ascii_digit());
+            let head = code.get(..at).unwrap_or_default();
+            let word = head.trim_end_matches(|character: char| {
+                character == '_' || character.is_alphanumeric()
+            });
+            let receiver = head.get(word.len()..).unwrap_or_default();
+            if word.len() < head.len() {
+                // An identifier, not the integer part of a float.
+                (follows && !receiver.starts_with(|first: char| first.is_ascii_digit()))
+                    .then_some(Some(receiver))
+            } else {
+                (follows && head.ends_with([')', ']'])).then_some(None)
+            }
+        })
+        .collect()
+}
+
+/// The type annotation the code writes for the binding `name` (`name: &W` in a parameter list
+/// or a `let`), as written.
+fn annotation<'c>(code: &'c str, name: &str) -> Option<&'c str> {
+    text::words(code).into_iter().find_map(|(offset, word)| {
+        if word != name || text::before(code, offset) != Before::Other {
+            return None;
+        }
+        let rest = code.get(offset + word.len()..)?.trim_start();
+        let written = rest
+            .strip_prefix(':')
+            .filter(|tail| !tail.starts_with(':'))?;
+        let end = written
+            .find([',', ')', '=', ';', '{', '|'])
+            .unwrap_or(written.len());
+        written.get(..end)
+    })
 }
 
 fn label(private: &Private) -> String {
