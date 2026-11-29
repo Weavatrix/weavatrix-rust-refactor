@@ -845,10 +845,11 @@ fn every_form_in_the_adversarial_seed_is_rewritten_or_reported() {
         &root,
         &json!({"from": "scripts/fx/util.mjs", "to": "scripts/fx/core/util.mjs"}),
     );
-    // The JSDoc type in g, the prose in h and the computed import in o are left and named.
+    // The prose in h and the computed import in o are left and named. The JSDoc type import in
+    // g is a path `tsc --checkJs` resolves, so it is rewritten like an import.
     assert_eq!(completeness(&planned), "PARTIAL", "{planned:?}");
     let reported = uncertain_files(&planned);
-    for file in ["scripts/fx/g.mjs", "scripts/fx/h.mjs", "scripts/fx/o.mjs"] {
+    for file in ["scripts/fx/h.mjs", "scripts/fx/o.mjs"] {
         assert!(reported.contains(&file.to_owned()), "{file}: {planned:?}");
     }
     let moved = read(&root, "scripts/fx/core/util.mjs");
@@ -874,6 +875,7 @@ fn every_form_in_the_adversarial_seed_is_rewritten_or_reported() {
         ),
         ("scripts/fx/p.ts", "'./core/util.mjs'"),
         ("scripts/fx/q.mjs", "} from './core/util.mjs'"),
+        ("scripts/fx/g.mjs", "{import('./core/util.mjs').x}"),
     ] {
         let text = read(&root, file);
         assert!(text.contains(expected), "{file} lacks {expected}: {text}");

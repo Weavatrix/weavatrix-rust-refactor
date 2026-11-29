@@ -10,14 +10,16 @@
 //!
 //! A hit has to stand on its own: `other/scripts/pack.mjs` and `scripts/pack.mjs.bak` do not
 //! name `scripts/pack.mjs`. A `./` in front, or a variable expansion (`${{ github.workspace }}/`,
-//! `$ROOT/`, `%ROOT%\`), still does.
+//! `$ROOT/`, `%ROOT%\`), still does, and so does the script's own directory in front of a path
+//! relative to it (`$PSScriptRoot\..\`, `$(dirname "$0")/../`, `%~dp0..\`).
 //!
 //! The files are the scanner's (which honour `.gitignore`) plus a walk of the tree that also
 //! reaches what the scanner skips, such as `.github/`. The walk skips version-control and tool
 //! state, dependency and build caches, and the plain names, root-anchored paths and `*.ext`
 //! patterns of the root `.gitignore` (none of them when it has a `!` negation, so a file is
-//! never hidden by a rule a negation could undo). Binary files are skipped. A text file too large
-//! to search is reported, and the plan stays partial.
+//! never hidden by a rule a negation could undo). UTF-16 text (what Windows `PowerShell` 5.1
+//! writes by default) is decoded; other binary files are skipped. A text file too large to
+//! search is reported, and the plan stays partial.
 
 use crate::evidence::read_source;
 use crate::specifier::between;
@@ -192,6 +194,11 @@ fn path_character(character: char) -> bool {
 }
 
 /// Whether `text[start..end]` is a whole path rather than part of a longer one.
+///
+/// A path may follow a variable expansion that ends in a directory: `${{ x }}/path`,
+/// `$(pwd)/path`, `%ROOT%\path`, `$ROOT/path`, and for a path relative to the script itself
+/// `$PSScriptRoot\..\path`, `$(dirname "$0")/../path`, `${BASH_SOURCE%/*}/../path` and cmd's
+/// `%~dp0..\path`. A plain `./` may precede the repository path.
 fn stands_alone(text: &str, start: usize, end: usize, dotted: bool) -> bool {
     let after = text.get(end..).unwrap_or_default();
     let mut tail = after.chars();
@@ -210,20 +217,26 @@ fn stands_alone(text: &str, start: usize, end: usize, dotted: bool) -> bool {
     if !path_character(before) {
         return true;
     }
-    if dotted || !matches!(before, '/' | '\\') {
-        return false;
+    if !matches!(before, '/' | '\\') {
+        // cmd's `%~dp0` ends with its own separator.
+        return head.ends_with("%~dp0");
     }
-    // `./path`, `${{ x }}/path`, `$(pwd)/path`, `%ROOT%\path`, `$ROOT/path`.
     let head = head.get(..head.len() - 1).unwrap_or_default();
+    if !dotted && head.ends_with('.') {
+        let rest = head.get(..head.len() - 1).unwrap_or_default();
+        return rest.chars().next_back().is_none_or(|c| !path_character(c));
+    }
+    expansion_ends(head)
+}
+
+/// Whether `head` ends with a variable or command expansion: `}`, `)`, `%`, or `$NAME`
+/// (`$env:NAME` included).
+fn expansion_ends(head: &str) -> bool {
     match head.chars().next_back() {
-        Some('.') => {
-            let rest = head.get(..head.len() - 1).unwrap_or_default();
-            rest.chars().next_back().is_none_or(|c| !path_character(c))
-        }
         Some('}' | ')' | '%') => true,
         Some(_) => {
             let run = head
-                .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+                .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
                 .chars()
                 .next_back();
             run == Some('$')
@@ -260,6 +273,9 @@ fn read_text(root: &Path, path: &str) -> Text {
     let Ok(bytes) = fs::read(&full) else {
         return Text::Unread;
     };
+    if let Some(text) = utf16(&bytes) {
+        return Text::Readable(text);
+    }
     if bytes.iter().take(BINARY_PROBE).any(|byte| *byte == 0) {
         return Text::Skip;
     }
@@ -267,6 +283,51 @@ fn read_text(root: &Path, path: &str) -> Text {
         String::from_utf8(bytes)
             .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
     )
+}
+
+/// The text of a UTF-16 file: one with a byte-order mark, or one whose leading bytes are
+/// mostly ASCII characters with a zero high byte (Windows `PowerShell` 5.1 writes it by
+/// default). Anything else is `None`.
+fn utf16(bytes: &[u8]) -> Option<String> {
+    let (little, body) = match bytes {
+        [0xFF, 0xFE, rest @ ..] => (true, rest),
+        [0xFE, 0xFF, rest @ ..] => (false, rest),
+        _ => {
+            let probe = bytes.get(..BINARY_PROBE.min(bytes.len() & !1))?;
+            let pairs = probe.len() / 2;
+            if pairs < 2 {
+                return None;
+            }
+            let zeros = |parity: usize| {
+                probe
+                    .iter()
+                    .skip(parity)
+                    .step_by(2)
+                    .filter(|byte| **byte == 0)
+                    .count()
+            };
+            let (even, odd) = (zeros(0), zeros(1));
+            if odd * 10 >= pairs * 7 && even * 20 <= pairs {
+                (true, bytes)
+            } else if even * 10 >= pairs * 7 && odd * 20 <= pairs {
+                (false, bytes)
+            } else {
+                return None;
+            }
+        }
+    };
+    let units = body
+        .chunks_exact(2)
+        .map(|pair| {
+            let bytes = [pair[0], pair[1]];
+            if little {
+                u16::from_le_bytes(bytes)
+            } else {
+                u16::from_be_bytes(bytes)
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// Repository-relative paths of the files under `root`, honouring [`SKIPPED`] and the simple
@@ -367,7 +428,7 @@ impl Ignore {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ignore, occurrences};
+    use super::{Ignore, occurrences, utf16};
 
     fn written(file: &str, text: &str) -> Vec<String> {
         occurrences(file, text, "scripts/pack.mjs")
@@ -406,6 +467,53 @@ mod tests {
         assert!(written("a.txt", "scripts/pack.mjs.bak").is_empty());
         assert!(written("a.txt", "scripts/pack.mjsx").is_empty());
         assert!(written("docs/a.md", "../../scripts/pack.mjs").is_empty());
+    }
+
+    #[test]
+    fn a_path_relative_to_the_script_directory_is_a_hit() {
+        assert_eq!(
+            written(
+                "tools/release.ps1",
+                "node \"$PSScriptRoot\\..\\scripts\\pack.mjs\""
+            ),
+            ["..\\scripts\\pack.mjs"]
+        );
+        assert_eq!(
+            written(
+                "tools/release.sh",
+                "node \"$(dirname \"$0\")/../scripts/pack.mjs\""
+            ),
+            ["../scripts/pack.mjs"]
+        );
+        assert_eq!(
+            written(
+                "tools/release.sh",
+                "node \"${BASH_SOURCE%/*}/../scripts/pack.mjs\""
+            ),
+            ["../scripts/pack.mjs"]
+        );
+        assert_eq!(
+            written("tools/release.cmd", "node %~dp0..\\scripts\\pack.mjs"),
+            ["..\\scripts\\pack.mjs"]
+        );
+        assert!(written("tools/a.sh", "node docs/../scripts/pack.mjs").is_empty());
+    }
+
+    #[test]
+    fn utf16_text_is_decoded_and_binary_is_not() {
+        let mut marked = vec![0xFF, 0xFE];
+        let mut bare = Vec::new();
+        for unit in "node scripts\\pack.mjs\r\n".encode_utf16() {
+            marked.extend_from_slice(&unit.to_le_bytes());
+            bare.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            utf16(&marked).as_deref(),
+            Some("node scripts\\pack.mjs\r\n")
+        );
+        assert_eq!(utf16(&bare).as_deref(), Some("node scripts\\pack.mjs\r\n"));
+        assert_eq!(utf16(&[0x89, b'P', b'N', b'G', 0, 0, 0, 13, 1, 2]), None);
+        assert_eq!(utf16(b"plain text"), None);
     }
 
     #[test]

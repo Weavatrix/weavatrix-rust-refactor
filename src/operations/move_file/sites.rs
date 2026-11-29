@@ -12,8 +12,47 @@
 //! against the file's own location (`__dirname`, `__filename`, `import.meta.url`,
 //! `import.meta.dirname`, `import.meta.filename`). A string literal in no recognized position
 //! is classified [`Kind::Text`], so a caller can still notice a path that names the moved file.
+//!
+//! Comments hold paths too: a `JSDoc` type import (`@type {import('./core').V}`), which
+//! `tsc --checkJs` resolves, and a triple-slash `<reference path="..." />`.
+//!
+//! The tokenizer reads a quote glued to a word (`Don't` in JSX text) or a `/` in `</p>` as the
+//! start of a literal that swallows the code after it. A `'...'` or `"..."` literal cannot cross
+//! a line and a regular expression cannot either, so the file is lexed again after such a stray
+//! quote or slash, as `bulk_replace` does. Past [`MAX_RELEX`] of them the rest of the file is
+//! unproven ([`Sites::unlexed_from`]).
 
 use weavatrix_parse::{Language, Token, TokenKind, tokenize};
+
+/// How many stray quotes one file is lexed again after before the rest of it is unproven.
+const MAX_RELEX: usize = 64;
+
+/// How far back a type-argument list before a call is followed (`vi.importActual<T>(...)`).
+const MAX_TYPE_ARGUMENT_TOKENS: usize = 128;
+
+/// Words after which a JavaScript literal may follow with no space: `return"x"`, `case'a'`.
+const WORDS_BEFORE_A_LITERAL: [&str; 20] = [
+    "return",
+    "case",
+    "typeof",
+    "in",
+    "of",
+    "from",
+    "import",
+    "export",
+    "delete",
+    "void",
+    "throw",
+    "new",
+    "else",
+    "do",
+    "yield",
+    "await",
+    "instanceof",
+    "default",
+    "extends",
+    "satisfies",
+];
 
 /// What a literal is the path of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +67,10 @@ pub(super) enum Kind {
     MetaResolve,
     /// `new URL('...', import.meta.url)`.
     Url,
+    /// `import('...')` inside a comment: a `JSDoc` type import.
+    DocImport,
+    /// `/// <reference path="..." />`.
+    Reference,
     /// Any other string literal.
     Text,
 }
@@ -41,6 +84,8 @@ impl Kind {
             Self::Mock => "mock",
             Self::MetaResolve => "import.meta.resolve",
             Self::Url => "url",
+            Self::DocImport => "jsdoc import",
+            Self::Reference => "reference path",
             Self::Text => "string",
         }
     }
@@ -51,7 +96,7 @@ impl Kind {
     pub(super) const fn module(self) -> bool {
         matches!(
             self,
-            Self::Import | Self::Require | Self::Mock | Self::MetaResolve
+            Self::Import | Self::Require | Self::Mock | Self::MetaResolve | Self::DocImport
         )
     }
 }
@@ -92,6 +137,9 @@ pub(super) struct Sites {
     pub(super) literals: Vec<Literal>,
     pub(super) computed: Vec<Computed>,
     pub(super) locations: Vec<Location>,
+    /// From this byte offset on, where strings and comments are is unproven: the file has more
+    /// stray quotes than [`MAX_RELEX`].
+    pub(super) unlexed_from: Option<usize>,
 }
 
 /// Test-runner functions whose first argument is a module path.
@@ -121,7 +169,18 @@ pub(super) fn scan(path: &str, source: &str) -> Sites {
     } else {
         Language::JavaScript
     };
-    let tokens = tokenize(source, language)
+    let (lexed, unlexed_from) = lex(source, language);
+    let mut sites = Sites {
+        unlexed_from,
+        ..Sites::default()
+    };
+    for comment in lexed
+        .iter()
+        .filter(|token| matches!(token.kind, TokenKind::LineComment | TokenKind::BlockComment))
+    {
+        sites.literals.extend(comment_literals(source, comment));
+    }
+    let tokens = lexed
         .into_iter()
         .filter(|token| !token.is_trivia())
         .collect::<Vec<_>>();
@@ -129,7 +188,6 @@ pub(super) fn scan(path: &str, source: &str) -> Sites {
         source,
         tokens: &tokens,
     };
-    let mut sites = Sites::default();
     let mut bases = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if token.kind == TokenKind::String {
@@ -150,7 +208,177 @@ pub(super) fn scan(path: &str, source: &str) -> Sites {
         }
     }
     sites.locations = stream.locations(&bases);
+    sites.literals.sort_by_key(|literal| literal.start);
     sites
+}
+
+/// Every token of `source`, the file lexed again after each stray quote or slash (dropped), and
+/// where the lexing stopped being trusted when there were more than [`MAX_RELEX`].
+fn lex(source: &str, language: Language) -> (Vec<Token>, Option<usize>) {
+    let mut tokens = Vec::new();
+    let mut base = 0;
+    for _ in 0..=MAX_RELEX {
+        let rest = source.get(base..).unwrap_or_default();
+        let part = tokenize(rest, language);
+        let stray = part
+            .iter()
+            .position(|token| misread(source, base + token.start, base + token.end, token.kind));
+        let cut = stray.unwrap_or(part.len());
+        tokens.extend(part.iter().take(cut).cloned().map(|mut token| {
+            token.start += base;
+            token.end += base;
+            token
+        }));
+        let Some(stray) = stray else {
+            return (tokens, None);
+        };
+        // The quote or slash opens no literal; what follows it is lexed again as code. Both are
+        // one byte, so the next offset is a character boundary.
+        base += part.get(stray).map_or(rest.len(), |token| token.start) + 1;
+    }
+    (tokens, Some(base))
+}
+
+/// Whether the token `start..end` is a literal the tokenizer misread: a quoted string that
+/// crosses a line or never closes, a quote glued to a word, or a regular expression that crosses
+/// a line or never closes.
+fn misread(source: &str, start: usize, end: usize, kind: TokenKind) -> bool {
+    let Some(text) = source.get(start..end) else {
+        return false;
+    };
+    match (kind, text.as_bytes().first()) {
+        (TokenKind::String | TokenKind::Unterminated, Some(&quote @ (b'\'' | b'"'))) => {
+            glued_to_word(source, start) || !closes_on_its_line(text.as_bytes(), quote)
+        }
+        (TokenKind::Regex | TokenKind::Unterminated, Some(b'/')) if !text.starts_with("/*") => {
+            !regex_closes_on_its_line(text.as_bytes())
+        }
+        _ => false,
+    }
+}
+
+/// Whether a quoted literal ends at its own closing quote without crossing a line. A backslash
+/// before a line end continues the line.
+fn closes_on_its_line(text: &[u8], quote: u8) -> bool {
+    let mut index = 1;
+    while let Some(&byte) = text.get(index) {
+        match byte {
+            b'\\' => {
+                index += if text.get(index + 1..index + 3) == Some(b"\r\n") {
+                    3
+                } else {
+                    2
+                };
+            }
+            b'\n' | b'\r' => return false,
+            _ if byte == quote => return index + 1 == text.len(),
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+/// Whether a regular expression literal closes on its line, flags allowed after it.
+fn regex_closes_on_its_line(text: &[u8]) -> bool {
+    let mut index = 1;
+    let mut class = false;
+    while let Some(&byte) = text.get(index) {
+        match byte {
+            b'\n' | b'\r' => return false,
+            b'\\' if matches!(text.get(index + 1), Some(b'\n' | b'\r')) => return false,
+            b'\\' => index += 2,
+            b'[' => {
+                class = true;
+                index += 1;
+            }
+            b']' => {
+                class = false;
+                index += 1;
+            }
+            b'/' if !class => {
+                return text
+                    .get(index + 1..)
+                    .is_some_and(|flags| flags.iter().all(u8::is_ascii_alphabetic));
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+/// Whether the quote at `start` follows a word with no space, which no literal does except
+/// after a keyword.
+fn glued_to_word(source: &str, start: usize) -> bool {
+    let before = source.get(..start).unwrap_or_default();
+    let word_start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| {
+            character.is_alphanumeric() || *character == '_' || *character == '$'
+        })
+        .last()
+        .map(|(index, _)| index);
+    word_start.is_some_and(|word_start| {
+        !WORDS_BEFORE_A_LITERAL.contains(&before.get(word_start..).unwrap_or_default())
+    })
+}
+
+/// The paths a comment holds: `JSDoc` `import('...')` type imports and a triple-slash
+/// `<reference path="..." />`.
+fn comment_literals(source: &str, comment: &Token) -> Vec<Literal> {
+    let text = comment.text(source);
+    let mut found = Vec::new();
+    let mut offset = 0;
+    while let Some(at) = text.get(offset..).and_then(|rest| rest.find("import(")) {
+        let start = offset + at;
+        offset = start + "import(".len();
+        let glued = text
+            .get(..start)
+            .and_then(|head| head.chars().next_back())
+            .is_some_and(|character| {
+                character.is_alphanumeric() || matches!(character, '_' | '$' | '.')
+            });
+        if !glued && let Some(literal) = quoted(text, offset, Kind::DocImport, comment.start) {
+            found.push(literal);
+        }
+    }
+    if comment.kind == TokenKind::LineComment
+        && text.starts_with("///")
+        && let Some(reference) = text.find("<reference")
+        && let Some(path) = text.get(reference..).and_then(|rest| rest.find("path="))
+        && let Some(literal) = quoted(
+            text,
+            reference + path + "path=".len(),
+            Kind::Reference,
+            comment.start,
+        )
+    {
+        found.push(literal);
+    }
+    found
+}
+
+/// The quoted value at `text[at..]`, after optional spaces, as a literal of `kind`; `base` is
+/// the byte offset of `text` in the file.
+fn quoted(text: &str, at: usize, kind: Kind, base: usize) -> Option<Literal> {
+    let rest = text.get(at..)?;
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    let open = at + rest.len() - trimmed.len();
+    let quote = trimmed
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '\'' | '"' | '`'))?;
+    let body = trimmed.get(1..)?;
+    let value = body.get(..body.find(quote)?)?;
+    if value.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(Literal {
+        kind,
+        value: value.to_owned(),
+        start: base + open + 1,
+        fixed: !value.contains('\\') && !value.contains("${"),
+    })
 }
 
 fn is_typescript(path: &str) -> bool {
@@ -199,8 +427,46 @@ impl Stream<'_> {
         index.is_some_and(|index| self.punct(index, mark))
     }
 
+    /// The `<` of a type-argument list that closes just before `open`
+    /// (`vi.importActual<typeof import('./x')>('./x')`), or `open` when there is none.
+    fn before_type_arguments(&self, open: usize) -> usize {
+        let Some(mut index) = open.checked_sub(1) else {
+            return open;
+        };
+        if !(self.kind(index) == Some(TokenKind::Punctuation) && self.text(index).starts_with('>'))
+        {
+            return open;
+        }
+        let floor = index.saturating_sub(MAX_TYPE_ARGUMENT_TOKENS);
+        let mut depth = 0_usize;
+        loop {
+            if self.kind(index) == Some(TokenKind::Punctuation) {
+                let text = self.text(index);
+                if text == ";" {
+                    return open;
+                }
+                if text != "=>" {
+                    depth += text.matches('>').count();
+                    let opens = text.matches('<').count();
+                    if opens > depth {
+                        return open;
+                    }
+                    depth -= opens;
+                    if depth == 0 {
+                        return index;
+                    }
+                }
+            }
+            if index <= floor {
+                return open;
+            }
+            index -= 1;
+        }
+    }
+
     /// The callee whose argument list opens at `open`, when it takes a path.
     fn callee(&self, open: usize) -> Option<Kind> {
+        let open = self.before_type_arguments(open);
         let back = |steps: usize| open.checked_sub(steps);
         let not_member = |steps: usize| !self.punct_at(back(steps), ".");
         if self.word(back(1), "import") && not_member(2) {
@@ -402,5 +668,61 @@ mod tests {
             .map(|location| location.text)
             .collect::<Vec<_>>();
         assert_eq!(texts, ["__dirname", "import.meta.url"]);
+    }
+
+    #[test]
+    fn a_stray_quote_in_jsx_text_does_not_hide_a_later_import() {
+        let found = scan(
+            "a.jsx",
+            "export const N = () => <p>Don't panic</p>\nexport const C = lazy(() => import('./Core'))\n",
+        );
+        assert!(
+            found
+                .literals
+                .iter()
+                .any(|literal| literal.kind == Kind::Import && literal.value == "./Core"),
+            "{found:?}"
+        );
+        assert_eq!(found.unlexed_from, None);
+    }
+
+    #[test]
+    fn a_runner_call_with_type_arguments_takes_a_module_path() {
+        let found = kinds(
+            "const a = await vi.importActual<typeof import('./dep')>('./dep')\n\
+             const b = jest.requireActual<Map<string, Array<number>>>('./x')\n",
+        );
+        assert_eq!(
+            found
+                .into_iter()
+                .map(|(kind, value, _)| (kind, value))
+                .collect::<Vec<_>>(),
+            [
+                (Kind::Import, "./dep"),
+                (Kind::Mock, "./dep"),
+                (Kind::Mock, "./x")
+            ]
+            .map(|(kind, value)| (kind, value.to_owned()))
+            .to_vec()
+        );
+    }
+
+    #[test]
+    fn comments_hold_type_imports_and_reference_paths() {
+        let found = kinds(
+            "/// <reference path=\"./globals.d.ts\" />\n/** @type {import('./core').V} */\nexport const a = 1 // reimport('./no')\n",
+        );
+        assert_eq!(
+            found
+                .into_iter()
+                .map(|(kind, value, _)| (kind, value))
+                .collect::<Vec<_>>(),
+            [
+                (Kind::Reference, "./globals.d.ts"),
+                (Kind::DocImport, "./core")
+            ]
+            .map(|(kind, value)| (kind, value.to_owned()))
+            .to_vec()
+        );
     }
 }

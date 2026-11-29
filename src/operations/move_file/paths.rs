@@ -26,6 +26,11 @@ pub(super) struct Ends {
 }
 
 /// Normalizes both paths and resolves a directory destination to a file inside it.
+///
+/// On a case-insensitive file system `Scripts/FX2/T.mjs` opens `scripts/fx2/t.mjs`, but every
+/// importer, graph key and text search spells the path as it is on disk. So `from`, and the
+/// directories of `to` that already exist, take the case they have on disk; the file name of
+/// `to` keeps the case it was given, so a case-only rename is still seen as one.
 pub(super) fn settle(root: &Path, from: &str, to: &str) -> Result<Ends, Value> {
     let (from_path, from_directory) =
         normalize(from).map_err(|reason| invalid("from", from, &reason))?;
@@ -36,8 +41,9 @@ pub(super) fn settle(root: &Path, from: &str, to: &str) -> Result<Ends, Value> {
             "names a directory; move_file moves one file",
         ));
     }
-    let (mut to_path, to_directory) = normalize(to).map_err(|reason| invalid("to", to, &reason))?;
     let mut notes = Vec::new();
+    let from_path = on_disk(root, &from_path, usize::MAX);
+    let (mut to_path, to_directory) = normalize(to).map_err(|reason| invalid("to", to, &reason))?;
     if to_directory || to_path.is_empty() || root.join(&to_path).is_dir() {
         let name = file_name(&from_path);
         to_path = if to_path.is_empty() {
@@ -49,6 +55,17 @@ pub(super) fn settle(root: &Path, from: &str, to: &str) -> Result<Ends, Value> {
             "`to` names a directory, so the file keeps its name inside it: {to_path}"
         ));
     }
+    let directories = to_path.matches('/').count();
+    let to_path = on_disk(root, &to_path, directories);
+    for (argument, given, settled) in [("from", from, &from_path), ("to", to, &to_path)] {
+        if given.replace('\\', "/").trim_start_matches("./") != settled.as_str()
+            && portable_path_key(&given.replace('\\', "/")) == portable_path_key(settled)
+        {
+            notes.push(format!(
+                "`{argument}` was read as {settled}, the case its existing parts have on disk"
+            ));
+        }
+    }
     Ok(Ends {
         from: from_path,
         to: to_path,
@@ -56,8 +73,64 @@ pub(super) fn settle(root: &Path, from: &str, to: &str) -> Result<Ends, Value> {
     })
 }
 
+/// `path` with its first `segments` segments in the case they have on disk, where the file
+/// system answers them case-insensitively. A segment that is listed as written, does not exist,
+/// or matches two entries up to case stays as written.
+fn on_disk(root: &Path, path: &str, segments: usize) -> String {
+    let parts = path.split('/').collect::<Vec<_>>();
+    let mut settled = Vec::with_capacity(parts.len());
+    let mut directory = root.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        if index >= segments {
+            settled.push((*part).to_owned());
+            continue;
+        }
+        let name = actual_name(&directory, part).unwrap_or_else(|| (*part).to_owned());
+        directory.push(&name);
+        settled.push(name);
+    }
+    settled.join("/")
+}
+
+/// The name `directory` holds for `name`: `name` itself when it is listed so, else the one entry
+/// equal to it up to case, provided the file system finds it under `name`.
+fn actual_name(directory: &Path, name: &str) -> Option<String> {
+    if !directory.join(name).exists() {
+        return None;
+    }
+    let wanted = portable_path_key(name);
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory).ok()?.flatten() {
+        let listed = entry.file_name().to_string_lossy().into_owned();
+        if listed == name {
+            return None;
+        }
+        if portable_path_key(&listed) == wanted {
+            found.push(listed);
+        }
+    }
+    if found.len() == 1 { found.pop() } else { None }
+}
+
+/// Characters Windows does not allow in a file name; the applier cannot create one there.
+fn windows_invalid(path: &str) -> Option<char> {
+    path.chars().find(|character| {
+        matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*') || character.is_control()
+    })
+}
+
 /// Refuses a move the applier would refuse, or one that cannot be a single rename.
 pub(super) fn check(root: &Path, from: &str, to: &str) -> Result<(), Value> {
+    if let Some(character) = windows_invalid(to) {
+        return Err(invalid(
+            "to",
+            to,
+            &format!(
+                "holds {character:?}, which a Windows file name cannot, so the move could not be \
+                 applied there"
+            ),
+        ));
+    }
     for (argument, path) in [("from", from), ("to", to)] {
         if let Err(error) = validate_plan_path(path, MAX_PATH_BYTES) {
             return Err(invalid(
@@ -242,7 +315,17 @@ fn conflict(from: &str, to: &str, reason: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize;
+    use super::{normalize, windows_invalid};
+
+    #[test]
+    fn characters_windows_refuses_are_found() {
+        for path in [
+            "a<b.mjs", "a>b.mjs", "a?.mjs", "a*.mjs", "a|b.mjs", "a\"b.mjs", "a\tb",
+        ] {
+            assert!(windows_invalid(path).is_some(), "{path}");
+        }
+        assert_eq!(windows_invalid("scripts/fx/a-b_c.d.mjs"), None);
+    }
 
     #[test]
     fn separators_dots_and_climbs_are_folded() {
