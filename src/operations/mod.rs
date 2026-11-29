@@ -10,6 +10,7 @@
 mod apply;
 mod apply_eol;
 mod apply_failure;
+mod apply_ledger;
 mod apply_notes;
 mod apply_paths;
 mod apply_recovery;

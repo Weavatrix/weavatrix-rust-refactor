@@ -879,6 +879,8 @@ pub(super) fn commit_retained(
     operations: &WorktreePlan,
     dirs: &[String],
 ) -> Result<Committed, CommitFailure> {
+    // The bytes each path holds now, for the content ledger: the apply replaces them.
+    let mut capture = super::apply_ledger::capture(root, operations);
     let (result, recovered) = match apply_retained_evicting(root, tree, operations) {
         Err(error) if super::apply_recovery::needs_recovery(&error) => {
             match super::apply_recovery::recover(root, tree) {
@@ -886,6 +888,7 @@ pub(super) fn commit_retained(
                 Ok(recovery) => {
                     let recovered = recovery.map(|recovery| recovery.value);
                     if error.phase() == TransactionPhase::Lock {
+                        capture = super::apply_ledger::capture(root, operations);
                         (apply_retained_evicting(root, tree, operations), recovered)
                     } else {
                         (Err(error), recovered)
@@ -898,6 +901,7 @@ pub(super) fn commit_retained(
     match result {
         Ok(report) => {
             super::journal::note_apply(root, report.undo_id().as_str(), dirs);
+            super::apply_ledger::record(root, &report, capture, dirs);
             Ok(Committed { report, recovered })
         }
         Err(error) => Err(CommitFailure::Tree(Box::new(error), recovered)),

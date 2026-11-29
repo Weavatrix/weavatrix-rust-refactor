@@ -9,7 +9,9 @@
 use std::path::Path;
 
 use blazingly_json::{Value, json};
-use weavatrix_worktree::{UndoReceipt, UndoRollbackReport, Worktree, WorktreeError};
+use weavatrix_worktree::{
+    UndoReceipt, UndoRollbackReport, Worktree, WorktreeError, WorktreeErrorCode,
+};
 
 use super::apply_recovery::{self, needs_recovery};
 
@@ -94,11 +96,185 @@ fn roll_back_latest(root: &Path, tree: &Worktree, receipts: &[UndoReceipt]) -> V
     };
     match tree.rollback_undo(receipt.id()) {
         Ok(report) => rolled_back(root, &report),
+        // A conflict is decided before anything changes; a refusal raised mid-restore (a path
+        // that diverged while the rollback ran) leaves a journal, which recovery resolves.
+        Err(error)
+            if error.code() == WorktreeErrorCode::UndoConflict && !needs_recovery(&error) =>
+        {
+            by_content(root, tree, receipt, &error)
+        }
         Err(error) if needs_recovery(&error) => {
             stopped_part_way(root, tree, receipt.id().as_str(), &error)
         }
         Err(error) => incomplete(&error),
     }
+}
+
+/// What to do about paths that diverged from what an apply left.
+const UNBLOCK: &str = "Nothing was restored. To roll this apply back, give each listed path the \
+     content the apply left (undo the later edits to it, put back a missing one, remove one now \
+     present) and call rollback_last_apply again. Applies older than this one cannot be rolled \
+     back before it.";
+
+/// The worktree refused the exact rollback as a conflict. The content ledger decides: when every
+/// path still holds exactly what the apply left, only the files' identities changed (an atomic
+/// save, or a later apply and rollback of the same path), and the before state is restored by
+/// content as one transaction; otherwise every diverged path is listed and nothing is restored.
+/// An apply without a ledger keeps the exact rollback's refusal, with every drifted path its
+/// receipt lets this read.
+fn by_content(root: &Path, tree: &Worktree, receipt: &UndoReceipt, error: &WorktreeError) -> Value {
+    let undo = receipt.id().as_str();
+    let Some(ledger) = super::apply_ledger::read(root, undo) else {
+        return drift_refusal(
+            undo,
+            error,
+            super::apply_ledger::receipt_drift(root, undo),
+            "this apply has no content ledger (an older version made it), so it can only be \
+             rolled back exactly",
+        );
+    };
+    let drifted = super::apply_ledger::drift(root, &ledger);
+    if !drifted.is_empty() {
+        return drift_refusal(undo, error, drifted, "the content ledger shows it");
+    }
+    let plan = match super::apply_ledger::restore_plan(root, &ledger) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            return drift_refusal(
+                undo,
+                error,
+                Vec::new(),
+                &format!("every path holds what the apply left, but {reason}"),
+            );
+        }
+    };
+    let restored = if plan.operations.is_empty() {
+        Ok(None)
+    } else {
+        tree.apply_plan(&plan).map(Some)
+    };
+    match restored {
+        Ok(report) => restored_by_content(root, tree, receipt, &ledger, error, report.as_ref()),
+        Err(failed) if needs_recovery(&failed) => {
+            let mut answer = incomplete(&failed);
+            match apply_recovery::recover(root, tree) {
+                Ok(recovery) => apply_recovery::attach(
+                    &mut answer,
+                    recovery.map(|recovery| recovery.value).as_ref(),
+                ),
+                Err(refusal) => answer = refusal,
+            }
+            answer
+        }
+        Err(failed) => {
+            let mut answer = incomplete(&failed);
+            answer["reason"] = format!(
+                "every path holds what apply {undo} left, but restoring it by content failed, so \
+                 nothing was restored: {failed}"
+            )
+            .into();
+            answer
+        }
+    }
+}
+
+/// `ROLLED_BACK` after a restore by content: the stale receipt is discarded (or, when the
+/// worktree will not discard it, marked spent so it is never rolled back again and is evicted
+/// first), the apply forgotten, and the directories it created removed once empty.
+fn restored_by_content(
+    root: &Path,
+    tree: &Worktree,
+    receipt: &UndoReceipt,
+    ledger: &super::apply_ledger::Ledger,
+    conflict: &WorktreeError,
+    report: Option<&weavatrix_worktree::WorktreeApplyReport>,
+) -> Value {
+    let undo = receipt.id().as_str();
+    let discarded = tree.discard_undo(receipt.id());
+    let dirs = super::journal::forget_undo(root, undo);
+    if discarded.is_err() {
+        super::journal::mark_spent(root, undo);
+    }
+    super::journal::prune_empty(root, &dirs);
+    let paths = ledger.paths();
+    let changed = conflict
+        .path()
+        .map_or_else(|| "a path".to_owned(), str::to_owned);
+    let mut answer = json!({
+        "status": "ROLLED_BACK",
+        "undoId": undo,
+        "operation": ledger.operation(),
+        "restored": paths.len(),
+        "restoredBy": "content",
+        "restoredByContent": paths,
+        "identityChanged": conflict.path().map_or_else(Vec::new, |path| vec![path.to_owned()]),
+        "reason": format!(
+            "weavatrix-worktree refused the exact rollback because {changed} is no longer the \
+             file it wrote ({}), although every path holds exactly the content the apply left — \
+             what an editor's atomic save or a later apply and rollback of the same file does. \
+             Every path was restored by content from the ledger, in one transaction.",
+            conflict.message()
+        ),
+        "next": ROLLED_BACK_NEXT,
+    });
+    if let (Some(report), Some(object)) = (report, answer.as_object_mut()) {
+        object.insert(
+            "rollbackTransactionId".to_owned(),
+            report.transaction_id().into(),
+        );
+    }
+    if let Err(error) = discarded {
+        super::apply::push_warning(
+            &mut answer,
+            &format!(
+                "UNDO_RECEIPT_KEPT: the stale undo receipt {undo} could not be discarded \
+                 ({error}); it is marked spent, is never rolled back again, and is the first \
+                 evicted"
+            ),
+        );
+    }
+    answer
+}
+
+/// `ROLLBACK_INCOMPLETE` naming every path that diverged from what the apply left, and how.
+fn drift_refusal(undo: &str, conflict: &WorktreeError, drifted: Vec<Value>, why: &str) -> Value {
+    let mut drifted = drifted;
+    if drifted.is_empty()
+        && let Some(path) = conflict.path()
+    {
+        drifted.push(json!({
+            "path": path,
+            "drift": "identity changed",
+            "detail": "it holds the content the apply left, but it is no longer the same file \
+                       (replaced by a copy)",
+        }));
+    }
+    let listed = drifted
+        .iter()
+        .filter_map(|entry| {
+            Some(format!(
+                "{} ({})",
+                entry.get("path").and_then(Value::as_str)?,
+                entry.get("drift").and_then(Value::as_str)?
+            ))
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "status": "ROLLBACK_INCOMPLETE",
+        "undoId": undo,
+        "reason": format!(
+            "apply {undo} cannot be rolled back: {} of its paths no longer hold what it left — \
+             {}; {why}. {UNBLOCK}",
+            drifted.len(),
+            listed.join(", ")
+        ),
+        "drifted": drifted,
+        "files": drifted
+            .iter()
+            .filter_map(|entry| entry.get("path").cloned())
+            .collect::<Vec<_>>(),
+        "detail": conflict.to_string(),
+    })
 }
 
 /// `ROLLED_BACK` for an exact rollback, after forgetting the apply and removing the directories

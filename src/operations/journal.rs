@@ -1,9 +1,19 @@
-//! The order of retained applies, and the directories a rename created for them.
+//! The order of retained applies, the directories a rename created for them, their content
+//! ledgers, and the repository lock — everything this crate keeps under `.weavatrix`.
 //!
 //! Undo ids are 32 random hex characters. The worktree lists receipts in lexicographic order,
-//! so the last receipt is not the newest apply. This file is the order we applied in. It also
-//! remembers directories that did not exist before the apply, so a rollback can remove them
-//! once they are empty again. The worktree restores file bytes and leaves those directories.
+//! so the last receipt is not the newest apply. `refactor-journal.json` is the order we applied
+//! in. It also remembers directories that did not exist before the apply, so a rollback can
+//! remove them once they are empty again. The worktree restores file bytes and leaves those
+//! directories.
+//!
+//! `refactor-ledger/<undo id>/` is the content ledger of one retained apply (see
+//! `apply_ledger`): its sequence number, and every path's content before and after. The
+//! worktree binds a receipt to file identity; the ledger lets a rollback go by content when only
+//! the identity changed, and carries the order when the journal is lost.
+//!
+//! This is the only module that writes files, and it writes nothing outside `.weavatrix` except
+//! removing an empty directory this crate created.
 
 use blazingly_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -31,6 +41,11 @@ thread_local! {
 struct Journal {
     undos: Vec<String>,
     dirs: BTreeMap<String, Vec<String>>,
+    /// Applies whose changes were already undone by content while weavatrix-worktree's receipt
+    /// for them could not be discarded: never rolled back again, evicted first.
+    spent: Vec<String>,
+    /// The sequence number the next apply's content ledger gets.
+    next: u64,
 }
 
 impl Journal {
@@ -38,8 +53,121 @@ impl Journal {
         Self {
             undos: Vec::new(),
             dirs: BTreeMap::new(),
+            spent: Vec::new(),
+            next: 0,
         }
     }
+}
+
+/// The content ledgers, one directory per retained apply.
+const LEDGER_DIR: &str = "refactor-ledger";
+const LEDGER_MANIFEST: &str = "ledger.json";
+
+/// An undo id as weavatrix-worktree issues it: 32 lowercase hex characters, so it can name a
+/// directory without leaving the ledger.
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+/// A blob name the ledger writes: digits, then `.before`.
+fn valid_blob(name: &str) -> bool {
+    name.strip_suffix(".before")
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn ledger_dir(root: &Path, id: &str) -> Option<PathBuf> {
+    valid_id(id).then(|| control_dir(root).join(LEDGER_DIR).join(id))
+}
+
+/// Writes the content ledger of one retained apply under `.weavatrix/refactor-ledger/<id>`:
+/// each blob (a path's bytes before the apply) first, then the manifest, written to a temporary
+/// name and renamed, so a ledger with a manifest is always complete. A stale ledger for the same
+/// id is replaced.
+///
+/// # Errors
+///
+/// What could not be written, in words; the apply stands without a ledger.
+pub(super) fn store_ledger(
+    root: &Path,
+    id: &str,
+    manifest: &Value,
+    blobs: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    let dir = ledger_dir(root, id).ok_or_else(|| format!("{id} is not an undo id"))?;
+    ensure_control_dir(root).map_err(|error| error.to_string())?;
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|error| error.to_string())?;
+    }
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    for (name, bytes) in blobs {
+        if !valid_blob(name) {
+            return Err(format!("{name} is not a ledger blob name"));
+        }
+        std::fs::write(dir.join(name), bytes).map_err(|error| error.to_string())?;
+    }
+    let text = blazingly_json::to_string(manifest).map_err(|error| error.to_string())?;
+    let temporary = dir.join("ledger.json.tmp");
+    std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+    std::fs::rename(&temporary, dir.join(LEDGER_MANIFEST)).map_err(|error| error.to_string())
+}
+
+/// The manifest of one apply's content ledger, if it has a complete one.
+pub(super) fn ledger(root: &Path, id: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(ledger_dir(root, id)?.join(LEDGER_MANIFEST)).ok()?;
+    blazingly_json::from_str(&text).ok()
+}
+
+/// One blob of an apply's content ledger.
+pub(super) fn ledger_blob(root: &Path, id: &str, name: &str) -> Option<Vec<u8>> {
+    if !valid_blob(name) {
+        return None;
+    }
+    std::fs::read(ledger_dir(root, id)?.join(name)).ok()
+}
+
+/// Every complete content ledger, by undo id.
+pub(super) fn ledgers(root: &Path) -> Vec<(String, Value)> {
+    let Ok(entries) = std::fs::read_dir(control_dir(root).join(LEDGER_DIR)) else {
+        return Vec::new();
+    };
+    let mut found = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|id| valid_id(id))
+        .filter_map(|id| ledger(root, &id).map(|manifest| (id, manifest)))
+        .collect::<Vec<_>>();
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found
+}
+
+/// Removes one apply's content ledger.
+fn drop_ledger(root: &Path, id: &str) {
+    if let Some(dir) = ledger_dir(root, id)
+        && dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+    {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The sequence number for the next apply's ledger: past every number the journal or a ledger
+/// has used, so the order survives a lost journal.
+pub(super) fn next_sequence(root: &Path) -> u64 {
+    let journal = load(root);
+    ledgers(root)
+        .iter()
+        .filter_map(|(_, manifest)| manifest.get("sequence").and_then(Value::as_u64))
+        .map(|sequence| sequence.saturating_add(1))
+        .fold(journal.next, u64::max)
+}
+
+/// Records the sequence number an apply's ledger took.
+pub(super) fn note_sequence(root: &Path, sequence: u64) {
+    let mut journal = load(root);
+    journal.next = journal.next.max(sequence.saturating_add(1));
+    store(root, &journal);
 }
 
 fn control_dir(root: &Path) -> PathBuf {
@@ -74,15 +202,9 @@ fn ensure_control_dir(root: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn load(root: &Path) -> Journal {
-    let Ok(text) = std::fs::read_to_string(journal_path(root)) else {
-        return Journal::empty();
-    };
-    let Ok(value) = blazingly_json::from_str::<Value>(&text) else {
-        return Journal::empty();
-    };
-    let undos = value
-        .get("undos")
+fn strings(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
         .and_then(Value::as_array)
         .map(|entries| {
             entries
@@ -91,7 +213,19 @@ fn load(root: &Path) -> Journal {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn load(root: &Path) -> Journal {
+    let Ok(text) = std::fs::read_to_string(journal_path(root)) else {
+        return Journal::empty();
+    };
+    let Ok(value) = blazingly_json::from_str::<Value>(&text) else {
+        return Journal::empty();
+    };
+    let undos = strings(&value, "undos");
+    let spent = strings(&value, "spent");
+    let next = value.get("next").and_then(Value::as_u64).unwrap_or(0);
     let mut dirs = BTreeMap::new();
     if let Some(object) = value.get("dirs").and_then(Value::as_object) {
         for (id, paths) in object {
@@ -108,7 +242,12 @@ fn load(root: &Path) -> Journal {
             );
         }
     }
-    Journal { undos, dirs }
+    Journal {
+        undos,
+        dirs,
+        spent,
+        next,
+    }
 }
 
 fn store(root: &Path, journal: &Journal) {
@@ -127,6 +266,11 @@ fn store(root: &Path, journal: &Journal) {
     let mut object = Map::new();
     object.insert("undos".to_owned(), Value::Array(undos));
     object.insert("dirs".to_owned(), Value::Object(dirs));
+    object.insert(
+        "spent".to_owned(),
+        Value::Array(journal.spent.iter().cloned().map(Value::String).collect()),
+    );
+    object.insert("next".to_owned(), json!(journal.next));
     let Ok(text) = blazingly_json::to_string(&Value::Object(object)) else {
         return;
     };
@@ -159,43 +303,70 @@ pub(super) fn recorded_undos(root: &Path) -> Vec<String> {
     load(root).undos
 }
 
-/// Drops one apply from the journal and returns the directories it created.
+/// Drops one apply from the journal and its content ledger — its receipt was consumed,
+/// discarded or evicted — and returns the directories it created, as the journal or the ledger
+/// recorded them.
 pub(super) fn forget_undo(root: &Path, undo_id: &str) -> Vec<String> {
     let mut journal = load(root);
     journal.undos.retain(|id| id != undo_id);
-    let dirs = journal.dirs.remove(undo_id).unwrap_or_default();
+    journal.spent.retain(|id| id != undo_id);
+    let mut dirs = journal.dirs.remove(undo_id).unwrap_or_default();
+    if let Some(manifest) = ledger(root, undo_id) {
+        dirs.extend(strings(&manifest, "createdDirectories"));
+        dirs.sort();
+        dirs.dedup();
+    }
     store(root, &journal);
+    drop_ledger(root, undo_id);
     dirs
+}
+
+/// Records that an apply's changes were undone by content while its receipt stayed: it is never
+/// rolled back again, and it is the first receipt evicted.
+pub(super) fn mark_spent(root: &Path, undo_id: &str) {
+    let mut journal = load(root);
+    if !journal.spent.iter().any(|id| id == undo_id) {
+        journal.spent.push(undo_id.to_owned());
+    }
+    store(root, &journal);
 }
 
 /// The newest recorded apply that is still retained.
 ///
 /// A journal that does not name any current receipt falls back to that receipt only when it is
 /// the only one. Several unrecorded receipts have no trustworthy order, so the caller reports
-/// that there is nothing it can roll back safely.
+/// that there is nothing it can roll back safely. A spent receipt is never chosen.
 pub(super) fn latest_undo(root: &Path, receipt_ids: &[String]) -> Option<String> {
     let journal = load(root);
+    let live = receipt_ids
+        .iter()
+        .filter(|id| !journal.spent.contains(id))
+        .collect::<Vec<_>>();
     if let Some(id) = journal
         .undos
         .iter()
         .rev()
-        .find(|id| receipt_ids.iter().any(|receipt| receipt == *id))
+        .find(|id| live.iter().any(|receipt| receipt == id))
     {
         return Some(id.clone());
     }
-    if receipt_ids.len() == 1 {
-        return receipt_ids.first().cloned();
+    if live.len() == 1 {
+        return live.first().map(|id| (*id).clone());
     }
     None
 }
 
-/// The oldest recorded apply that is still retained: the one to evict when the undo store is
-/// full. A receipt the journal does not name has no known age, so it is never chosen.
+/// The receipt to evict when the undo store is full: a spent one first, else the oldest
+/// recorded apply that is still retained. A receipt the journal does not name has no known age,
+/// so it is never chosen.
 pub(super) fn oldest_undo(root: &Path, receipt_ids: &[String]) -> Option<String> {
-    load(root)
-        .undos
-        .into_iter()
-        .find(|id| receipt_ids.iter().any(|receipt| receipt == id))
+    let journal = load(root);
+    journal
+        .spent
+        .iter()
+        .chain(journal.undos.iter())
+        .find(|id| receipt_ids.iter().any(|receipt| receipt == *id))
+        .cloned()
 }
 
 /// Removes directories this crate created, deepest first, and only while they are empty.
@@ -403,6 +574,34 @@ mod tests {
         assert_eq!(
             latest_undo(&root, &receipts).as_deref(),
             Some(older.as_str())
+        );
+    }
+
+    #[test]
+    fn a_ledger_lives_only_under_its_validated_undo_id_and_goes_with_it() {
+        use super::{ledger, ledger_blob, next_sequence, store_ledger};
+        let root = root("ledger");
+        let id = "a".repeat(32);
+        let manifest = blazingly_json::json!({"sequence": 4});
+        assert!(store_ledger(&root, "../escape", &manifest, &[]).is_err());
+        assert!(store_ledger(&root, &id, &manifest, &[("../x".to_owned(), Vec::new())]).is_err());
+        store_ledger(
+            &root,
+            &id,
+            &manifest,
+            &[("0.before".to_owned(), b"x".to_vec())],
+        )
+        .expect("ledger");
+        assert_eq!(ledger_blob(&root, &id, "0.before"), Some(b"x".to_vec()));
+        assert_eq!(ledger_blob(&root, &id, "../refactor-journal.json"), None);
+        assert_eq!(next_sequence(&root), 5);
+        note_apply(&root, &id, &[]);
+        forget_undo(&root, &id);
+        assert!(ledger(&root, &id).is_none());
+        assert!(!root.join(".weavatrix/refactor-ledger").join(&id).exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".weavatrix/.gitignore")).expect("ignore"),
+            "*\n"
         );
     }
 
