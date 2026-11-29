@@ -32,6 +32,10 @@ struct Issued {
     /// as completion tokens. The token already proves which plan was previewed; storing the
     /// plan makes that proof executable.
     plan: EditPlan,
+    /// What the previewed plan said it left open — completeness, uncertain references,
+    /// warnings — so a token-only apply can repeat it. Not part of the fingerprint: none of it
+    /// decides what gets written.
+    notes: Value,
 }
 
 /// The issued confirmations of one server process.
@@ -93,6 +97,17 @@ fn fingerprint(plan: &EditPlan) -> String {
 impl TokenStore {
     /// Issues a confirmation for a previewed plan.
     pub fn issue(&self, plan: &EditPlan, repository: &Path) -> ConfirmToken {
+        self.issue_with_notes(plan, repository, Value::Null)
+    }
+
+    /// Issues a confirmation for a previewed plan and keeps `notes` beside it, for
+    /// [`Self::consume_for_plan_with_notes`] to hand back.
+    pub fn issue_with_notes(
+        &self,
+        plan: &EditPlan,
+        repository: &Path,
+        notes: Value,
+    ) -> ConfirmToken {
         let expires_at = now() + TOKEN_TTL.as_secs();
         let fingerprint = fingerprint(plan);
         let value = format!(
@@ -108,10 +123,56 @@ impl TokenStore {
                     repository: repository.display().to_string(),
                     expires_at,
                     plan: plan.clone(),
+                    notes,
                 },
             );
         }
         ConfirmToken { value, expires_at }
+    }
+
+    /// [`Self::consume_for_plan`], also returning the notes the token was issued with
+    /// (`null` when it was issued without any).
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::consume_for_plan`].
+    pub fn consume_for_plan_with_notes(
+        &self,
+        presented: Option<&str>,
+        repository: &Path,
+    ) -> Result<(EditPlan, Value), Value> {
+        let notes = self.notes(presented);
+        self.consume_for_plan(presented, repository)
+            .map(|plan| (plan, notes))
+    }
+
+    /// Keeps `notes` beside a live confirmation that was issued without any.
+    ///
+    /// A planner that previews its own plan issues the token before its answer is complete;
+    /// the notes it then reports (completeness, uncertain references, warnings) are attached
+    /// here so whoever applies with the token alone still hears them. Notes already stored are
+    /// never replaced, and an unknown token is left alone.
+    pub fn attach_notes(&self, presented: &str, notes: Value) {
+        if notes.is_null() {
+            return;
+        }
+        if let Ok(mut issued) = self.0.lock()
+            && let Some(token) = issued.get_mut(presented)
+            && token.notes.is_null()
+        {
+            token.notes = notes;
+        }
+    }
+
+    /// The notes a live confirmation was issued with, without spending it; `null` for an
+    /// unknown token or one issued without notes.
+    pub fn notes(&self, presented: Option<&str>) -> Value {
+        presented
+            .and_then(|presented| {
+                let issued = self.0.lock().ok()?;
+                issued.get(presented).map(|token| token.notes.clone())
+            })
+            .unwrap_or(Value::Null)
     }
 
     /// Consumes a confirmation presented alone and returns the plan it previewed.

@@ -255,7 +255,11 @@ fn a_rename_missing_its_hash_refuses_the_whole_plan() {
         .expect("declared tool");
     assert_eq!(status(&preview), "INVALID_PLAN", "{preview:?}");
     let reason = preview.get("reason").and_then(Value::as_str).unwrap_or("");
-    assert!(reason.contains("from, to, or sha256"), "{preview:?}");
+    // The refusal names the entry and the field it lacks, not just the shape of a rename.
+    assert!(
+        reason.contains("renames[0] is missing sha256"),
+        "{preview:?}"
+    );
     assert_eq!(
         fs::read_to_string(root.join("src/lib.rs")).unwrap(),
         ORIGINAL
@@ -280,7 +284,10 @@ fn a_rename_missing_its_hash_refuses_the_whole_plan() {
         .expect("declared tool");
     assert_eq!(status(&preview), "INVALID_PLAN", "{preview:?}");
     let reason = preview.get("reason").and_then(Value::as_str).unwrap_or("");
-    assert!(reason.contains("path or sha256"), "{preview:?}");
+    assert!(
+        reason.contains("deletes[0] is missing sha256"),
+        "{preview:?}"
+    );
     assert_eq!(
         fs::read_to_string(root.join("src/lib.rs")).unwrap(),
         ORIGINAL

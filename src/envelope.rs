@@ -109,8 +109,8 @@ pub fn read_envelope(plan: &Value) -> Result<EditPlan, EnvelopeError> {
             )));
         }
         let mut typed = Vec::with_capacity(edits.len());
-        for edit in edits {
-            typed.push(text_edit(edit, &format!("plan file {path}"))?);
+        for (index, edit) in edits.iter().enumerate() {
+            typed.push(text_edit(edit, &format!("plan file {path}, edit {index}"))?);
         }
         parsed.push(FileEdit::new(path, sha256, typed));
     }

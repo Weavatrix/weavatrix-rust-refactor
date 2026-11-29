@@ -8,6 +8,10 @@
 //! `BLOCKED`. Neither answer is a missing tool.
 
 mod apply;
+mod apply_eol;
+mod apply_failure;
+mod apply_notes;
+mod apply_paths;
 mod bulk_replace;
 mod change_signature;
 mod delete_closure;
@@ -103,7 +107,13 @@ impl RefactorSession {
             Ok(guard) => guard,
             Err(refusal) => return Ok(refusal),
         };
-        Ok(match operation {
+        // What a confirmation presented for an apply was issued with, read before the
+        // operation spends it.
+        let presented_notes = (arguments.get("mode").and_then(Value::as_str) == Some("apply"))
+            .then(|| arguments.get("confirm_token").and_then(Value::as_str))
+            .flatten()
+            .map(|presented| self.tokens.notes(Some(presented)));
+        let mut answer = match operation {
             Operation::DeleteReadiness => delete_readiness::delete_readiness(state, arguments),
             Operation::EditSymbol => edit_symbol::edit_symbol(state, arguments),
             Operation::BulkReplace => bulk_replace::bulk_replace(state, arguments),
@@ -131,7 +141,24 @@ impl RefactorSession {
             Operation::ExtractDuplicate => extract_duplicate::extract_duplicate(state, arguments),
             Operation::ExtractWindow => extract_window::extract_window(state, arguments),
             Operation::ShareMethodBody => share_method_body::share_method_body(state, arguments),
-        })
+        };
+        // A planner's completeness, uncertain references and warnings travel inside the plan
+        // it returns, so apply_edit_plan can repeat them to an agent that reads only its answer.
+        apply_notes::stamp_into_plan(&mut answer);
+        // A planner that previewed its own plan issued the token before it knew its notes.
+        apply_notes::attach_to_token(&answer, &self.tokens);
+        // An apply that wrote outside apply_edit_plan's writer still repeats what the
+        // previewed plan left open. apply_edit_plan and rename_symbol write through that
+        // writer, which repeats the notes itself.
+        if let Some(notes) = presented_notes
+            && !matches!(
+                operation,
+                Operation::ApplyEditPlan | Operation::RenameSymbol
+            )
+        {
+            apply_notes::repeat_on_apply(&mut answer, &notes);
+        }
+        Ok(answer)
     }
 }
 
