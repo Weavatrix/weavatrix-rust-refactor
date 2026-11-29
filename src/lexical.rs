@@ -1216,7 +1216,7 @@ fn html_binding(fragment: &str, tokens: &[Token], index: usize) -> bool {
 /// Format-argument code ranges of a Rust string literal `text` (absolute base `start`).
 ///
 /// Only plain and raw strings can be format strings; byte and C strings report none.
-fn rust_string_fields(text: &str, start: usize) -> Vec<(usize, usize)> {
+pub(crate) fn rust_string_fields(text: &str, start: usize) -> Vec<(usize, usize)> {
     let prefix = text.bytes().take_while(u8::is_ascii_alphabetic).count();
     let letters = &text[..prefix];
     if !matches!(letters, "" | "r") || !text[prefix..].starts_with(['"', '#']) {

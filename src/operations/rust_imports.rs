@@ -536,11 +536,14 @@ struct Judge<'a> {
     macros: Option<Expanders>,
 }
 
-/// What a binding that would be removed is checked against: the macros this file invokes, and
-/// what the repository's own `macro_rules!` macros can expand to.
+/// What a binding that would be removed is checked against: the macros this file and its child
+/// module files invoke, and what the repository's own `macro_rules!` macros can expand to.
 struct Expanders {
-    invocations: Vec<(usize, String)>,
-    /// `None` when the file invokes no macro, so nothing was read.
+    invocations: Vec<macros::Invocation>,
+    /// Each child module file with the macros it invokes, read once a child module is in the
+    /// scope of a binding that would be removed.
+    children: Option<Vec<(String, Vec<macros::Invocation>)>>,
+    /// Read once some invocation is to be resolved.
     table: Option<macros::Macros>,
 }
 
@@ -659,49 +662,78 @@ impl<'a> Judge<'a> {
             .map_or(Verdict::Remove, Verdict::Expands)
     }
 
-    /// A hold when a macro invoked in the item's scope is, or may be, a `macro_rules!` macro of
-    /// this repository whose expansion spells `name` unqualified.
+    /// A hold when a macro invoked in the item's scope, or in a child module file that scope
+    /// declares, is or may be a `macro_rules!` macro of this repository whose expansion spells
+    /// `name` where it is invoked.
     fn expansion(&mut self, item: &UseItem, name: &str) -> Option<MacroHold> {
         let (state, path, source) = (self.state, self.path, self.source);
-        let expanders = self.macros.get_or_insert_with(|| {
-            let invocations = macros::invocations(path, source);
-            let table = (!invocations.is_empty()).then(|| macros::Macros::read(state, path));
-            Expanders { invocations, table }
-        });
-        let table = expanders.table.as_ref()?;
-        let in_scope = expanders
-            .invocations
+        // A child module file can reach the binding through `use super::*` or a `super::` path,
+        // and so can the expansion of a macro it invokes.
+        let child_in_scope = self
+            .parsed
+            .children
             .iter()
-            .filter(|(at, _)| {
-                item.scope.0 <= *at && *at < item.scope.1 && !(item.start <= *at && *at < item.end)
+            .any(|child| item.scope.0 <= child.at && child.at < item.scope.1);
+        let unread = self
+            .macros
+            .as_ref()
+            .is_none_or(|read| read.children.is_none());
+        let children = (child_in_scope && unread).then(|| self.child_invocations());
+        let expanders = self.macros.get_or_insert_with(|| Expanders {
+            invocations: macros::invocations(path, source),
+            children: None,
+            table: None,
+        });
+        if children.is_some() {
+            expanders.children = children;
+        }
+        let Expanders {
+            invocations,
+            children,
+            table,
+        } = expanders;
+        let in_scope = invocations
+            .iter()
+            .filter(|invocation| {
+                let at = invocation.at;
+                item.scope.0 <= at && at < item.scope.1 && !(item.start <= at && at < item.end)
             })
             .cloned()
             .collect::<Vec<_>>();
-        let found = table.expanding(&in_scope, name)?;
-        let (invoked, definition, file) = (
-            &found.invoked,
-            &found.definition.name,
-            &found.definition.file,
-        );
-        let reason = if found.unresolved {
-            format!(
-                "this scope invokes `{invoked}!`, which the scan cannot resolve to a definition, \
-                 and the `macro_rules!` macro `{definition}` ({file}) expands to `{name}` \
-                 unqualified; if `{invoked}!` is that macro under another name, its expansion \
-                 resolves `{name}` through this import, so the import is kept"
-            )
+        let children: &[(String, Vec<macros::Invocation>)] = if child_in_scope {
+            children.as_deref().unwrap_or_default()
         } else {
-            format!(
-                "this scope invokes `{invoked}!`, and the `macro_rules!` macro `{definition}` \
-                 ({file}) expands to `{name}` unqualified; a macro's expansion resolves item \
-                 names where it is invoked, so this import may be what it uses and is kept"
-            )
+            &[]
         };
-        Some(MacroHold {
-            reason,
-            definition: definition.clone(),
-            file: file.clone(),
+        if in_scope.is_empty() && children.iter().all(|(_, found)| found.is_empty()) {
+            return None;
+        }
+        let table = table.get_or_insert_with(|| macros::Macros::read(state, path));
+        if let Some(found) = table.expanding(&in_scope, name) {
+            return Some(macro_hold(&found, name, None));
+        }
+        children.iter().find_map(|(child, invocations)| {
+            let found = table.expanding(invocations, name)?;
+            Some(macro_hold(&found, name, Some(child)))
         })
+    }
+
+    /// The macro invocations of every child module file of this file.
+    fn child_invocations(&mut self) -> Vec<(String, Vec<macros::Invocation>)> {
+        let children = self
+            .children
+            .get_or_insert_with(|| child_files(self.state, self.path, &self.parsed.children));
+        children
+            .files
+            .iter()
+            .filter(|file| file.source().contains('!'))
+            .map(|file| {
+                (
+                    file.path().to_owned(),
+                    macros::invocations(file.path(), file.source()),
+                )
+            })
+            .collect()
     }
 
     /// Whether `name` is used inside the item's scope, and whether anywhere else in the file.
@@ -792,6 +824,44 @@ enum Verdict {
     Hold(&'static str),
     Expands(MacroHold),
     Remove,
+}
+
+/// The hold for a binding a macro invocation may expand to, in this file or in the child module
+/// file `child`.
+fn macro_hold(found: &macros::Expansion<'_>, name: &str, child: Option<&str>) -> MacroHold {
+    let (invoked, definition, file) = (
+        &found.invoked,
+        &found.definition.name,
+        &found.definition.file,
+    );
+    let site = child.map_or_else(
+        || "this scope invokes".to_owned(),
+        |child| {
+            format!(
+                "the child module file {child}, which can reach this import through `use \
+                 super::*` or a `super::` path, invokes"
+            )
+        },
+    );
+    let reason = if found.unresolved {
+        format!(
+            "{site} `{invoked}!`, which the scan cannot resolve to a definition, and the \
+             `macro_rules!` macro `{definition}` ({file}) expands to `{name}` where it is \
+             invoked; if `{invoked}!` is that macro under another name, its expansion resolves \
+             `{name}` through this import, so the import is kept"
+        )
+    } else {
+        format!(
+            "{site} `{invoked}!`, and the `macro_rules!` macro `{definition}` ({file}) expands \
+             to `{name}` where it is invoked; a macro's expansion resolves item names at the \
+             call site, so this import may be what it uses and is kept"
+        )
+    };
+    MacroHold {
+        reason,
+        definition: definition.clone(),
+        file: file.clone(),
+    }
 }
 
 fn within(range: (usize, usize), occurrence: &Occurrence) -> bool {

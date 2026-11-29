@@ -7,14 +7,18 @@
 //! E0425 in the macro's file.
 //!
 //! Every indexed Rust file other than the one being organized that spells `macro_rules` is lexed
-//! once. Each definition's transcribers give the identifiers they spell unqualified (not after
-//! `::`, `.` or `$`) and the macros they invoke, and what a macro can expand to is closed over
-//! those invocations. A macro can be invoked under another name (`use crate::m as alias;`), so
-//! every `name as alias` spelled in an indexed Rust file renames it too. The answer is an
-//! over-approximation on purpose: a local `let` binding in a transcriber is counted like an
-//! item, which can only keep an import, never remove one.
+//! once. Each definition's transcribers give the identifiers they spell that resolve where the
+//! macro is invoked, and the macros they invoke; what a macro can expand to is closed over those
+//! invocations. Such an identifier is one spelled unqualified (not after `.` or `$`, nor after a
+//! `::` of a path rooted elsewhere), the first segment after a leading `self::` or `super::`
+//! chain (`self::gamma()`, `super::gamma()`), or an implicit capture in a string literal
+//! (`format!("{LIMIT}")`). Only `$crate::`, `crate::` and `::`-rooted paths, and the later
+//! segments of any path, are qualified. A macro can be invoked under another name
+//! (`use crate::m as alias;`), so every `name as alias` spelled in an indexed Rust file renames
+//! it too. The answer is an over-approximation on purpose: a local `let` binding in a
+//! transcriber is counted like an item, which can only keep an import, never remove one.
 
-use crate::lexical::{code_only, on_fresh_thread};
+use crate::lexical::{code_only, on_fresh_thread, rust_string_fields};
 use proc_macro2::{Spacing, TokenStream, TokenTree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -67,6 +71,28 @@ const STD_MACROS: [&str; 44] = [
     "pin",
     "ready",
 ];
+
+/// Rust's keywords, strict and reserved: `if !(a)` or `return !(x)` invokes no macro. `try`
+/// (a macro in edition 2015) and `gen` (a keyword only since edition 2024) are left out.
+const KEYWORDS: [&str; 49] = [
+    "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if", "impl",
+    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+    "return", "self", "static", "struct", "super", "trait", "true", "type", "typeof", "unsafe",
+    "unsized", "use", "virtual", "where", "while",
+];
+
+/// A macro invocation in a file's code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Invocation {
+    /// Where the last segment of its path starts.
+    pub(super) at: usize,
+    /// The last segment of its path.
+    pub(super) name: String,
+    /// The file defines a `macro_rules!` macro of this name, which this invocation may be: a
+    /// path invocation, or a bare one outside that definition's textual scope.
+    local: bool,
+}
 
 /// One `macro_rules!` definition.
 pub(super) struct Definition {
@@ -198,13 +224,18 @@ impl Macros {
     }
 
     /// The first invocation in `invocations` whose macro may expand to `name` unqualified.
+    ///
+    /// An invocation no definition of this table answers to is a standard macro, the file's
+    /// own macro (whose transcriber names already count in the file), or one this scan cannot
+    /// resolve, which may be any of them.
     pub(super) fn expanding<'a>(
         &'a self,
-        invocations: &[(usize, String)],
+        invocations: &[Invocation],
         name: &str,
     ) -> Option<Expansion<'a>> {
         let mut unresolved = None;
-        for (_, invoked) in invocations {
+        for invocation in invocations {
+            let invoked = &invocation.name;
             match self.by_name.get(invoked) {
                 Some(indices) => {
                     if let Some(index) = indices
@@ -218,7 +249,10 @@ impl Macros {
                         });
                     }
                 }
-                None if unresolved.is_none() && !STD_MACROS.contains(&invoked.as_str()) => {
+                None if unresolved.is_none()
+                    && !invocation.local
+                    && !STD_MACROS.contains(&invoked.as_str()) =>
+                {
                     unresolved = Some(invoked);
                 }
                 None => {}
@@ -236,19 +270,25 @@ impl Macros {
 
 /// Every macro invocation in a Rust file's code: the last path segment before a `!` that a
 /// delimiter follows, and where it starts. `macro_rules! name {` is a definition, not one, and
-/// a macro the file defines itself is left out: its transcriber is in the file, and its names
-/// already count there.
-pub(super) fn invocations(path: &str, source: &str) -> Vec<(usize, String)> {
+/// neither is a keyword before a negation (`if !(a)`).
+///
+/// A bare invocation inside the textual scope of a `macro_rules!` the file defines (from the
+/// definition to the end of the block it is defined in) is that macro: its transcriber is in
+/// the file, its names already count there, and it is left out. Any other invocation of a name
+/// the file defines is kept, marked `local`: a path (`crate::macros::m!()`) never resolves to a
+/// textual-scope macro, and a bare name past the scope may be another macro.
+pub(super) fn invocations(path: &str, source: &str) -> Vec<Invocation> {
     let code = code_only(path, source);
     let bytes = code.as_bytes();
     let word = |character: char| character.is_alphanumeric() || character == '_';
     let local = code
         .match_indices("macro_rules!")
+        .filter(|(at, _)| !code[..*at].ends_with(word))
         .filter_map(|(at, keyword)| {
             let rest = code[at + keyword.len()..].trim_start();
             let rest = rest.strip_prefix("r#").unwrap_or(rest);
             let end = rest.find(|character: char| !word(character))?;
-            (end > 0).then(|| rest[..end].to_owned())
+            (end > 0).then(|| (at, block_end(&code, at), rest[..end].to_owned()))
         })
         .collect::<Vec<_>>();
     let mut found = Vec::new();
@@ -268,14 +308,42 @@ pub(super) fn invocations(path: &str, source: &str) -> Vec<(usize, String)> {
         let raw = start >= 2 && bytes.get(start - 2..start) == Some(b"r#");
         if name.is_empty()
             || name.starts_with(|character: char| character.is_ascii_digit())
-            || local.iter().any(|defined| defined == name)
+            || (!raw && KEYWORDS.contains(&name))
         {
             continue;
         }
         let at = if raw { start - 2 } else { start };
-        found.push((at, name.to_owned()));
+        let bare = !code[..at].trim_end().ends_with("::");
+        let mut defined = local.iter().filter(|(_, _, defined)| defined == name);
+        if bare
+            && defined
+                .clone()
+                .any(|(definition, end, _)| *definition < at && at < *end)
+        {
+            continue;
+        }
+        found.push(Invocation {
+            at,
+            name: name.to_owned(),
+            local: defined.next().is_some(),
+        });
     }
     found
+}
+
+/// The end of the block that holds offset `at` of `code`: the first `}` after it that closes
+/// no `{` after it, or the end of the file.
+fn block_end(code: &str, at: usize) -> usize {
+    let mut depth = 0_usize;
+    for (offset, byte) in code.as_bytes()[at..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return at + offset,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    code.len()
 }
 
 /// `name as alias` pairs spelled in a file's code, the alias followed by `;`, `,` or `}` as in
@@ -353,7 +421,8 @@ fn transcribers(body: TokenStream, names: &mut BTreeSet<String>, invokes: &mut B
     }
 }
 
-/// The identifiers a transcriber spells unqualified and the macros it invokes, at any depth.
+/// The identifiers a transcriber spells that resolve where it is invoked, and the macros it
+/// invokes, at any depth.
 fn spelled(stream: TokenStream, names: &mut BTreeSet<String>, invokes: &mut BTreeSet<String>) {
     let trees = stream.into_iter().collect::<Vec<_>>();
     for (index, tree) in trees.iter().enumerate() {
@@ -361,15 +430,9 @@ fn spelled(stream: TokenStream, names: &mut BTreeSet<String>, invokes: &mut BTre
             TokenTree::Group(group) => spelled(group.stream(), names, invokes),
             TokenTree::Ident(ident) => {
                 let name = unraw(&ident.to_string());
-                let before =
-                    |back: usize| match index.checked_sub(back).and_then(|at| trees.get(at)) {
-                        Some(TokenTree::Punct(punct)) => Some((punct.as_char(), punct.spacing())),
-                        _ => None,
-                    };
-                let metavariable = before(1).is_some_and(|(character, _)| character == '$');
-                let qualified = before(1).is_some_and(|(character, _)| character == ':')
-                    && before(2) == Some((':', Spacing::Joint));
-                let member = before(1).is_some_and(|(character, _)| character == '.');
+                let metavariable = punct_at(&trees, index, 1).is_some_and(|(at, _)| at == '$');
+                let member = punct_at(&trees, index, 1).is_some_and(|(at, _)| at == '.');
+                let qualified = after_path_separator(&trees, index) && !relative(&trees, index);
                 let bang = matches!(trees.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!');
                 if bang && !metavariable {
                     invokes.insert(name.clone());
@@ -378,8 +441,53 @@ fn spelled(stream: TokenStream, names: &mut BTreeSet<String>, invokes: &mut BTre
                     names.insert(name);
                 }
             }
-            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            TokenTree::Literal(literal) => {
+                // `format!("{LIMIT}")`: an implicit capture resolves at the call site too.
+                let text = literal.to_string();
+                for (start, end) in rust_string_fields(&text, 0) {
+                    if let Some(capture) = text.get(start..end) {
+                        names.insert(unraw(capture));
+                    }
+                }
+            }
+            TokenTree::Punct(_) => {}
         }
+    }
+}
+
+/// The punctuation `back` trees before `index`, with its spacing.
+fn punct_at(trees: &[TokenTree], index: usize, back: usize) -> Option<(char, Spacing)> {
+    match index.checked_sub(back).and_then(|at| trees.get(at)) {
+        Some(TokenTree::Punct(punct)) => Some((punct.as_char(), punct.spacing())),
+        _ => None,
+    }
+}
+
+/// Whether a `::` comes right before the tree at `index`.
+fn after_path_separator(trees: &[TokenTree], index: usize) -> bool {
+    punct_at(trees, index, 1).is_some_and(|(at, _)| at == ':')
+        && punct_at(trees, index, 2) == Some((':', Spacing::Joint))
+}
+
+/// Whether the identifier at `index`, after a `::`, is the first segment past a leading chain
+/// of `self::` and `super::`: such a path starts in the module that invokes the macro, so it
+/// names what an import there binds.
+fn relative(trees: &[TokenTree], index: usize) -> bool {
+    let mut at = index;
+    loop {
+        let Some(head) = at.checked_sub(3) else {
+            return false;
+        };
+        let Some(TokenTree::Ident(segment)) = trees.get(head) else {
+            return false;
+        };
+        if *segment != "self" && *segment != "super" {
+            return false;
+        }
+        if !after_path_separator(trees, head) {
+            return punct_at(trees, head, 1).is_none_or(|(before, _)| before != '$');
+        }
+        at = head;
     }
 }
 
@@ -389,9 +497,17 @@ fn unraw(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Macros, collect, invocations, renames_in};
+    use super::{Invocation, Macros, collect, invocations, renames_in};
     use proc_macro2::TokenStream;
     use std::str::FromStr;
+
+    fn invoked(name: &str) -> Invocation {
+        Invocation {
+            at: 0,
+            name: name.to_owned(),
+            local: false,
+        }
+    }
 
     fn read(files: &[(&str, &str)]) -> Macros {
         let mut definitions = Vec::new();
@@ -421,9 +537,9 @@ mod tests {
             "macro_rules! a { (beta) => { gamma() + $crate::x::delta() + s.epsilon + $v }; }\n\
              mod inner { macro_rules! b { () => { $crate::a!(beta) } } }\n",
         )]);
-        let named = |invoked: &str, name: &str| {
+        let named = |by: &str, name: &str| {
             macros
-                .expanding(&[(0, invoked.to_owned())], name)
+                .expanding(&[invoked(by)], name)
                 .map(|found| found.definition.name.clone())
         };
         assert_eq!(named("a", "gamma"), Some("a".to_owned()));
@@ -433,9 +549,65 @@ mod tests {
         }
         assert_eq!(named("println", "gamma"), None, "a standard macro");
         let unknown = macros
-            .expanding(&[(0, "elsewhere".to_owned())], "gamma")
+            .expanding(&[invoked("elsewhere")], "gamma")
             .expect("an unresolved macro may be one of them");
         assert!(unknown.unresolved);
+        let own = Invocation {
+            local: true,
+            ..invoked("elsewhere")
+        };
+        assert!(
+            macros.expanding(&[own], "gamma").is_none(),
+            "the file's own macro"
+        );
+    }
+
+    #[test]
+    fn relative_paths_and_format_captures_resolve_at_the_call_site() {
+        let macros = read(&[(
+            "src/m.rs",
+            "macro_rules! a { () => { self::gamma() + super::super::delta() + crate::zeta() } }\n\
+             macro_rules! b { () => { ::eta::x() + $crate::theta() + Self::iota() + kappa::lambda } }\n\
+             macro_rules! c { ($v:expr) => { format!(\"{LIMIT} {{NOT}} {:>width$}\", $v) } }\n",
+        )]);
+        let named = |by: &str, name: &str| macros.expanding(&[invoked(by)], name).is_some();
+        assert!(named("a", "gamma"), "self::");
+        assert!(named("a", "delta"), "super::super::");
+        assert!(named("b", "kappa"), "a path's first segment");
+        assert!(named("c", "LIMIT"), "a format capture");
+        assert!(named("c", "width"), "a format count");
+        for (by, name) in [
+            ("a", "zeta"),
+            ("b", "eta"),
+            ("b", "x"),
+            ("b", "theta"),
+            ("b", "iota"),
+            ("b", "lambda"),
+            ("c", "NOT"),
+        ] {
+            assert!(!named(by, name), "{by}: {name}");
+        }
+    }
+
+    #[test]
+    fn keywords_and_the_textual_scope_of_local_macros_invoke_nothing_foreign() {
+        let source = "mod inner {\n    macro_rules! m { () => { 1 } }\n    fn f() -> u32 { m!() }\n}\n\
+                      fn g(a: bool) -> bool { if !(a) { return !(a); } while !{ a } {} m!(); true }\n\
+                      fn h() -> u32 { crate::macros::m!() + r#if!() }\n";
+        let found = invocations("src/a.rs", source)
+            .into_iter()
+            .map(|invocation| (invocation.name, invocation.local))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            vec![
+                ("m".to_owned(), true),
+                ("m".to_owned(), true),
+                ("if".to_owned(), false)
+            ],
+            "the bare `m!()` in `inner` is the local macro; the one past its block and the path \
+             may be another"
+        );
     }
 
     #[test]
@@ -455,7 +627,7 @@ mod tests {
             "fn f() { crate::m!(); call! [1]; if a != b {} // n!()\n let s = \"o!()\"; }\nmacro_rules! d { () => {} }\n",
         )
         .into_iter()
-        .map(|(_, name)| name)
+        .map(|invocation| invocation.name)
         .collect::<Vec<_>>();
         assert_eq!(found, vec!["m", "call"]);
     }

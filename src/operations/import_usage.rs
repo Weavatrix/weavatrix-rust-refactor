@@ -56,6 +56,10 @@ impl LazyFile {
         &self.source
     }
 
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
     pub(super) fn occurrences(&mut self, name: &str) -> Vec<Occurrence> {
         if !self.source.contains(name) {
             return Vec::new();

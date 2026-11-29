@@ -14,13 +14,20 @@
 //!   the same way: comments exist only there, and it may hold elements of its own.
 //!
 //! A `<` that may open an element but does not read as one is type syntax when it has that
-//! shape (`<T,>`, `<T extends U>`, `<T>(x: T) => T`, a call signature `<T>(x: T): T`), and the
-//! tokenizer reads on. Anything else is JSX this reader cannot read with certainty: from that
-//! `<` on, the file is [`Kind::Unread`], which every caller treats as code — never as a comment or
-//! a string a scan may skip. So is markup nested deeper than [`MAX_DEPTH`], and any `<` that
-//! fails as an element once the file's step budget for element reads is spent.
+//! shape (`<T,>`, `<T = U>`, `<const T,>`, `<T extends U>`, `<T>(x: T) => T`, a call signature
+//! `<T>(x: T): T`), and the tokenizer reads on. Anything else is JSX this reader cannot read with
+//! certainty: from that `<` on, the file is [`Kind::Unread`], which every caller treats as code —
+//! never as a comment or a string a scan may skip. So is markup nested deeper than
+//! [`MAX_DEPTH`], and any `<` that fails as an element once the file's step budget is spent.
+//!
+//! An element with children ends in a closing tag that names it, so an element whose name no
+//! `</name` after it spells fails at once, before its children are read: a TypeScript function
+//! type (`type F = <T>(v: T) => T`) costs no read of the file after it. Every other failed try
+//! spends the budget by what it reads, text and the paren scan of a signature included, so
+//! failing `<`s cannot make the read quadratic.
 
 use super::{Kind, Region, emit_string, is_comment_start, naive_close, push, template_fields};
+use std::collections::BTreeMap;
 use weavatrix_parse::{Language, TokenKind, Tokenizer};
 
 /// How deep elements and expression containers may nest before the reader stops trusting
@@ -50,6 +57,7 @@ pub(super) fn regions(source: &str, language: Language) -> Vec<Region> {
         language,
         out: Vec::new(),
         budget: source.len().saturating_mul(4).saturating_add(4096),
+        closers: closers(source),
     };
     if let Err(from) = reader.code(0, 0, false) {
         reader.out.retain(|region| region.end <= from);
@@ -83,17 +91,24 @@ struct Reader<'s> {
     source: &'s str,
     language: Language,
     out: Vec<Region>,
-    /// Steps left for reading elements. Every element attempt spends one per token or text run
-    /// it reads, so a file whose `<`s keep failing as JSX (TypeScript function types in a
-    /// `.tsx` file) cannot make the read quadratic: once the budget is gone, an element that
-    /// does not read is unread rather than tried again as something else.
+    /// Steps left for reading elements. Every element attempt spends one per token or tag part
+    /// it reads and one per byte of text, and a signature's paren scan one per byte, so a file
+    /// whose `<`s keep failing as JSX cannot make the read quadratic: once the budget is gone,
+    /// an element that does not read is unread rather than tried again as something else.
     budget: usize,
+    /// Every name a closing tag spells (empty for `</>`), with the offset of the last one.
+    closers: BTreeMap<&'s str, usize>,
 }
 
 impl Reader<'_> {
     /// Spends one step of the element budget; `false` once it is gone.
     fn spend(&mut self) -> bool {
-        self.budget = self.budget.saturating_sub(1);
+        self.spend_many(1)
+    }
+
+    /// Spends `steps` steps of the element budget; `false` once it is gone.
+    fn spend_many(&mut self, steps: usize) -> bool {
+        self.budget = self.budget.saturating_sub(steps);
         self.budget > 0
     }
 
@@ -203,7 +218,11 @@ impl Reader<'_> {
             return Opening::Element(after);
         }
         self.out.truncate(mark);
-        if self.budget > 0 && generic_signature(source, start) {
+        if self.budget == 0 {
+            return Opening::Unread;
+        }
+        let (signature, scanned) = generic_signature(source, start, self.budget);
+        if self.spend_many(scanned) && signature {
             Opening::TypeSyntax
         } else {
             Opening::Unread
@@ -297,6 +316,9 @@ impl Reader<'_> {
         match *bytes.get(index)? {
             quote @ (b'"' | b'\'') => {
                 let close = index + 1 + source[index + 1..].find(char::from(quote))?;
+                if !self.spend_many(close - index) {
+                    return None;
+                }
                 push(&mut self.out, index, close + 1, Kind::Markup);
                 Some(close + 1)
             }
@@ -307,8 +329,11 @@ impl Reader<'_> {
     }
 
     /// The children of an element named `name` (empty for a fragment), from `from` to the end
-    /// of its closing tag.
+    /// of its closing tag. `None` at once when no closing tag after `from` names it.
     fn children(&mut self, from: usize, name: &str, depth: u32) -> Option<usize> {
+        if self.closers.get(name).is_none_or(|last| *last < from) {
+            return None;
+        }
         let source = self.source;
         let bytes = source.as_bytes();
         let mut index = from;
@@ -326,6 +351,9 @@ impl Reader<'_> {
                     let end = source[index..]
                         .find(['<', '{'])
                         .map_or(source.len(), |offset| index + offset);
+                    if !self.spend_many(end - index) {
+                        return None;
+                    }
                     push(&mut self.out, index, end, Kind::Markup);
                     index = end;
                 }
@@ -443,16 +471,49 @@ fn identifier(source: &str, from: usize) -> Option<usize> {
     Some(from + length)
 }
 
+/// Every name a closing tag spells — `</name`, `</ name`, or empty for `</>` — with the offset
+/// of the last one. An element with children can only close where its name is spelled so.
+fn closers(source: &str) -> BTreeMap<&str, usize> {
+    let bytes = source.as_bytes();
+    let mut last = BTreeMap::new();
+    for (at, _) in source.match_indices("</") {
+        let start = skip_whitespace(bytes, at + 2);
+        let end = if bytes.get(start) == Some(&b'>') {
+            start
+        } else if let Some(end) = name_end(source, start) {
+            end
+        } else {
+            continue;
+        };
+        if let Some(name) = source.get(start..end) {
+            last.insert(name, at);
+        }
+    }
+    last
+}
+
 /// Whether the text after a `<` is a type parameter list as TypeScript reads one in a `.tsx`
-/// file before trying JSX: `<T,` or `<T extends U`.
+/// file before trying JSX: `<T,`, `<T =`, `<T extends U`, each maybe after a `const` modifier.
 fn type_parameters(source: &str, after: usize) -> bool {
     let bytes = source.as_bytes();
-    let Some(name) = identifier(source, skip_whitespace(bytes, after)) else {
+    let mut first = skip_whitespace(bytes, after);
+    if let Some(end) = identifier(source, first)
+        && source.get(first..end) == Some("const")
+    {
+        let next = skip_whitespace(bytes, end);
+        if next > end && identifier(source, next).is_some() {
+            first = next;
+        }
+    }
+    let Some(name) = identifier(source, first) else {
         return false;
     };
     let next = skip_whitespace(bytes, name);
-    if bytes.get(next) == Some(&b',') {
-        return true;
+    match bytes.get(next) {
+        Some(b',') => return true,
+        // `<T = U>`, not `==` or `=>`.
+        Some(b'=') => return !matches!(bytes.get(next + 1), Some(b'=' | b'>')),
+        _ => {}
     }
     let Some(rest) = source.get(next..) else {
         return false;
@@ -466,36 +527,43 @@ fn type_parameters(source: &str, after: usize) -> bool {
 }
 
 /// Whether the `<` at `at` opens the type parameters of a function type or a call signature:
-/// `<T>(x: T) => T`, `<A, B>(a: A): B`.
-fn generic_signature(source: &str, at: usize) -> bool {
+/// `<T>(x: T) => T`, `<A, B>(a: A): B`; and how many bytes the scan for the `)` read. The scan
+/// reads at most `limit` bytes, and a `)` past them is not found.
+fn generic_signature(source: &str, at: usize, limit: usize) -> (bool, usize) {
     let bytes = source.as_bytes();
     let mut index = at + 1;
     loop {
         let Some(name) = identifier(source, skip_whitespace(bytes, index)) else {
-            return false;
+            return (false, 0);
         };
         index = skip_whitespace(bytes, name);
         match bytes.get(index) {
             Some(b',') => index += 1,
             Some(b'>') => break,
-            _ => return false,
+            _ => return (false, 0),
         }
     }
     let open = skip_whitespace(bytes, index + 1);
     if bytes.get(open) != Some(&b'(') {
-        return false;
+        return (false, 0);
     }
-    let Some(close) = naive_close(source, open + 1, source.len(), b'(', b')') else {
-        return false;
+    let bound = source
+        .len()
+        .min(open.saturating_add(1).saturating_add(limit));
+    let Some(close) = naive_close(source, open + 1, bound, b'(', b')') else {
+        return (false, bound - (open + 1));
     };
     let after = skip_whitespace(bytes, close + 1);
     let rest = bytes.get(after..).unwrap_or_default();
-    rest.starts_with(b"=>") || rest.starts_with(b":")
+    (
+        rest.starts_with(b"=>") || rest.starts_with(b":"),
+        close - open,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed, generic_signature, type_parameters};
+    use super::{allowed, closers, generic_signature, type_parameters};
 
     #[test]
     fn only_script_extensions_that_take_jsx_are_read_for_it() {
@@ -511,11 +579,36 @@ mod tests {
     fn type_parameter_shapes_are_told_from_elements() {
         assert!(type_parameters("<T,>(x) => x", 1));
         assert!(type_parameters("<T extends object>(x) => x", 1));
+        assert!(type_parameters("<T = number>(x: T) => x", 1));
+        assert!(type_parameters("<const T,>(x: T) => x", 1));
+        assert!(type_parameters("<const T extends string>(x: T) => x", 1));
         assert!(!type_parameters("<T>(x) => x", 1));
+        assert!(
+            !type_parameters("<const T>(x) => x", 1),
+            "TypeScript reads JSX"
+        );
         assert!(!type_parameters("<p extends={1}>", 1));
-        assert!(generic_signature("<T>(x: T) => T", 0));
-        assert!(generic_signature("<A, B>(a: A): B", 0));
-        assert!(!generic_signature("<p>(see below) // b", 0));
-        assert!(!generic_signature("<p>text</p>", 0));
+        assert!(!type_parameters("<p a=\"1\">", 1));
+        let signature = |text: &str| generic_signature(text, 0, usize::MAX).0;
+        assert!(signature("<T>(x: T) => T"));
+        assert!(signature("<A, B>(a: A): B"));
+        assert!(!signature("<p>(see below) // b"));
+        assert!(!signature("<p>text</p>"));
+    }
+
+    #[test]
+    fn a_signature_scan_reads_no_further_than_its_limit() {
+        assert_eq!(generic_signature("<T>(x: T) => T", 0, 100), (true, 5));
+        assert_eq!(generic_signature("<T>(x: T) => T", 0, 3), (false, 3));
+        assert_eq!(generic_signature("<T>text", 0, 100), (false, 0));
+    }
+
+    #[test]
+    fn closing_tags_are_indexed_by_name() {
+        let found = closers("<a><b.c></ b.c></a> x </> </ > </1");
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            vec![("", 26), ("a", 15), ("b.c", 8)]
+        );
     }
 }
