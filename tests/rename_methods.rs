@@ -591,8 +591,12 @@ fn a_same_named_symbol_in_another_language_does_not_keep_a_rename_partial() {
                 "pkg/caller.py",
                 "from .core import resolve_target\n\n\ndef run():\n    return resolve_target(1)\n",
             ),
-            ("src/lib.rs", "pub mod core;\n"),
+            ("src/lib.rs", "pub mod caller;\npub mod core;\n"),
             ("src/core.rs", rust),
+            (
+                "src/caller.rs",
+                "use crate::core::resolve_target;\n\npub fn run() -> u8 {\n    resolve_target()\n}\n",
+            ),
         ],
         &[("resolve_target", "pkg/core.py", None, "locate_target")],
         false,
@@ -601,5 +605,6 @@ fn a_same_named_symbol_in_another_language_does_not_keep_a_rename_partial() {
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
     assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
     assert_eq!(read(&root, "src/core.rs"), rust);
+    assert!(read(&root, "src/caller.rs").starts_with("use crate::core::resolve_target;"));
     assert!(read(&root, "pkg/caller.py").contains("return locate_target(1)"));
 }
