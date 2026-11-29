@@ -31,6 +31,7 @@ fn refused(site: &Site, kind: &str, reason: &str) -> Surgery {
     Surgery::Refused(json!({
         "file": site.file,
         "line": site.line,
+        "context": site.context,
         "kind": kind,
         "reason": reason,
     }))
@@ -123,7 +124,8 @@ pub(super) fn remove(decl: &Declaration, site: &Site, index: usize) -> Surgery {
             "file": site.file,
             "line": site.line,
             "removed": items[target].text.trim(),
-            "evidence": site.evidence,
+            "evidence": site.evidence.as_str(),
+            "provenance": site.evidence.provenance().as_str(),
         }),
     }
 }
@@ -216,7 +218,8 @@ pub(super) fn append(decl: &Declaration, site: &Site, name: &str, value: &str) -
             "file": site.file,
             "line": site.line,
             "added": after,
-            "evidence": site.evidence,
+            "evidence": site.evidence.as_str(),
+            "provenance": site.evidence.provenance().as_str(),
         }),
     }
 }
@@ -226,12 +229,19 @@ pub(super) fn append(decl: &Declaration, site: &Site, name: &str, value: &str) -
 pub(super) fn defaulted_addition_risk(decl: &Declaration, site: &Site) -> Option<Value> {
     let items = &site.list.items;
     if let Some((kind, reason)) = unreadable(decl, items) {
-        return Some(json!({"file": site.file, "line": site.line, "kind": kind, "reason": reason}));
+        return Some(json!({
+            "file": site.file,
+            "line": site.line,
+            "context": site.context,
+            "kind": kind,
+            "reason": reason,
+        }));
     }
     (decl.family() == Family::Script && items.len() > expected(decl, site)).then(|| {
         json!({
             "file": site.file,
             "line": site.line,
+            "context": site.context,
             "kind": "EXTRA_ARGUMENTS",
             "reason": "the call passes more arguments than are declared; the extra one would \
                        bind to the new parameter instead of its default",

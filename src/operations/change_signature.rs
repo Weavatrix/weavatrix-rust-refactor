@@ -1,9 +1,22 @@
 //! Adding and removing a parameter, with the call sites that pass it.
 //!
-//! The result is always `PARTIAL`: the plan edits the declaration and the calls it can prove,
-//! and lists everything else. A missed site here is worse than in a rename, where it merely
-//! keeps an old name: it keeps an argument the function no longer takes, or binds an argument
-//! to the wrong parameter, and in JavaScript or Python nothing complains until it runs.
+//! The plan edits the declaration and the calls it can prove, and lists everything else. A
+//! missed site here is worse than in a rename, where it merely keeps an old name: it keeps an
+//! argument the function no longer takes, or binds an argument to the wrong parameter, and in
+//! JavaScript or Python nothing complains until it runs. So the plan is `COMPLETE` only when
+//! every occurrence of the name in every indexed file is accounted for — the declaration, a
+//! proven call it rewrites, or a use the language itself rules out — and every file was read;
+//! a single listed occurrence keeps it `PARTIAL`. A Rust doc test that names the function is
+//! such an occurrence (`cargo test --doc` compiles it). A default export never is accounted
+//! for: its importers call it under names of their own, which a search for its name cannot
+//! find, so it is listed as `DEFAULT_EXPORT` and the calls through each linked default import
+//! are listed with it.
+//!
+//! Each edit names what placed it: the declaration's parameter list is `EXTRACTED` (parsed); a
+//! call is `RESOLVED` only when a graph edge's resolver bound it (scope, an exact imported-name
+//! binding), and `EXTRACTED` when the proof is read from the syntax (an exact `use`/`import`
+//! of the declaration behind a name-only edge, a namespace import, a receiver of the owning
+//! type). A graph edge that merely matched the name is never `RESOLVED`.
 //!
 //! So a call is rewritten only on evidence ([`sites`] says which, through the binding in effect
 //! at the call that [`scope`] finds), and the argument is chosen the way the call actually binds
@@ -28,6 +41,7 @@ mod sites;
 mod source;
 
 use crate::coordinates::utf16_offset;
+use crate::operations::name_net::{Completeness, Provenance};
 use crate::operations::signature::removal;
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
@@ -59,6 +73,8 @@ struct Pending {
     range: (usize, usize),
     after: String,
     note: Option<Value>,
+    /// What placed it: the parsed declaration, or the proof of the call it rewrites.
+    provenance: Provenance,
 }
 
 /// Reads the `operation` object, which the contract leaves untyped.
@@ -393,6 +409,7 @@ fn declaration_edit(decl: &Declaration, change: &Change) -> Option<Pending> {
             range: removal(&list.items, *index)?,
             after: String::new(),
             note: None,
+            provenance: Provenance::Extracted,
         }),
         Change::Add {
             name, default, ty, ..
@@ -406,6 +423,7 @@ fn declaration_edit(decl: &Declaration, change: &Change) -> Option<Pending> {
                 range,
                 after,
                 note: None,
+                provenance: Provenance::Extracted,
             })
         }
     }
@@ -444,6 +462,7 @@ fn call_edits(
                     (None, None) => Surgery::Refused(json!({
                         "file": site.file,
                         "line": site.line,
+                        "context": site.context,
                         "kind": "VALUE_REQUIRED",
                         "reason": "the parameter has no default, so this call needs an argument \
                                    that only you can choose (pass operation.value)",
@@ -457,6 +476,7 @@ fn call_edits(
                     range,
                     after,
                     note: Some(note),
+                    provenance: site.evidence.provenance(),
                 });
             }
             Surgery::Unchanged => {}
@@ -486,6 +506,7 @@ fn settle(
                 uncertain.push(json!({
                     "file": file,
                     "line": line,
+                    "context": "CODE",
                     "kind": "OVERLAPPING_EDIT",
                     "reason": "this call overlaps another rewritten call and was left unchanged",
                 }));
@@ -542,6 +563,7 @@ fn answer(decl: &Declaration, change: &Change, discovery: &Discovery) -> Value {
 
     let mut builder = PlanBuilder::new("change_signature");
     let mut call_sites = Vec::new();
+    let mut unbacked = 0_usize;
     for (file, pending) in edits {
         let text = if file == decl.path {
             decl.source.text.as_str()
@@ -575,15 +597,25 @@ fn answer(decl: &Declaration, change: &Change, discovery: &Discovery) -> Value {
                 end_char,
                 before,
                 edit.after.as_str(),
-                "RESOLVED",
+                edit.provenance.as_str(),
             );
+            unbacked += usize::from(!edit.provenance.is_backed());
             call_sites.extend(edit.note);
         }
     }
     if builder.is_empty() {
         return refusal("NO_CHANGE", "the requested change produced no edit");
     }
-    let mut answer = report(decl, change, call_sites, uncertain, builder);
+    let mut answer = report(
+        decl,
+        change,
+        call_sites,
+        Doubts {
+            uncertain,
+            unbacked,
+        },
+        builder,
+    );
     if let Some(object) = answer.as_object_mut() {
         // In Rust, `x.name(...)` cannot reach a free function and `name(...)` cannot reach a
         // method: those occurrences are other symbols, counted rather than listed.
@@ -592,13 +624,24 @@ fn answer(decl: &Declaration, change: &Change, discovery: &Discovery) -> Value {
     answer
 }
 
+/// What a plan leaves unproven: the sites it lists, and how many of its edits only a text match
+/// places.
+struct Doubts {
+    uncertain: Vec<Value>,
+    unbacked: usize,
+}
+
 fn report(
     decl: &Declaration,
     change: &Change,
     call_sites: Vec<Value>,
-    mut uncertain: Vec<Value>,
+    doubts: Doubts,
     builder: PlanBuilder,
 ) -> Value {
+    let Doubts {
+        mut uncertain,
+        unbacked,
+    } = doubts;
     let key = |entry: &Value| {
         (
             entry
@@ -616,6 +659,9 @@ fn report(
     uncertain.dedup();
     let count = uncertain.len();
     uncertain.truncate(MOST_UNCERTAIN);
+    // Every occurrence of the name was examined: each one listed is a call this plan could not
+    // prove is, or is not, of this declaration, or a proven call it could not rewrite.
+    let completeness = Completeness::from_evidence(unbacked, count);
     let requested = match change {
         Change::Remove { index } => json!({
             "kind": "remove_parameter",
@@ -626,8 +672,7 @@ fn report(
     };
     json!({
         "status": "PLANNED",
-        // Proven calls are edited; the absence of other calls is never proven.
-        "completeness": "PARTIAL",
+        "completeness": completeness.as_str(),
         "backend": "graph+lexical",
         "symbol": decl.name,
         "declaration": decl.path,
@@ -638,10 +683,20 @@ fn report(
         "uncertainCount": count,
         "truncated": count > MOST_UNCERTAIN,
         "plan": builder.build(),
-        "warnings": ["GRAPH_PROVEN_CALL_SITES_ONLY"],
-        "next": "apply with apply_edit_plan (preview -> confirm). Review every uncertainReference \
-                 first: each is an occurrence this could not prove is, or is not, a call of this \
-                 declaration, and none of them was edited.",
+        "warnings": if completeness.is_complete() {
+            Vec::new()
+        } else {
+            vec!["GRAPH_PROVEN_CALL_SITES_ONLY"]
+        },
+        "next": if completeness.is_complete() {
+            "apply with apply_edit_plan (preview -> confirm). Every occurrence of the name in the \
+             indexed files is the declaration, a call this plan rewrites, or a use the language \
+             rules out."
+        } else {
+            "apply with apply_edit_plan (preview -> confirm). Review every uncertainReference \
+             first: each is an occurrence this could not prove is, or is not, a call of this \
+             declaration, or a call it could not rewrite, and none of them was edited."
+        },
     })
 }
 

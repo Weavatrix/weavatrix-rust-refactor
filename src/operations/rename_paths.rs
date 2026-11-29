@@ -485,13 +485,17 @@ fn prove(parsed: &[RustFile<'_>], wanted: &Wanted<'_>, library: Option<(&str, &s
             declaring_modules.push(file.module(&item.inside));
         }
     }
+    let other_leaves = other_leaves(parsed, wanted, &reach, &declaring_modules, library);
     let context = Proving {
         wanted,
         reach: &reach,
         library,
         declaring_modules: &declaring_modules,
+        other_leaves: &other_leaves,
     };
     let mut found = RustSites::default();
+    found.foreign.extend(other_leaves.iter().cloned());
+    found.other.extend(other_leaves.iter().cloned());
     for file in parsed {
         for leaf in &file.parsed.leaves {
             if leaf.ident == wanted.name
@@ -518,6 +522,39 @@ fn prove(parsed: &[RustFile<'_>], wanted: &Wanted<'_>, library: Option<(&str, &s
     found
 }
 
+/// `use` leaves of the name that import *another* module's item of that name — `use
+/// crate::seed_b::helper;` beside a rename of `seed_a::helper` — as (file, leaf offset).
+///
+/// The leaf's path resolves to a module that declares its own item of the name and does not
+/// reach the renamed one, so the leaf, and every bare use it binds, provably names something
+/// else.
+fn other_leaves(
+    parsed: &[RustFile<'_>],
+    wanted: &Wanted<'_>,
+    reach: &Reach,
+    declaring_modules: &[ModulePath],
+    library: Option<(&str, &str)>,
+) -> BTreeSet<(String, usize)> {
+    let mut found = BTreeSet::new();
+    for file in parsed {
+        for leaf in &file.parsed.leaves {
+            let key = (file.path.to_owned(), leaf.offset);
+            if leaf.ident != wanted.name || reach.leaves.contains(&key) {
+                continue;
+            }
+            let from = file.module(&leaf.inside);
+            let prefix = expand(&file.parsed, &leaf.inside, &leaf.prefix);
+            let module = resolve(&from, &prefix, library);
+            if module.as_ref().is_some_and(|module| {
+                declaring_modules.contains(module) && !reach.contains(Some(module))
+            }) {
+                found.insert(key);
+            }
+        }
+    }
+    found
+}
+
 /// Everything a file's occurrences are judged against.
 struct Proving<'a> {
     wanted: &'a Wanted<'a>,
@@ -525,6 +562,8 @@ struct Proving<'a> {
     library: Option<(&'a str, &'a str)>,
     /// Modules that declare an item of the same name.
     declaring_modules: &'a [ModulePath],
+    /// `use` leaves that import another module's item of the name (see [`other_leaves`]).
+    other_leaves: &'a BTreeSet<(String, usize)>,
 }
 
 /// What one occurrence of the name is.
@@ -623,6 +662,11 @@ impl Proving<'_> {
         match resolved {
             Resolved::Local(_) if !self.not_a_pattern() => Verdict::Unknown,
             Resolved::Local(_) | Resolved::Item(_) => Verdict::Other,
+            Resolved::Leaf(offset)
+                if self.other_leaves.contains(&(file.path.to_owned(), offset)) =>
+            {
+                Verdict::Other
+            }
             Resolved::Block(index) => {
                 let item = file
                     .parsed

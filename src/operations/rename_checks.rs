@@ -15,14 +15,17 @@
 //! * **Nothing else uses the old name.** Every indexed file is read for the old name. An
 //!   occurrence in code that neither a planned site, another symbol's declaration, a graph edge
 //!   to another symbol, nor a scope proving it names something else (a local, a field, another
-//!   module's item) explains is an uncertain reference, and the plan stays `PARTIAL`.
+//!   module's item, a `use` of another module's item of that name) explains is an uncertain
+//!   reference, and the plan stays `PARTIAL`. So is a Rust doc test that names it, and a
+//!   declaration in the declaring module's own `.pyi` stub. String and comment text spelling the
+//!   name is reported apart, as text: it keeps nothing `PARTIAL`.
 //! * **Imports are the declaring module's.** An `import` or re-export line is a site only when
 //!   it imports from the declaring file or a module proven to re-export it — a graph import edge
 //!   on that statement, or a Python module path that names the file — never because the line
 //!   merely contains the name. A renamed call is kept only in a file whose own binding of the
 //!   name is renamed with it.
 
-use super::name_net::{Explained, NameNet};
+use super::name_net::{Completeness, Explained, NameNet};
 use super::rename_symbol::{Rename, Role, Scope};
 use crate::evidence::read_source;
 use crate::lexical::{Occurrence, RepoOccurrence, occurrences, repository_occurrences};
@@ -267,6 +270,24 @@ fn is_python(path: &str) -> bool {
     has_extension(path, &["py", "pyi"])
 }
 
+/// A file whose script blocks may bind names by `import`, like a script file, but whose imports
+/// this crate does not rename: a Vue or Svelte component, an Astro page, an HTML page with a
+/// module script. A call in it that such an import binds is renamed only with its import, and
+/// its import never is.
+fn is_component(path: &str) -> bool {
+    has_extension(path, &["vue", "svelte", "astro", "html", "htm"])
+}
+
+/// Whether a component's script imports `name`; `true` when its script cannot be parsed, since
+/// then nothing shows the call is bound some other way.
+fn component_imports(path: &str, source: &str, name: &str) -> bool {
+    weavatrix_parse::extract_path(path, source).is_none_or(|facts| {
+        super::rename_scripts::imports(path, source, &facts)
+            .iter()
+            .any(|import| import.bindings.iter().any(|(_, local)| local == name))
+    })
+}
+
 /// What the import statements of script files prove.
 #[derive(Default)]
 pub(super) struct ImportSites {
@@ -439,20 +460,30 @@ fn record_import(
 /// Unqualified references in script files whose own binding of the name is not renamed with
 /// them: a `require` destructuring, an import the graph resolved through but nothing here proves.
 /// Renaming the call alone would leave it naming nothing, so it is left to the repository net.
+/// A component (`.vue`, `.svelte`, `.astro`, `.html`) whose script imports the name binds it
+/// the same way, and its imports are never renamed here, so none of its calls is renamed
+/// either. One that does not import it (a classic `<script>`'s global) keeps its edges.
 pub(super) fn unbound_references(
     declaring: &str,
+    name: &str,
     bound: &BTreeSet<super::rename_paths::ModuleKey>,
     sources: &BTreeMap<String, String>,
     planned: &BTreeMap<String, BTreeMap<usize, Role>>,
 ) -> Vec<(String, usize)> {
     let mut found = Vec::new();
     for (path, sites) in planned {
-        if !is_script(path) || path == declaring || bound.contains(&(path.clone(), Vec::new())) {
+        if !(is_script(path) || is_component(path))
+            || path == declaring
+            || bound.contains(&(path.clone(), Vec::new()))
+        {
             continue;
         }
         let Some(source) = sources.get(path) else {
             continue;
         };
+        if is_component(path) && !component_imports(path, source, name) {
+            continue;
+        }
         found.extend(
             sites
                 .iter()
@@ -471,6 +502,9 @@ pub(super) fn unbound_references(
 /// parameter, an assignment, a loop variable, a nested `def`: never a plain call. So the file's
 /// bare uses are claimed only when every one of them is a call; a single other bare use and
 /// none is, because that one could be the binding that shadows the rest.
+///
+/// References a graph edge already claimed are returned too when every one of them is a call:
+/// the scope proves them as well, so they are parsed sites rather than an edge's name match.
 pub(super) fn scope_sites(
     declaring: &str,
     name: &str,
@@ -517,20 +551,40 @@ pub(super) fn scope_sites(
             continue;
         }
         let code = crate::lexical::code_only(path, source);
-        let candidates = occurrences(path, source, name)
+        let python = is_python(path);
+        let bare = occurrences(path, source, name)
             .into_iter()
             .filter(|occurrence| {
-                occurrence.context.is_code()
-                    && !sites.is_some_and(|sites| sites.contains_key(&occurrence.start))
-                    && !qualified(source, occurrence.start)
+                occurrence.context.is_code() && !qualified(source, occurrence.start)
             })
             .collect::<Vec<_>>();
-        if candidates
-            .iter()
-            .all(|occurrence| script_call(&code, occurrence.start, occurrence.end, is_python(path)))
-        {
+        let (claimed, candidates): (Vec<_>, Vec<_>) = bare.iter().partition(|occurrence| {
+            sites.is_some_and(|sites| sites.contains_key(&occurrence.start))
+        });
+        let calls = |list: &[&crate::lexical::Occurrence]| {
+            list.iter()
+                .all(|occurrence| script_call(&code, occurrence.start, occurrence.end, python))
+        };
+        if !calls(&candidates) {
+            continue;
+        }
+        found.extend(
+            candidates
+                .iter()
+                .map(|occurrence| (path.clone(), occurrence.start)),
+        );
+        // The references an edge already claimed are proven by the same scope when every one of
+        // them is a call too: returned as well, so their proof is the scope's, not an edge's
+        // name match. The binding sites themselves (the declaration, the import) are not uses.
+        let references = claimed
+            .into_iter()
+            .filter(|occurrence| {
+                sites.and_then(|sites| sites.get(&occurrence.start)) == Some(&Role::Reference)
+            })
+            .collect::<Vec<_>>();
+        if calls(&references) {
             found.extend(
-                candidates
+                references
                     .iter()
                     .map(|occurrence| (path.clone(), occurrence.start)),
             );
@@ -642,6 +696,141 @@ pub(super) fn qualified(source: &str, start: usize) -> bool {
 pub(super) fn path_segment(source: &str, start: usize, length: usize) -> bool {
     let tail = source.get(start + length..).map_or("", str::trim_start);
     tail.starts_with("::") && !tail.starts_with("::<")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receivers
+// ---------------------------------------------------------------------------------------------
+
+/// Who the receiver of a member occurrence (`receiver.name`) is, relative to the type that owns
+/// the renamed symbol.
+///
+/// No graph edge proves a member: the Rust resolver binds `self.name()` to the one method of
+/// that name in the file whatever `impl` the call sits in, and the Python resolver looks a
+/// member's last segment up by name. Only the syntax around the call can say more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Receiver {
+    /// `self.name`, `this.name` or `cls.name` inside a method of the owning type.
+    Owner,
+    /// `self.name` (`this`, `cls`) anywhere else: an instance of another type, or none.
+    OtherSelf,
+    /// Any other receiver, whose type nothing here proves.
+    Unproven,
+}
+
+/// The methods of the type owning one symbol, and the functions of each file read so far.
+pub(super) struct Members<'a> {
+    state: &'a RepositoryState,
+    methods: BTreeSet<String>,
+    functions: BTreeMap<String, Vec<(usize, usize, String)>>,
+}
+
+impl<'a> Members<'a> {
+    /// The methods (by graph id) of the type that owns `id`: the type its `Method` or
+    /// `Contains` edge comes from. Empty for a module-level symbol.
+    pub(super) fn of(state: &'a RepositoryState, id: &str) -> Self {
+        let graph = state.graph();
+        let owners = graph
+            .edges()
+            .iter()
+            .filter(|edge| {
+                matches!(edge.kind, EdgeKind::Method | EdgeKind::Contains)
+                    && edge.target.as_str() == id
+            })
+            .filter(|edge| {
+                graph
+                    .node_index(edge.source.as_str())
+                    .and_then(|index| graph.node_at(index))
+                    .is_some_and(|node| {
+                        !matches!(
+                            node.kind,
+                            NodeKind::File
+                                | NodeKind::Module
+                                | NodeKind::Package
+                                | NodeKind::Repository
+                        )
+                    })
+            })
+            .map(|edge| edge.source.as_str().to_owned())
+            .collect::<BTreeSet<_>>();
+        let methods = graph
+            .edges()
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Method && owners.contains(edge.source.as_str()))
+            .map(|edge| edge.target.as_str().to_owned())
+            .collect();
+        Self {
+            state,
+            methods,
+            functions: BTreeMap::new(),
+        }
+    }
+
+    /// The receiver of the occurrence at `offset`, or `None` when it is not written as a member
+    /// (`x.name`, `x?.name`): a bare name or a `::` path.
+    pub(super) fn receiver(&mut self, path: &str, source: &str, offset: usize) -> Option<Receiver> {
+        let head = source[..offset.min(source.len())].trim_end();
+        let head = head
+            .strip_suffix("?.")
+            .or_else(|| head.strip_suffix('.').filter(|rest| !rest.ends_with('.')))?
+            .trim_end();
+        let word_start = head
+            .char_indices()
+            .rev()
+            .take_while(|(_, character)| {
+                character.is_alphanumeric() || matches!(character, '_' | '$')
+            })
+            .last()
+            .map_or(head.len(), |(index, _)| index);
+        let word = &head[word_start..];
+        let before = head[..word_start].trim_end();
+        if before.ends_with('.')
+            || before.ends_with(':')
+            || !matches!(word, "self" | "this" | "cls")
+        {
+            return Some(Receiver::Unproven);
+        }
+        let inside = self
+            .innermost(path, source, offset)
+            .is_some_and(|id| self.methods.contains(&id));
+        Some(if inside {
+            Receiver::Owner
+        } else {
+            Receiver::OtherSelf
+        })
+    }
+
+    /// The innermost function or method (by graph id) whose proven range holds `offset`.
+    fn innermost(&mut self, path: &str, source: &str, offset: usize) -> Option<String> {
+        let state = self.state;
+        let functions = self.functions.entry(path.to_owned()).or_insert_with(|| {
+            state
+                .graph()
+                .nodes()
+                .iter()
+                .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Method))
+                .filter_map(|node| {
+                    let span = node.span.as_ref()?;
+                    if span.file.replace('\\', "/") != path {
+                        return None;
+                    }
+                    let range = crate::declaration::locate(
+                        source,
+                        path,
+                        super::name_net::bare_name(&node.label),
+                        span.start.line,
+                    )
+                    .filter(|range| range.end_proven)?;
+                    Some((range.start, range.end, node.id.as_str().to_owned()))
+                })
+                .collect()
+        });
+        functions
+            .iter()
+            .filter(|(start, end, _)| *start <= offset && offset < *end)
+            .min_by_key(|(start, end, _)| end - start)
+            .map(|(_, _, id)| id.clone())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1139,9 +1328,69 @@ fn line_of(source: &str, offset: usize) -> usize {
 // Completeness
 // ---------------------------------------------------------------------------------------------
 
-/// Decides each rename's completeness from the repository-wide net and lists what it could not
-/// prove. Renames that share an old name share one net, so one never reports another's sites.
+/// Decides each rename's completeness from its evidence and lists what it could not prove.
+///
+/// A rename is `COMPLETE` only when every site it plans is backed by a graph edge or a parser
+/// and the repository-wide net leaves no code occurrence unexplained and no file unread.
+/// Renames that share an old name share one net, so one never reports another's sites. A rename
+/// that rewrites text (a route, a label that is not an identifier) is judged by
+/// [`settle_text`].
 pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
+    settle_symbols(state, renames);
+    for rename in renames.iter_mut().filter(|rename| rename.scope.is_none()) {
+        settle_text(state, rename);
+    }
+}
+
+/// Settles one rename against what its net leaves open (`open` sites, listed in `listing`).
+///
+/// Only what keeps the plan `PARTIAL` goes to `uncertain`; string and comment text that merely
+/// spells the old name goes to `text`, so a `COMPLETE` plan never lists an uncertain site.
+fn settle_one(rename: &mut Rename, open: usize, listing: &Listing) {
+    let own = rename.unbacked.len() + rename.beyond.len();
+    rename.completeness =
+        Completeness::from_evidence(rename.unbacked.len(), open + rename.beyond.len());
+    let mut uncertain = listing.open.clone();
+    uncertain.extend(rename.unbacked.iter().chain(&rename.beyond).cloned());
+    rename.uncertain = uncertain;
+    rename.uncertain_count = listing.open_total + own;
+    rename.text.clone_from(&listing.text);
+    rename.text_count = listing.text_total;
+}
+
+/// A text rewrite's completeness: the text is what it renames, so every other spelling of it —
+/// in code, a string or a comment — is open, as is every file the net could not read.
+fn settle_text(state: &RepositoryState, rename: &mut Rename) {
+    let mut explained = Explained::new();
+    for (file, sites) in &rename.planned {
+        for (offset, _) in sites {
+            explained.range(file, *offset, offset + rename.old_name.len());
+        }
+    }
+    let net = NameNet::scan(state, &rename.old_name, &explained);
+    let listed = listing(state, &net, &rename.old_name, &Shape::default());
+    let mut open = listed.open;
+    open.extend(listed.text);
+    open.truncate(MOST_UNCERTAIN);
+    let merged = Listing {
+        open,
+        open_total: listed.open_total + listed.text_total,
+        text: Vec::new(),
+        text_total: 0,
+    };
+    settle_one(rename, net.open_count() + net.text.len(), &merged);
+}
+
+/// A module's Python stub beside it: `pkg/core.pyi` for `pkg/core.py`, and the other way round.
+/// A type checker reads the stub instead of the module, so the two are one interface.
+fn stub_sibling(path: &str) -> Option<String> {
+    path.strip_suffix(".pyi")
+        .map(|stem| format!("{stem}.py"))
+        .or_else(|| path.strip_suffix(".py").map(|stem| format!("{stem}.pyi")))
+}
+
+/// [`settle`] for the renames of identifier-named symbols.
+fn settle_symbols(state: &RepositoryState, renames: &mut [Rename]) {
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (index, rename) in renames.iter().enumerate() {
         if rename.scope.is_some() {
@@ -1154,13 +1403,14 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
     for (name, members) in groups {
         let mut explained = Explained::new();
         let mut ids = BTreeSet::new();
-        let mut method = false;
+        let mut shape = Shape::default();
         let mut callable = true;
         for rename in members.iter().filter_map(|index| renames.get(*index)) {
             if let Some(scope) = rename.scope.as_ref() {
                 ids.insert(scope.id.clone());
-                method |= scope.method;
+                shape.method |= scope.method;
                 callable &= scope.callable;
+                shape.stubs.extend(stub_sibling(&scope.declaring));
             }
             for (file, sites) in &rename.planned {
                 for (offset, _) in sites {
@@ -1172,8 +1422,12 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
             }
         }
         let (found, unreadable) = repository_occurrences(state, &name);
-        let kind = Kind { method, callable };
-        explain_others(state, &name, &ids, &found, kind, &mut explained);
+        let kind = Kind {
+            method: shape.method,
+            callable,
+            stubs: &shape.stubs,
+        };
+        explain_others(state, &name, &ids, &found, &kind, &mut explained);
         let mut net = NameNet {
             unreadable,
             ..NameNet::default()
@@ -1188,22 +1442,41 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
                 net.text.push(occurrence);
             }
         }
-        let (listed, total) = listing(state, &net, method);
+        net.promote_doc_tests(state);
+        let listed = listing(state, &net, &name, &shape);
         for index in members {
             if let Some(rename) = renames.get_mut(index) {
-                rename.complete = net.code_is_clear();
-                rename.uncertain.clone_from(&listed);
-                rename.uncertain_count = total;
+                settle_one(rename, net.open_count(), &listed);
             }
         }
     }
 }
 
 /// What kind of symbols a group of renames with one old name is.
-#[derive(Clone, Copy)]
-struct Kind {
+struct Kind<'a> {
     method: bool,
     callable: bool,
+    /// The Python stubs beside the declaring modules, whose declarations are not another
+    /// symbol's: they are the renamed symbol's own typed interface.
+    stubs: &'a BTreeSet<String>,
+}
+
+/// How a group's occurrences are listed: a method's `.name(` calls lead, and an occurrence in a
+/// declaring module's stub says why it matters.
+#[derive(Default)]
+struct Shape {
+    method: bool,
+    stubs: BTreeSet<String>,
+}
+
+/// One net's entries, most relevant first and capped, with how many there are of each.
+struct Listing {
+    /// What keeps the plan `PARTIAL`: open code occurrences, doc tests, unread files.
+    open: Vec<Value>,
+    open_total: usize,
+    /// String and comment text spelling the name.
+    text: Vec<Value>,
+    text_total: usize,
 }
 
 /// Explains what belongs to *other* symbols named `name`: every declaration of that name, each
@@ -1212,13 +1485,15 @@ struct Kind {
 ///
 /// For a method, a same-named declaration elsewhere may be the trait or base declaration it
 /// implements, or an override of it — renaming one without the others breaks the trait or
-/// silently changes which method runs — so those declarations stay unexplained.
+/// silently changes which method runs — so those declarations stay unexplained. So does a
+/// declaration in the declaring module's own Python stub (`core.pyi` beside `core.py`): it is
+/// this symbol's typed interface, and a type checker reads it instead of the module.
 fn explain_others(
     state: &RepositoryState,
     name: &str,
     ids: &BTreeSet<String>,
     found: &[RepoOccurrence],
-    kind: Kind,
+    kind: &Kind<'_>,
     explained: &mut Explained,
 ) {
     let mut by_file: BTreeMap<&str, Vec<Occurrence>> = BTreeMap::new();
@@ -1237,6 +1512,7 @@ fn explain_others(
             continue;
         };
         if !kind.method
+            && !kind.stubs.contains(*file)
             && let Some(facts) = weavatrix_parse::extract_path(file, &source)
         {
             for declaration in facts.declarations.iter().filter(|item| item.name == name) {
@@ -1260,6 +1536,10 @@ fn explain_others(
             !ids.contains(node.id.as_str())
                 && !matches!(node.kind, NodeKind::File | NodeKind::Repository)
                 && node.label.trim_end_matches("()") == name
+                && !node
+                    .span
+                    .as_ref()
+                    .is_some_and(|span| kind.stubs.contains(&span.file.replace('\\', "/")))
         })
         .map(|node| node.id.as_str())
         .collect::<BTreeSet<_>>();
@@ -1334,14 +1614,76 @@ fn excerpt(source: &str, offset: usize) -> String {
     source[start..end].trim().chars().take(160).collect()
 }
 
-/// The uncertain references of one net, most relevant first, capped; and how many there are.
+/// Why a code occurrence of the old name is open, by how it is written.
+fn unproven_reason(form: &str) -> &'static str {
+    match form {
+        "METHOD_CALL" => {
+            "a method call of the old name; no graph edge or receiver proves it calls the renamed \
+             symbol, so it is not edited"
+        }
+        "MEMBER" => {
+            "a member or field of the old name; nothing proves it is, or is not, the renamed \
+             symbol, so it is not edited"
+        }
+        "PATH" => {
+            "a path ending in the old name that no scope resolves to the renamed symbol; it is not \
+             edited"
+        }
+        _ => {
+            "code naming the old name that no graph edge, import or scope proves is the renamed \
+             symbol (a macro body, a value use, an unlinked consumer); it is not edited"
+        }
+    }
+}
+
+/// One unexplained code occurrence as an uncertain reference, with its rank in the listing.
 ///
 /// For a method, a `.name(` call is the likeliest real call site and leads the list; for
-/// anything else a bare or path-qualified use does. String and comment text follows, then files
-/// nobody could read.
-fn listing(state: &RepositoryState, net: &NameNet, method: bool) -> (Vec<Value>, usize) {
+/// anything else a bare or path-qualified use does. A doc test and an occurrence in the declaring
+/// module's stub say so.
+fn open_entry(found: &RepoOccurrence, source: &str, name: &str, shape: &Shape) -> (u8, Value) {
+    if super::name_net::is_doc_test(found) {
+        return (0, super::name_net::doc_test_reference(found, name));
+    }
+    let occurrence = &found.occurrence;
+    let written = form(source, occurrence.start, occurrence.end);
+    let rank = match (shape.method, written) {
+        (true, "METHOD_CALL") | (false, "BARE" | "PATH") => 0,
+        (true, "MEMBER") => 1,
+        _ => 2,
+    };
+    let (kind, reason) = if shape.stubs.contains(&found.file) {
+        (
+            "STUB_OCCURRENCE",
+            "the declaring module's type stub spells the old name; a type checker reads the stub \
+             instead of the module, and this plan does not edit it",
+        )
+    } else {
+        ("UNPROVEN_OCCURRENCE", unproven_reason(written))
+    };
+    (
+        rank,
+        json!({
+            "file": found.file,
+            "line": occurrence.line,
+            "kind": kind,
+            "context": occurrence.context.as_str(),
+            "form": written,
+            "excerpt": excerpt(source, occurrence.start),
+            "reason": reason,
+        }),
+    )
+}
+
+/// The entries of one net, each kind most relevant first, deduplicated and capped.
+///
+/// Open code occurrences (doc tests included) and files nobody could read keep a plan
+/// `PARTIAL`; string and comment text that spells the name is listed apart, because it is no
+/// use of the symbol.
+fn listing(state: &RepositoryState, net: &NameNet, name: &str, shape: &Shape) -> Listing {
     let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
-    let mut entries: Vec<(u8, String, u32, Value)> = Vec::new();
+    let mut open: Vec<(u8, String, u32, Value)> = Vec::new();
+    let mut text: Vec<(u8, String, u32, Value)> = Vec::new();
     for (found, code) in net
         .unexplained
         .iter()
@@ -1355,35 +1697,29 @@ fn listing(state: &RepositoryState, net: &NameNet, method: bool) -> (Vec<Value>,
             continue;
         };
         let occurrence = &found.occurrence;
-        let shape = form(source, occurrence.start, occurrence.end);
-        let rank = match (code, method, shape) {
-            (false, ..) => 3,
-            (true, true, "METHOD_CALL") | (true, false, "BARE" | "PATH") => 0,
-            (true, true, "MEMBER") => 1,
-            _ => 2,
-        };
-        let entry = if code {
-            json!({
-                "file": found.file,
-                "line": occurrence.line,
-                "kind": "UNPROVEN_OCCURRENCE",
-                "context": occurrence.context.as_str(),
-                "form": shape,
-                "excerpt": excerpt(source, occurrence.start),
-            })
+        let key = (found.file.clone(), occurrence.line);
+        if code {
+            let (rank, entry) = open_entry(found, source, name, shape);
+            open.push((rank, key.0, key.1, entry));
         } else {
-            json!({
-                "file": found.file,
-                "line": occurrence.line,
-                "kind": "TEXT_OCCURRENCE",
-                "context": occurrence.context.as_str(),
-                "excerpt": excerpt(source, occurrence.start),
-            })
-        };
-        entries.push((rank, found.file.clone(), occurrence.line, entry));
+            text.push((
+                0,
+                key.0,
+                key.1,
+                json!({
+                    "file": found.file,
+                    "line": occurrence.line,
+                    "kind": "TEXT_OCCURRENCE",
+                    "context": occurrence.context.as_str(),
+                    "excerpt": excerpt(source, occurrence.start),
+                    "reason": "string or comment text spelling the old name; it is not edited, and \
+                               a dynamic lookup, a route table or a doc link may still depend on it",
+                }),
+            ));
+        }
     }
     for file in &net.unreadable {
-        entries.push((
+        open.push((
             4,
             file.clone(),
             0,
@@ -1394,6 +1730,18 @@ fn listing(state: &RepositoryState, net: &NameNet, method: bool) -> (Vec<Value>,
             }),
         ));
     }
+    let (open, open_total) = ranked(open);
+    let (text, text_total) = ranked(text);
+    Listing {
+        open,
+        open_total,
+        text,
+        text_total,
+    }
+}
+
+/// Entries sorted by rank, file and line, each listed once, capped; and how many there are.
+fn ranked(mut entries: Vec<(u8, String, u32, Value)>) -> (Vec<Value>, usize) {
     entries.sort_by(|left, right| (left.0, &left.1, left.2).cmp(&(right.0, &right.1, right.2)));
     let mut seen = BTreeSet::new();
     let listed = entries
@@ -1407,15 +1755,29 @@ fn listing(state: &RepositoryState, net: &NameNet, method: bool) -> (Vec<Value>,
 
 /// Every uncertain reference of a batch, each listed once.
 pub(super) fn merged_uncertain(renames: &[Rename]) -> (Vec<Value>, usize) {
+    merged(renames, |rename| {
+        (&rename.uncertain, rename.uncertain_count)
+    })
+}
+
+/// Every string or comment occurrence of a batch's old names, each listed once.
+pub(super) fn merged_text(renames: &[Rename]) -> (Vec<Value>, usize) {
+    merged(renames, |rename| (&rename.text, rename.text_count))
+}
+
+fn merged(
+    renames: &[Rename],
+    part: impl Fn(&Rename) -> (&Vec<Value>, usize),
+) -> (Vec<Value>, usize) {
     let mut seen = BTreeSet::new();
     let listed = renames
         .iter()
-        .flat_map(|rename| rename.uncertain.iter().cloned())
+        .flat_map(|rename| part(rename).0.iter().cloned())
         .filter(|entry| seen.insert(format!("{entry:?}")))
         .collect::<Vec<_>>();
     let total = renames
         .iter()
-        .map(|rename| rename.uncertain_count)
+        .map(|rename| part(rename).1)
         .sum::<usize>()
         .max(listed.len());
     (listed, total)

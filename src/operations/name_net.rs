@@ -1013,6 +1013,295 @@ fn listed(found: &[RepoOccurrence]) -> Value {
     )
 }
 
+// ---------------------------------------------------------------------------------------------
+// Labels from evidence
+// ---------------------------------------------------------------------------------------------
+
+/// What placed one planned edit, as the plan's `provenance` field names it.
+///
+/// No language server runs in this crate, so `EXACT_LSP` is never one of them: an edit names
+/// only the evidence that actually placed it. Ordered weakest first, so the stronger of two
+/// proofs of one site is the `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Provenance {
+    /// Only a text match places it: the name or the pattern is spelled there. A graph edge that
+    /// matched the name without binding it — "through an import of the defining module", or an
+    /// edge with no position of its own — is this too.
+    LexicalExact,
+    /// A parser places it: a declaration, an import or re-export statement, or a path or scope
+    /// this crate reads from the syntax.
+    Extracted,
+    /// A graph edge whose resolver bound this very reference to the symbol: through the
+    /// referencing file's own scope, an exact imported-name binding, or the implementing type.
+    Resolved,
+}
+
+/// Edge details that mean the graph's resolver bound a *bare* reference to its target. Any other
+/// detail — "resolved through an import of the defining module", or none — is a name match: the
+/// file imports the module and the word is spelled the same, which is how `join` from
+/// `node:path` was once taken for a project function.
+///
+/// They hold for a bare name only. On a member (`x.name`) the Python resolver looks the last
+/// segment up by name in the same scopes, so `self.handle.close()` "resolves in the referencing
+/// file's own scope" to the one `close` the file declares, whatever `self.handle` is.
+const RESOLVING_EDGE_DETAILS: [&str; 2] = [
+    "resolved in the referencing file's own scope",
+    "resolved through an exact imported-name binding",
+];
+
+/// The detail weavatrix-rust gives a Rust `self.name(...)` call: the one method of that name the
+/// file declares, whatever `impl` the call sits in. It binds only once the call is shown to sit
+/// in a method of the type that owns the target (see [`Provenance::of_member_edge`]).
+pub(crate) const SELF_METHOD_DETAIL: &str = "resolved as a method on the implementing type";
+
+impl Provenance {
+    /// The plan's spelling: `RESOLVED`, `EXTRACTED` or `LEXICAL_EXACT`.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::LexicalExact => "LEXICAL_EXACT",
+            Self::Extracted => "EXTRACTED",
+            Self::Resolved => "RESOLVED",
+        }
+    }
+
+    /// Whether a graph edge or a parser backs the site, which `COMPLETE` requires of every one.
+    pub(crate) const fn is_backed(self) -> bool {
+        !matches!(self, Self::LexicalExact)
+    }
+
+    /// What a graph edge with this `detail` proves about the *bare* name it points at:
+    /// `RESOLVED` only when the resolver bound the name; otherwise the edge is a name match. A
+    /// member site is judged by [`Self::of_member_edge`].
+    pub(crate) fn of_edge(detail: Option<&str>) -> Self {
+        if detail.is_some_and(|detail| RESOLVING_EDGE_DETAILS.contains(&detail)) {
+            Self::Resolved
+        } else {
+            Self::LexicalExact
+        }
+    }
+
+    /// What a graph edge with this `detail` proves about a *member* site (`receiver.name`).
+    ///
+    /// No resolver here binds a member by its receiver's type, so the edge alone is a name
+    /// match. `owner_proven` is the syntax's own proof — `self.name` / `this.name` / `cls.name`
+    /// inside a method of the type that owns the target — which makes the site `EXTRACTED`, and
+    /// a Rust self-method edge on such a site `RESOLVED`.
+    pub(crate) fn of_member_edge(detail: Option<&str>, owner_proven: bool) -> Self {
+        match (owner_proven, detail) {
+            (true, Some(SELF_METHOD_DETAIL)) => Self::Resolved,
+            (true, _) => Self::Extracted,
+            (false, _) => Self::LexicalExact,
+        }
+    }
+}
+
+/// A plan's `completeness`, decided from its evidence and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Completeness {
+    Complete,
+    Partial,
+}
+
+impl Completeness {
+    /// `COMPLETE` only when no planned site rests on a text match alone (`unbacked` is 0) and
+    /// nothing is left open (`open` is 0): no unexplained code or interpolation occurrence, no
+    /// unread file, no site the plan hands back for review. Anything else is `PARTIAL`, and the
+    /// caller lists each of those sites in `uncertainReferences`.
+    pub(crate) const fn from_evidence(unbacked: usize, open: usize) -> Self {
+        if unbacked == 0 && open == 0 {
+            Self::Complete
+        } else {
+            Self::Partial
+        }
+    }
+
+    /// The contract's spelling: `COMPLETE` or `PARTIAL`.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "COMPLETE",
+            Self::Partial => "PARTIAL",
+        }
+    }
+
+    pub(crate) const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    /// Two plans merged into one: complete only when both are.
+    #[must_use]
+    pub(crate) const fn and(self, other: Self) -> Self {
+        if self.is_complete() && other.is_complete() {
+            Self::Complete
+        } else {
+            Self::Partial
+        }
+    }
+}
+
+impl NameNet {
+    /// How many sites this net leaves open: unexplained code or interpolation occurrences and
+    /// unread files. String and comment text is reported, not counted.
+    pub(crate) fn open_count(&self) -> usize {
+        self.unexplained.len() + self.unreadable.len()
+    }
+
+    /// Every open site as an `uncertainReferences` entry: an occurrence by file, line, context
+    /// and reason, an unread file by file and reason. Uncapped; the caller decides how many to
+    /// list.
+    pub(crate) fn open_references(&self, name: &str) -> Vec<Value> {
+        let mut entries = self
+            .unexplained
+            .iter()
+            .map(|found| {
+                if is_doc_test(found) {
+                    return doc_test_reference(found, name);
+                }
+                json!({
+                    "file": found.file,
+                    "line": found.occurrence.line,
+                    "context": found.occurrence.context.as_str(),
+                    "kind": "UNPROVEN_OCCURRENCE",
+                    "reason": format!(
+                        "code here names `{name}` and no graph edge or parsed reference the plan \
+                         accounts for explains it"
+                    ),
+                })
+            })
+            .collect::<Vec<_>>();
+        entries.extend(self.unreadable.iter().map(|file| {
+            json!({
+                "file": file,
+                "kind": "UNREADABLE_FILE",
+                "reason": "the file could not be read, so its references were not checked",
+            })
+        }));
+        entries
+    }
+
+    /// Moves every Rust doc-test occurrence out of `text` into `unexplained`.
+    ///
+    /// A fenced code block in a `///` or `//!` comment is a doc test: `cargo test --doc` compiles
+    /// and runs it, so a call in it is a use however much it looks like comment text. A rewrite
+    /// that leaves it behind passes `cargo check` and fails the doc tests. The occurrence keeps
+    /// its comment (or doc-string) context, which is how [`is_doc_test`] tells it apart
+    /// afterwards. Blocks rustdoc does not compile (`text`, `ignore`, another language) and
+    /// `compile_fail` blocks, which pass whatever the name, stay text.
+    pub(crate) fn promote_doc_tests(&mut self, state: &RepositoryState) {
+        let mut ranges: std::collections::BTreeMap<String, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        let mut kept = Vec::with_capacity(self.text.len());
+        for found in std::mem::take(&mut self.text) {
+            let rust = std::path::Path::new(&found.file)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"));
+            if found.occurrence.context.is_code() || !rust {
+                kept.push(found);
+                continue;
+            }
+            let blocks = ranges.entry(found.file.clone()).or_insert_with(|| {
+                crate::evidence::read_source(state.root(), &found.file)
+                    .map(|source| rust_doc_tests(&source))
+                    .unwrap_or_default()
+            });
+            let start = found.occurrence.start;
+            if blocks
+                .iter()
+                .any(|(from, to)| (*from..*to).contains(&start))
+            {
+                self.unexplained.push(found);
+            } else {
+                kept.push(found);
+            }
+        }
+        self.text = kept;
+    }
+}
+
+/// Whether an unexplained occurrence is a Rust doc test that [`NameNet::promote_doc_tests`]
+/// moved there: the only way a comment or string occurrence becomes unexplained code.
+pub(crate) fn is_doc_test(found: &RepoOccurrence) -> bool {
+    !found.occurrence.context.is_code()
+}
+
+/// The `uncertainReferences` entry of a doc-test occurrence.
+pub(crate) fn doc_test_reference(found: &RepoOccurrence, name: &str) -> Value {
+    json!({
+        "file": found.file,
+        "line": found.occurrence.line,
+        "context": "DOC_TEST",
+        "kind": "DOC_TEST",
+        "reason": format!(
+            "a Rust doc test names `{name}`; `cargo test --doc` compiles it, and this plan does \
+             not edit it"
+        ),
+    })
+}
+
+/// Byte ranges of the compiled code blocks in a Rust file's line doc comments (`///`, `//!`).
+fn rust_doc_tests(source: &str) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(usize, bool, &str)> = None;
+    let mut offset = 0_usize;
+    for line in source.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim_start();
+        let content = ["///", "//!"].iter().find_map(|marker| {
+            trimmed
+                .strip_prefix(marker)
+                .filter(|rest| !rest.starts_with('/'))
+        });
+        let Some(content) = content else {
+            // A doc comment ends where its lines end; an unclosed fence closes with it.
+            if let Some((from, compiled, _)) = open.take()
+                && compiled
+            {
+                blocks.push((from, start));
+            }
+            continue;
+        };
+        let content = content.trim();
+        match open {
+            Some((from, compiled, fence)) if content.starts_with(fence) => {
+                if compiled {
+                    blocks.push((from, start));
+                }
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                let fence = ["```", "~~~"]
+                    .into_iter()
+                    .find(|fence| content.starts_with(fence));
+                if let Some(fence) = fence {
+                    let info = content.trim_start_matches(fence.chars().next().unwrap_or('`'));
+                    open = Some((offset, compiled_block(info), fence));
+                }
+            }
+        }
+    }
+    if let Some((from, true, _)) = open {
+        blocks.push((from, source.len()));
+    }
+    blocks
+}
+
+/// Whether rustdoc compiles a code block with this info string: no language or `rust`, and none
+/// of `ignore`, `text` or `compile_fail` (a block that must fail to compile passes whatever the
+/// name). Attributes such as `no_run`, `should_panic` or `edition2021` still compile it.
+fn compiled_block(info: &str) -> bool {
+    info.split(|character: char| character == ',' || character.is_whitespace())
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .all(|word| {
+            matches!(
+                word,
+                "rust" | "no_run" | "should_panic" | "test_harness" | "standalone_crate"
+            ) || word.starts_with("edition")
+                || word.starts_with('{')
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Explained, NameNet};
@@ -1389,5 +1678,162 @@ mod tests {
         assert_eq!(net.text.len(), 1);
         let summary = net.summary("normalize");
         assert!(summary.contains("string/comment"), "{summary}");
+    }
+
+    #[test]
+    fn completeness_is_complete_only_with_every_site_backed_and_nothing_open() {
+        use super::Completeness;
+        assert_eq!(Completeness::from_evidence(0, 0), Completeness::Complete);
+        assert_eq!(Completeness::from_evidence(1, 0), Completeness::Partial);
+        assert_eq!(Completeness::from_evidence(0, 1), Completeness::Partial);
+        assert_eq!(Completeness::Complete.as_str(), "COMPLETE");
+        assert_eq!(Completeness::Partial.as_str(), "PARTIAL");
+        assert_eq!(
+            Completeness::Complete.and(Completeness::Partial),
+            Completeness::Partial
+        );
+        assert!(
+            Completeness::Complete
+                .and(Completeness::Complete)
+                .is_complete()
+        );
+    }
+
+    #[test]
+    fn only_a_binding_edge_is_resolved_and_a_name_match_is_lexical() {
+        use super::Provenance;
+        for detail in [
+            "resolved in the referencing file's own scope",
+            "resolved through an exact imported-name binding",
+        ] {
+            assert_eq!(Provenance::of_edge(Some(detail)), Provenance::Resolved);
+            assert_eq!(
+                Provenance::of_member_edge(Some(detail), false),
+                Provenance::LexicalExact,
+                "on a member the same detail is a name match"
+            );
+            assert_eq!(
+                Provenance::of_member_edge(Some(detail), true),
+                Provenance::Extracted
+            );
+        }
+        assert_eq!(
+            Provenance::of_member_edge(Some(super::SELF_METHOD_DETAIL), true),
+            Provenance::Resolved
+        );
+        assert_eq!(
+            Provenance::of_member_edge(Some(super::SELF_METHOD_DETAIL), false),
+            Provenance::LexicalExact,
+            "`self.m()` in another type's impl"
+        );
+        for detail in [
+            Some("resolved through an import of the defining module"),
+            Some(super::SELF_METHOD_DETAIL),
+            Some("something new"),
+            None,
+        ] {
+            assert_eq!(
+                Provenance::of_edge(detail),
+                Provenance::LexicalExact,
+                "{detail:?}"
+            );
+        }
+        assert!(Provenance::Resolved > Provenance::Extracted);
+        assert!(Provenance::Extracted > Provenance::LexicalExact);
+        assert!(!Provenance::LexicalExact.is_backed());
+        assert!(Provenance::Extracted.is_backed());
+        let labels = [
+            Provenance::Resolved,
+            Provenance::Extracted,
+            Provenance::LexicalExact,
+        ]
+        .map(Provenance::as_str);
+        assert_eq!(labels, ["RESOLVED", "EXTRACTED", "LEXICAL_EXACT"]);
+    }
+
+    #[test]
+    fn only_compiled_doc_comment_blocks_are_doc_tests() {
+        let source = "/// Doubles.\n///\n/// ```\n/// assert_eq!(f(1), 2);\n/// ```\n///\n/// ```text\n/// f(1)\n/// ```\n//! ```no_run,edition2021\n//! f(2);\n//! ```\n/// ```compile_fail\n/// f();\n/// ```\n//// ```\n//// f(3)\n//// ```\npub fn f(x: u32) -> u32 {\n    x * 2\n}\n";
+        let blocks = super::rust_doc_tests(source);
+        let covered = |needle: &str| {
+            let at = source.find(needle).expect("needle");
+            blocks.iter().any(|(from, to)| (*from..*to).contains(&at))
+        };
+        assert!(covered("assert_eq!(f(1)"), "{blocks:?}");
+        assert!(covered("f(2);"), "{blocks:?}");
+        assert!(!covered("f(1)\n/// ```\n//!"), "a text block is prose");
+        assert!(
+            !covered("f();"),
+            "a compile_fail block passes whatever the name"
+        );
+        assert!(!covered("f(3)"), "four slashes are an ordinary comment");
+        assert!(!covered("x * 2"));
+    }
+
+    #[test]
+    fn a_rust_doc_test_is_open_and_listed_as_one() {
+        let root = fixture_repository(
+            "name-net-doc-test",
+            &[
+                MANIFEST,
+                ("src/lib.rs", "pub mod a;\n"),
+                (
+                    "src/a.rs",
+                    "/// Says `span` in prose.\n///\n/// ```\n/// fixture::a::span();\n/// ```\npub fn span() {}\n",
+                ),
+            ],
+        );
+        let engine = weavatrix_rust::Weavatrix::open(&root).expect("open");
+        let mut explained = Explained::new();
+        explained.line("src/a.rs", 6);
+        let mut net = NameNet::scan(engine.state(), "span", &explained);
+        assert!(net.unexplained.is_empty(), "{net:?}");
+        net.promote_doc_tests(engine.state());
+        remove_fixture_path(&root);
+        assert_eq!(net.unexplained.len(), 1, "{net:?}");
+        assert_eq!(net.unexplained[0].occurrence.line, 4);
+        assert_eq!(net.text.len(), 1, "the prose mention stays text: {net:?}");
+        assert_eq!(net.open_count(), 1);
+        let open = net.open_references("span");
+        assert_eq!(
+            open[0].get("kind").and_then(blazingly_json::Value::as_str),
+            Some("DOC_TEST"),
+            "{open:?}"
+        );
+    }
+
+    #[test]
+    fn every_open_site_of_a_net_names_file_line_context_and_reason() {
+        let net = net_for(
+            &[
+                MANIFEST,
+                ("src/lib.rs", "mod a;\n"),
+                (
+                    "src/a.rs",
+                    "fn span() -> u32 {\n    1\n}\n\npub fn run() -> String {\n    format!(\"{}\", span())\n}\n",
+                ),
+            ],
+            "span",
+            |explained| {
+                explained.line("src/a.rs", 1);
+            },
+        );
+        assert_eq!(net.open_count(), 1);
+        let open = net.open_references("span");
+        assert_eq!(open.len(), 1, "{open:?}");
+        let entry = &open[0];
+        for field in ["file", "context", "reason"] {
+            assert!(
+                entry
+                    .get(field)
+                    .and_then(blazingly_json::Value::as_str)
+                    .is_some_and(|text| !text.is_empty()),
+                "{field}: {entry:?}"
+            );
+        }
+        assert_eq!(
+            entry.get("line").and_then(blazingly_json::Value::as_u64),
+            Some(6)
+        );
     }
 }
