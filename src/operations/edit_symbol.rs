@@ -32,8 +32,9 @@
 //! indexed file with [`NameNet`]: the name, and for a type every member name the replacement
 //! drops. An occurrence no edit accounts for keeps the plan `PARTIAL` and is listed under
 //! `uncertainReferences`; so does a file that scan could not read (`UNREADABLE_FILES`). A name
-//! the edit declares that the file already declares at the same level (`NAME_ALREADY_DECLARED`)
-//! keeps it `PARTIAL` too, and so does a replaced declaration the parser never recorded, whose
+//! the edit declares that the file already declares or imports at the same level
+//! (`NAME_ALREADY_DECLARED`) keeps it `PARTIAL` too, and so does a replaced declaration the
+//! parser never recorded, whose
 //! replacement could not be read back (`DECLARATION_NOT_REREAD`). The label is decided by
 //! [`Completeness`]: `COMPLETE` carries no warning.
 
@@ -1155,13 +1156,64 @@ fn dropped_members(path: &str, before: &str, after: &str, name: &str) -> Vec<Str
         .collect()
 }
 
-/// Names an insertion or a replacement declares that the file already declares at the same
-/// level. The declaration a replacement replaces is not one of them.
+/// Names an insertion or a replacement declares that the file already declares or imports at
+/// the same level. The declaration a replacement replaces is not one of them.
 ///
-/// Rust parses a second `fn helper` without complaint and then refuses to compile it (E0428);
-/// Python and JavaScript quietly let the later one win. Neither is a result to call complete.
-/// A body replacement declares nothing at the file's levels.
+/// Rust parses a second `fn helper` without complaint and then refuses to compile it (E0428),
+/// and refuses one beside `use crate::b::helper;` (E0255); JavaScript refuses a declaration
+/// beside an import of its name, and Python quietly lets the later one win. None is a result to
+/// call complete. A body replacement declares nothing at the file's levels.
 fn duplicate_names(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<String> {
+    let mut names = declared_twice(anchor, rewritten, target);
+    for name in imported_twice(anchor, rewritten, target) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Names the edit declares that an import of the same level binds: for Rust, a `use` item of
+/// the same item list, read by `syn`; for another language, any import of the file beside a
+/// top-level declaration.
+fn imported_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<String> {
+    if target.scope == Scope::Body {
+        return Vec::new();
+    }
+    let replacing = target.scope.replaces_declaration();
+    let written = written_span(target);
+    let names = if language_of(&anchor.file) == Some(Language::Rust) {
+        super::rust_imports::imported_beside(rewritten, written).unwrap_or_default()
+    } else {
+        let Some(facts) = weavatrix_parse::extract_path(&anchor.file, rewritten) else {
+            return Vec::new();
+        };
+        let bound = facts
+            .imports
+            .iter()
+            .filter(|import| !import.reexport)
+            .flat_map(|import| import.names.iter())
+            .collect::<BTreeSet<_>>();
+        facts
+            .declarations
+            .iter()
+            .filter(|declaration| {
+                declaration.owner.is_none()
+                    && written.contains(&declaration.span.start)
+                    && bound.contains(&declaration.name)
+            })
+            .map(|declaration| declaration.name.clone())
+            .collect()
+    };
+    names
+        .into_iter()
+        .filter(|name| !(replacing && *name == anchor.name))
+        .collect()
+}
+
+/// Names an insertion or a replacement declares that the file already declares at the same
+/// level.
+fn declared_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<String> {
     if target.scope == Scope::Body {
         return Vec::new();
     }

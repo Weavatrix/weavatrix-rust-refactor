@@ -22,9 +22,14 @@
 //!
 //! A `macro_rules!` macro resolves the items it names where it is invoked, so an import whose
 //! name only a macro's body writes is still used wherever the macro expands. A macro defined in
-//! this file is read with the file. One defined in another file is read when this file invokes
-//! it: a binding its body names is reported, not removed, and so is every binding when a macro
-//! this file invokes has no definition in any file read while a Rust file could not be read.
+//! this file is read with the file. The invocations of this file, and of every child module
+//! file that can reach a private import, are followed to their definitions anywhere in the
+//! repository — through an import that renames the macro and through the macros a body invokes
+//! in turn ([`macros`]). A binding a body reached names is reported, not removed; so is every
+//! binding when a macro reached has no definition found and is not another crate's.
+//!
+//! A renamed import is judged as a trait by the name it renames: `use std::fmt::Write as w;`
+//! can be used only through `Write`'s methods.
 //!
 //! A string that spells a path through the binding — `#[serde(with = "hex")]`,
 //! `#[validate(custom(function = "check"))]`, `"hex::encode"` — is resolved by a macro through
@@ -36,16 +41,17 @@
 //! again and must hold exactly the surviving bindings, and the rewritten file must parse with
 //! the same bindings minus the removed ones.
 
+mod macros;
+
 use super::import_usage::{LazyFile, has_extension, link_like};
 use super::organize_imports::{
     FILE_NOT_REREAD, Fuel, Outcome, Rewrite, blocked, line_at, own_lines, runs, same_names, settle,
     skipped_entry, splice, uncertain_entry,
 };
-use crate::lexical::{
-    Classified, Context, Occurrence, code_only, on_fresh_thread, repository_occurrences,
-};
+use crate::lexical::{Classified, Context, Occurrence, code_only, on_fresh_thread};
 use blazingly_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use macros::{Caller, Definitions, Expansion, Imported};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use syn::spanned::Spanned;
 use weavatrix_rust::{NodeKind, RepositoryState};
@@ -65,12 +71,20 @@ const RUST_CHILD_UNREAD: &str = "a child module of this file could not be read, 
      not in the graph, so a use through `super::` cannot be ruled out";
 const RUST_MACRO: &str = "the name is used outside this scope and the file defines a \
      `macro_rules!` macro, whose expansion here could use it";
-const RUST_FOREIGN_MACRO: &str = "a `macro_rules!` macro defined in another file of the \
-     repository names it in its body, and this file invokes that macro, whose expansion here \
-     resolves the name through this import";
+const RUST_FOREIGN_MACRO: &str = "a `macro_rules!` macro this file invokes (directly, through \
+     an import that renames it, or through another macro) names it in its body, and the \
+     expansion here resolves the name through this import";
 const RUST_FOREIGN_MACRO_UNREAD: &str = "this file invokes a macro whose definition was not \
      found, and a Rust file of the repository could not be read, so a `macro_rules!` body there \
      naming it cannot be ruled out";
+const RUST_MACRO_UNRESOLVED: &str = "this file invokes a macro that is not another crate's and \
+     has no `macro_rules!` definition in the repository (a renamed re-export, a procedural \
+     macro, `#[macro_use] extern crate`), so its expansion could name it";
+const RUST_CHILD_MACRO: &str = "a child module of this file invokes a macro whose body names \
+     it, and the expansion there can reach a private import through `use super::*`";
+const RUST_CHILD_MACRO_UNRESOLVED: &str = "a child module of this file invokes a macro whose \
+     definition was not found and that is not another crate's, so its expansion there could \
+     reach this import through `use super::*`";
 const RUST_INCLUDE: &str = "the file uses `include!`, whose included text is not read here";
 const RUST_PATH_STRING: &str = "the name is a segment of a path spelled in a string (an \
      attribute such as `#[serde(with = \"...\")]`, or a `::` path), which a macro can resolve \
@@ -88,6 +102,8 @@ const RUST_FILE_UNPARSED: &str = "the file would not parse as Rust after this re
 struct Leaf {
     /// The name the scope sees: the alias, or for `self` the module it names.
     local: String,
+    /// The name it renames: the segment before `as`, or for `self` the module it names.
+    original: String,
     /// The element's bytes, `name` through `alias`.
     start: usize,
     end: usize,
@@ -149,6 +165,8 @@ struct Parsed {
     attributes: Vec<(usize, usize)>,
     /// Every literal token.
     literals: Vec<(usize, usize)>,
+    /// Every name a use item binds, globs included, as macro resolution reads them.
+    imports: Vec<Imported>,
 }
 
 pub(super) fn organize(
@@ -220,6 +238,108 @@ fn parse(source: &str) -> Option<Parsed> {
         (!reader.fuel.exhausted()).then_some(reader.parsed)
     })
     .flatten()
+}
+
+/// The names an item whose name is written inside `written` declares that a `use` item of the
+/// same item list — the file, an inline module, a block — also binds: rustc refuses the pair
+/// (E0255, "defined multiple times"). `None` when `syn` does not parse `source`.
+pub(super) fn imported_beside(
+    source: &str,
+    written: std::ops::Range<usize>,
+) -> Option<Vec<String>> {
+    let masked = masked(source);
+    on_fresh_thread(move || {
+        let stream = proc_macro2::TokenStream::from_str(&masked).ok()?;
+        let file = syn::parse2::<syn::File>(stream).ok()?;
+        let mut clashes = Vec::new();
+        let mut fuel = Fuel::for_input(masked.len());
+        let items = file.items.iter().collect::<Vec<_>>();
+        clashes_in(&items, &written, &mut clashes, &mut fuel);
+        (!fuel.exhausted()).then_some(clashes)
+    })
+    .flatten()
+}
+
+fn clashes_in(
+    items: &[&syn::Item],
+    written: &std::ops::Range<usize>,
+    clashes: &mut Vec<String>,
+    fuel: &mut Fuel,
+) {
+    let mut bound = Vec::new();
+    for item in items {
+        if let syn::Item::Use(item) = item {
+            parsed_names(&item.tree, None, &mut bound);
+        }
+    }
+    for item in items {
+        if !fuel.step() {
+            return;
+        }
+        if let Some(ident) = item_ident(item)
+            && written.contains(&range(ident.span()).0)
+        {
+            let name = ident_text(ident);
+            if name != "_" && bound.contains(&name) && !clashes.contains(&name) {
+                clashes.push(name);
+            }
+        }
+        let bodies = match item {
+            syn::Item::Mod(module) => {
+                if let Some((_, inner)) = &module.content {
+                    let inner = inner.iter().collect::<Vec<_>>();
+                    clashes_in(&inner, written, clashes, fuel);
+                }
+                Vec::new()
+            }
+            syn::Item::Fn(function) => vec![&*function.block],
+            syn::Item::Impl(block) => block
+                .items
+                .iter()
+                .filter_map(|member| match member {
+                    syn::ImplItem::Fn(function) => Some(&function.block),
+                    _ => None,
+                })
+                .collect(),
+            syn::Item::Trait(definition) => definition
+                .items
+                .iter()
+                .filter_map(|member| match member {
+                    syn::TraitItem::Fn(function) => function.default.as_ref(),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for body in bodies {
+            let inner = body
+                .stmts
+                .iter()
+                .filter_map(|statement| match statement {
+                    syn::Stmt::Item(item) => Some(item),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            clashes_in(&inner, written, clashes, fuel);
+        }
+    }
+}
+
+/// The name an item declares in its module's type or value namespace.
+fn item_ident(item: &syn::Item) -> Option<&syn::Ident> {
+    match item {
+        syn::Item::Fn(function) => Some(&function.sig.ident),
+        syn::Item::Struct(item) => Some(&item.ident),
+        syn::Item::Enum(item) => Some(&item.ident),
+        syn::Item::Union(item) => Some(&item.ident),
+        syn::Item::Const(item) => Some(&item.ident),
+        syn::Item::Static(item) => Some(&item.ident),
+        syn::Item::Type(item) => Some(&item.ident),
+        syn::Item::Trait(item) => Some(&item.ident),
+        syn::Item::TraitAlias(item) => Some(&item.ident),
+        syn::Item::Mod(item) => Some(&item.ident),
+        _ => None,
+    }
 }
 
 /// `source` with a byte-order mark and a shebang line blanked, byte for byte.
@@ -403,6 +523,8 @@ impl Reader {
         if item.leading_colon.is_none() {
             collect_roots(&item.tree, &mut roots);
         }
+        let head = item.leading_colon.map(|_| "::");
+        collect_imports(&item.tree, head, None, &mut self.parsed.imports);
         let tree = self.convert(&item.tree, None);
         self.parsed.items.push(UseItem {
             start: start.min(body),
@@ -432,18 +554,27 @@ impl Reader {
                 };
                 let (start, end) = range(name.ident.span());
                 Tree::Leaf(Leaf {
+                    original: local.clone(),
                     local,
                     start,
                     end,
                     is_self,
                 })
             }
-            syn::UseTree::Rename(rename) => Tree::Leaf(Leaf {
-                local: ident_text(&rename.rename),
-                start: range(rename.ident.span()).0,
-                end: range(rename.rename.span()).1,
-                is_self: rename.ident == "self",
-            }),
+            syn::UseTree::Rename(rename) => {
+                let is_self = rename.ident == "self";
+                let original = match parent {
+                    Some(parent) if is_self => ident_text(parent),
+                    _ => ident_text(&rename.ident),
+                };
+                Tree::Leaf(Leaf {
+                    local: ident_text(&rename.rename),
+                    original,
+                    start: range(rename.ident.span()).0,
+                    end: range(rename.rename.span()).1,
+                    is_self,
+                })
+            }
             syn::UseTree::Glob(glob) => Tree::Glob(range(glob.star_token.span()).0),
             syn::UseTree::Group(group) => {
                 let mut items = Vec::new();
@@ -478,6 +609,53 @@ fn collect_roots(tree: &syn::UseTree, roots: &mut Vec<usize>) {
         syn::UseTree::Group(group) => {
             for member in &group.items {
                 collect_roots(member, roots);
+            }
+        }
+    }
+}
+
+/// Every name a use tree binds, with the name it renames and the first segment of its path
+/// (`::` for a path with a leading `::`).
+fn collect_imports(
+    tree: &syn::UseTree,
+    head: Option<&str>,
+    parent: Option<&syn::Ident>,
+    imports: &mut Vec<Imported>,
+) {
+    let head_or = |ident: &syn::Ident| head.map_or_else(|| ident_text(ident), str::to_owned);
+    let named = |ident: &syn::Ident| match parent {
+        Some(parent) if ident == "self" => ident_text(parent),
+        _ => ident_text(ident),
+    };
+    match tree {
+        syn::UseTree::Path(path) => {
+            let head = head_or(&path.ident);
+            collect_imports(&path.tree, Some(&head), Some(&path.ident), imports);
+        }
+        syn::UseTree::Name(name) => {
+            let original = named(&name.ident);
+            imports.push(Imported {
+                local: original.clone(),
+                original,
+                head: head_or(&name.ident),
+                glob: false,
+            });
+        }
+        syn::UseTree::Rename(rename) => imports.push(Imported {
+            local: ident_text(&rename.rename),
+            original: named(&rename.ident),
+            head: head_or(&rename.ident),
+            glob: false,
+        }),
+        syn::UseTree::Glob(_) => imports.push(Imported {
+            local: "*".to_owned(),
+            original: "*".to_owned(),
+            head: head.unwrap_or("::").to_owned(),
+            glob: true,
+        }),
+        syn::UseTree::Group(group) => {
+            for member in &group.items {
+                collect_imports(member, head, parent, imports);
             }
         }
     }
@@ -539,17 +717,12 @@ struct Judge<'a> {
     macro_rules: bool,
     include: bool,
     children: Option<Children>,
-    /// The bodies of the repository's macros this file invokes, read when first needed.
-    foreign: Option<ForeignMacros>,
-}
-
-/// The `macro_rules!` bodies, defined in other files of the repository, of the macros a file
-/// invokes, as code with comments and strings blanked.
-struct ForeignMacros {
-    bodies: Vec<String>,
-    /// A macro the file invokes has no definition in any file read, and a Rust file of the
-    /// repository could not be read.
-    unread: bool,
+    /// The repository's `macro_rules!` definitions, read when first needed.
+    definitions: Option<Definitions>,
+    /// What this file's macro invocations expand to, read when first needed.
+    own: Option<Expansion>,
+    /// What the child module files' macro invocations expand to, read when first needed.
+    descendants: Option<Expansion>,
 }
 
 impl<'a> Judge<'a> {
@@ -577,7 +750,9 @@ impl<'a> Judge<'a> {
             macro_rules,
             include,
             children: None,
-            foreign: None,
+            definitions: None,
+            own: None,
+            descendants: None,
         }
     }
 
@@ -613,7 +788,7 @@ impl<'a> Judge<'a> {
                     .push(uncertain_entry(label, RUST_ANON, line));
                 continue;
             }
-            match self.verdict(item, &leaf.local) {
+            match self.verdict(item, leaf) {
                 Verdict::Used => {}
                 Verdict::Hold(reason) => {
                     outcome
@@ -626,7 +801,8 @@ impl<'a> Judge<'a> {
         removed
     }
 
-    fn verdict(&mut self, item: &UseItem, name: &str) -> Verdict {
+    fn verdict(&mut self, item: &UseItem, leaf: &Leaf) -> Verdict {
+        let name = leaf.local.as_str();
         let found = self.classified.occurrences(name);
         let (inside, outside) = self.uses(item, &found);
         if inside {
@@ -636,7 +812,7 @@ impl<'a> Judge<'a> {
             Some(RUST_PUB)
         } else if matches!(name, "self" | "super" | "crate" | "Self") {
             Some(RUST_SELF)
-        } else if possible_trait(name) {
+        } else if possible_trait(name) || possible_trait(&leaf.original) {
             Some(RUST_TRAIT)
         } else if self.include {
             Some(RUST_INCLUDE)
@@ -651,17 +827,61 @@ impl<'a> Judge<'a> {
         hold.map_or(Verdict::Remove, Verdict::Hold)
     }
 
-    /// A hold when a macro this file invokes is defined by `macro_rules!` in another file and
-    /// writes the name in its body: `macro_rules!` resolves an item it names where it is
-    /// invoked, so the expansion here uses this import without the name appearing in the file.
+    /// A hold when a macro this file invokes can expand to the name: `macro_rules!` resolves an
+    /// item it names where it is invoked, so the expansion here uses this import without the
+    /// name appearing in the file. A macro whose expansion is unknown holds every binding.
     fn foreign_macro_hold(&mut self, name: &str) -> Option<&'static str> {
-        let foreign = self
-            .foreign
-            .get_or_insert_with(|| foreign_macros(self.state, self.path, self.source));
-        if foreign.bodies.iter().any(|body| names_word(body, name)) {
-            return Some(RUST_FOREIGN_MACRO);
+        if self.own.is_none() {
+            let caller = Caller::new(self.path, self.source, &self.parsed.imports);
+            let expansion = if caller.invokes_any() {
+                let definitions = self
+                    .definitions
+                    .get_or_insert_with(|| Definitions::read(self.state));
+                macros::expand(definitions, &caller)
+            } else {
+                Expansion::default()
+            };
+            self.own = Some(expansion);
         }
-        foreign.unread.then_some(RUST_FOREIGN_MACRO_UNREAD)
+        let own = self.own.as_ref()?;
+        if own.names(name) {
+            Some(RUST_FOREIGN_MACRO)
+        } else if own.unread() {
+            Some(RUST_FOREIGN_MACRO_UNREAD)
+        } else {
+            own.unresolved().then_some(RUST_MACRO_UNRESOLVED)
+        }
+    }
+
+    /// A hold when a macro a child module file invokes can expand to the name there, where
+    /// `use super::*` reaches this file's private imports.
+    fn child_macro_hold(&mut self, name: &str) -> Option<&'static str> {
+        if self.descendants.is_none() {
+            let mut merged = Expansion::default();
+            for file in self.children.iter().flat_map(|children| &children.files) {
+                let invokes = Caller::new(file.path(), file.source(), &[]).invokes_any();
+                if !invokes {
+                    continue;
+                }
+                let imports = parse(file.source())
+                    .map(|parsed| parsed.imports)
+                    .unwrap_or_default();
+                let caller = Caller::new(file.path(), file.source(), &imports);
+                let definitions = self
+                    .definitions
+                    .get_or_insert_with(|| Definitions::read(self.state));
+                merged.merge(macros::expand(definitions, &caller));
+            }
+            self.descendants = Some(merged);
+        }
+        let descendants = self.descendants.as_ref()?;
+        if descendants.names(name) {
+            Some(RUST_CHILD_MACRO)
+        } else {
+            descendants
+                .unresolved()
+                .then_some(RUST_CHILD_MACRO_UNRESOLVED)
+        }
     }
 
     /// Whether `name` is used inside the item's scope, and whether anywhere else in the file.
@@ -741,8 +961,10 @@ impl<'a> Judge<'a> {
         }
         if named {
             Some(RUST_CHILD)
+        } else if children.unreadable {
+            Some(RUST_CHILD_UNREAD)
         } else {
-            children.unreadable.then_some(RUST_CHILD_UNREAD)
+            self.child_macro_hold(name)
         }
     }
 }
@@ -755,120 +977,6 @@ enum Verdict {
 
 fn within(range: (usize, usize), occurrence: &Occurrence) -> bool {
     range.0 <= occurrence.start && occurrence.end <= range.1
-}
-
-/// The bodies of the `macro_rules!` macros defined in the repository's other files that `path`
-/// invokes. A file that invokes only standard macros reads nothing more.
-fn foreign_macros(state: &RepositoryState, path: &str, source: &str) -> ForeignMacros {
-    let mut invoked = invoked_macros(path, source);
-    invoked.retain(|name| !super::rust_scope::STD_MACROS.contains(&name.as_str()));
-    let mut foreign = ForeignMacros {
-        bodies: Vec::new(),
-        unread: false,
-    };
-    if invoked.is_empty() {
-        return foreign;
-    }
-    let own = path.replace('\\', "/");
-    let (found, unreadable) = repository_occurrences(state, "macro_rules");
-    let mut codes = BTreeMap::<String, Option<String>>::new();
-    let mut defined = BTreeSet::new();
-    for occurrence in found {
-        if !occurrence.occurrence.context.is_code() || occurrence.file == own {
-            continue;
-        }
-        let code = codes.entry(occurrence.file.clone()).or_insert_with(|| {
-            crate::evidence::read_source(state.root(), &occurrence.file)
-                .map(|text| code_only(&occurrence.file, &text))
-        });
-        let Some(code) = code.as_deref() else {
-            foreign.unread = true;
-            continue;
-        };
-        let Some((name, start, end)) = macro_definition(code, occurrence.occurrence.end) else {
-            continue;
-        };
-        if invoked.contains(&name)
-            && let Some(body) = code.get(start..end)
-        {
-            defined.insert(name);
-            foreign.bodies.push(body.to_owned());
-        }
-    }
-    let undefined = invoked.iter().any(|name| !defined.contains(name));
-    foreign.unread |= undefined && unreadable.iter().any(|file| has_extension(file, "rs"));
-    foreign
-}
-
-/// The names of the macros `source` invokes as `name!` in code; `macro_rules` itself is not
-/// one of them.
-fn invoked_macros(path: &str, source: &str) -> BTreeSet<String> {
-    let code = code_only(path, source);
-    let bytes = code.as_bytes();
-    let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let mut found = BTreeSet::new();
-    let mut at = 0_usize;
-    while at < bytes.len() {
-        if !identifier(bytes[at]) || (at > 0 && identifier(bytes[at - 1])) {
-            at += 1;
-            continue;
-        }
-        let start = at;
-        while at < bytes.len() && identifier(bytes[at]) {
-            at += 1;
-        }
-        let mut next = at;
-        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-            next += 1;
-        }
-        let bang = bytes.get(next) == Some(&b'!') && bytes.get(next + 1) != Some(&b'=');
-        let word = code.get(start..at).unwrap_or_default();
-        if bang && word != "macro_rules" && !word.starts_with(|c: char| c.is_ascii_digit()) {
-            found.insert(word.to_owned());
-        }
-    }
-    found
-}
-
-/// The name and body byte range of the `macro_rules!` definition whose keyword ends at `after`
-/// in `code` (comments and strings blanked): `macro_rules! name { ... }`, with `(...)` or `[...]`
-/// as well.
-fn macro_definition(code: &str, after: usize) -> Option<(String, usize, usize)> {
-    let rest = code.get(after..)?.trim_start();
-    let rest = rest.strip_prefix('!')?.trim_start();
-    let name_len = rest
-        .find(|character: char| !(character.is_alphanumeric() || character == '_'))
-        .unwrap_or(rest.len());
-    let name = rest.get(..name_len).filter(|name| !name.is_empty())?;
-    let body = rest.get(name_len..)?.trim_start();
-    let open = code.len() - body.len();
-    let mut depth = 0_u32;
-    for (offset, character) in body.char_indices() {
-        match character {
-            '{' | '(' | '[' => depth += 1,
-            '}' | ')' | ']' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some((name.to_owned(), open, open + offset + 1));
-                }
-            }
-            _ if depth == 0 => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Whether `name` occurs in `text` as a whole word.
-fn names_word(text: &str, name: &str) -> bool {
-    let identifier = |character: char| character.is_alphanumeric() || character == '_';
-    text.match_indices(name).any(|(at, _)| {
-        let before = text.get(..at).and_then(|head| head.chars().next_back());
-        let after = text
-            .get(at + name.len()..)
-            .and_then(|tail| tail.chars().next());
-        !before.is_some_and(identifier) && !after.is_some_and(identifier)
-    })
 }
 
 /// The text between the quotes of a string literal (`"a"`, `r#"a"#`, `b"a"`); `None` for any

@@ -15,13 +15,15 @@
 //! no input can keep a scan spinning.
 //!
 //! Reported rather than removed: a binding that can be used without its name appearing (a
-//! CamelCase Rust import can be a trait, `use Trait as _`, a Rust path spelled in an attribute
+//! CamelCase Rust import, or one renaming a CamelCase name, can be a trait, `use Trait as _`, a
+//! Rust path spelled in an attribute
 //! string, a JS default or namespace import, a bare Python import or a submodule imported from
 //! its package, a Go blank or dot import or a package whose name its path does not give, a
 //! Kotlin operator convention, a C++ `using enum` or operator, a glob), one visible outside the
 //! file (`pub use`, a private Rust import a child module can reach, a Python name another module
-//! imports from here, a C# `global using`, a using-declaration in a C++ header), one a macro
-//! defined in another file of the repository may expand to here, one a comment keeps on purpose
+//! imports from here, a C# `global using`, a using-declaration in a C++ header), one a
+//! `macro_rules!` body this file or a child module reaches may name — through an alias or
+//! another macro too — or that a macro with no definition found may, one a comment keeps on purpose
 //! (`# noqa`), headers and namespace directives. Rust use items are read in
 //! [`super::rust_imports`]; Kotlin, which this parser crate does not tokenize, is read from the
 //! line. Each file is lexed once ([`crate::lexical::Classified`]) however many names it imports.
@@ -774,10 +776,12 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
         "warnings": completeness.warnings(),
         "next": "apply with apply_edit_plan (preview -> confirm). A removed binding has no code \
                  occurrence in the scope that can see it — its block, the child modules that can \
-                 reach a private Rust import, a repository macro this file invokes, the Python \
-                 modules that import from this one — and each rewritten statement was read \
-                 back. Bindings under uncertain and statements under skipped are left in place. \
-                 Sorting is left to the formatter.",
+                 reach a private Rust import, the bodies of the repository macros this file or \
+                 such a child invokes (through a renaming import and through the macros a body \
+                 invokes; a macro with no definition found and not another crate's holds every \
+                 binding), the Python modules that import from this one — and each rewritten \
+                 statement was read back. Bindings under uncertain and statements under skipped \
+                 are left in place. Sorting is left to the formatter.",
     })
 }
 
