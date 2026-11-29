@@ -1309,15 +1309,23 @@ fn rewritten_declaration(
 }
 
 /// Where the declaration begins in a replacement's text: past the trivia it opens with.
+///
+/// Attributes and comments are passed over whichever way the replacement is placed. A recorded
+/// declaration starts past them too ([`locate`] measures from the declaration, its attributes
+/// are leading trivia), so `#[inline]` added in front of `pub const fn f` compares the same as
+/// in front of `pub fn f`. Content that is nothing but trivia declares nothing to measure.
 fn unrecorded_start(anchor: &Anchor, target: &Target) -> Option<usize> {
     let after = target.after.as_str();
-    match target.scope {
-        Scope::WithTrivia => {
-            language_of(&anchor.file).map(|language| trivia::leading_items(after, language).1)
-        }
-        Scope::Declaration => Some(after.len() - after.trim_start().len()),
+    let language = language_of(&anchor.file);
+    let start = match target.scope {
+        Scope::WithTrivia => language.map(|language| trivia::leading_items(after, language).1),
+        Scope::Declaration => Some(language.map_or_else(
+            || after.len() - after.trim_start().len(),
+            |language| trivia::leading_items(after, language).1,
+        )),
         Scope::Body | Scope::Before | Scope::After => None,
-    }
+    };
+    start.filter(|start| *start < after.trim_end().len())
 }
 
 /// What callers depend on: a function's text up to its body, any other declaration whole.

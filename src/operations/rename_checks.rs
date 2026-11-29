@@ -1923,10 +1923,17 @@ fn block_close(text: &str) -> usize {
 
 /// How many unexplained code occurrences are written the way a method is called or named:
 /// `.name(..)`, `Type::name`, and — outside Rust, where `x.name` reads a field — `x.name`.
+///
+/// A doc test is not counted. `cargo check` never compiles it, and the plan already stays
+/// `PARTIAL` with it listed as `DOC_TEST`, as for a free function; counting it would refuse
+/// every method whose own doc example calls it.
 fn call_forms(state: &RepositoryState, net: &NameNet) -> usize {
     let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
     let mut calls = 0;
     for found in &net.unexplained {
+        if super::name_net::is_doc_test(found) {
+            continue;
+        }
         let source = sources
             .entry(found.file.as_str())
             .or_insert_with(|| read_source(state.root(), &found.file));

@@ -746,6 +746,11 @@ fn after_path_separator(trees: &[TokenTree], index: usize) -> bool {
 /// Whether the identifier at `index`, after a `::`, is the first segment past a leading chain
 /// of `self::` and `super::`: such a path starts in the module that invokes the macro, so it
 /// names what an import there binds.
+///
+/// A segment that is a macro variable (`$m::gamma`) counts as such a chain too: the caller may
+/// pass `self` or `super` as `$m` (`call_in!(self)`), and the path then starts in the invoking
+/// module. Only `$crate` is known to start elsewhere. Holding the name is the over-approximation
+/// this module keeps to; dropping it removes an import the expansion needs.
 fn relative(trees: &[TokenTree], index: usize) -> bool {
     let mut at = index;
     loop {
@@ -756,7 +761,8 @@ fn relative(trees: &[TokenTree], index: usize) -> bool {
             return false;
         };
         if *segment != "self" && *segment != "super" {
-            return false;
+            return *segment != "crate"
+                && punct_at(trees, head, 1).is_some_and(|(before, _)| before == '$');
         }
         if !after_path_separator(trees, head) {
             return punct_at(trees, head, 1).is_none_or(|(before, _)| before != '$');
@@ -877,6 +883,22 @@ mod tests {
             ("b", "lambda"),
             ("c", "NOT"),
         ] {
+            assert!(!named(by, name), "{by}: {name}");
+        }
+    }
+
+    #[test]
+    fn a_path_rooted_at_a_macro_variable_may_start_at_the_call_site() {
+        let macros = read(&[(
+            "src/m.rs",
+            "macro_rules! a { ($m:ident) => { $m::gamma() + $m::inner::delta() } }\n\
+             macro_rules! b { ($m:tt) => { self::$m::epsilon() + $crate::zeta() } }\n",
+        )]);
+        let named = |by: &str, name: &str| expands(&macros, by, name).is_some();
+        assert!(named("a", "gamma"), "`$m` may be `self` or `super`");
+        assert!(named("a", "inner"), "the first segment past `$m::`");
+        assert!(named("b", "epsilon"), "`self::$m::` may be `self::super::`");
+        for (by, name) in [("a", "m"), ("a", "delta"), ("b", "zeta")] {
             assert!(!named(by, name), "{by}: {name}");
         }
     }
