@@ -1,9 +1,9 @@
 //! An interrupted transaction is recovered by the next write, not left to block every write.
 //!
 //! weavatrix-worktree keeps its journal when a process dies mid-transaction or a rollback stops
-//! part-way. Before this, every later apply answered STALE and every rollback REPO_BUSY
-//! "RECOVERY_REQUIRED during LOCK", across server sessions, until `.weavatrix` was deleted by
-//! hand.
+//! part-way. Before this, every later apply answered `STALE` and every rollback `REPO_BUSY`
+//! (`RECOVERY_REQUIRED during LOCK`), across server sessions, until `.weavatrix` was deleted
+//! by hand.
 
 use blazingly_json::{Value, json};
 use std::fs;
@@ -63,13 +63,13 @@ fn edit(path: &str, text: &str, before: &str, after: &str) -> Value {
     }]})
 }
 
-fn plan(files: Vec<Value>) -> Value {
+fn plan(files: &[Value]) -> Value {
     json!({"schemaVersion": "weavatrix.edit-plan.v1", "operation": "hand_edit", "files": files})
 }
 
 struct Session {
     root: PathBuf,
-    session: RefactorSession,
+    refactor: RefactorSession,
     state: weavatrix_rust::RepositoryState,
 }
 
@@ -78,13 +78,13 @@ impl Session {
         let engine = Weavatrix::open(root).expect("opens");
         Self {
             root: root.to_path_buf(),
-            session: RefactorSession::new(true),
+            refactor: RefactorSession::new(true),
             state: engine.state().clone(),
         }
     }
 
     fn call(&self, tool: &str, arguments: &Value) -> Value {
-        self.session
+        self.refactor
             .call(&self.state, tool, arguments)
             .expect("declared tool")
     }
@@ -137,7 +137,7 @@ fn a_header_only_journal_is_explained_at_preview_and_recovered_by_the_next_apply
     let root = repository("stuck");
     plant(&root, STUCK);
     let session = Session::open(&root);
-    let token_plan = plan(vec![edit("src/token.rs", TOKEN, "5 * 60", "6 * 60")]);
+    let token_plan = plan(&[edit("src/token.rs", TOKEN, "5 * 60", "6 * 60")]);
 
     let preview = session.preview(&token_plan);
     assert_eq!(
@@ -180,7 +180,7 @@ fn a_header_only_journal_is_explained_at_preview_and_recovered_by_the_next_apply
 fn a_planted_journal_is_recovered_by_rollback_in_a_new_session() {
     let root = repository("stuck-rollback");
     let first = Session::open(&root);
-    let applied = first.apply(&plan(vec![edit("src/other.rs", OTHER, "2", "3")]));
+    let applied = first.apply(&plan(&[edit("src/other.rs", OTHER, "2", "3")]));
     assert_eq!(status(&applied), "APPLIED", "{applied:?}");
     drop(first);
     plant(&root, STUCK);
@@ -200,7 +200,7 @@ fn a_prepared_then_abandoned_transaction_is_recovered_by_rollback() {
 
     let root = repository("abandoned");
     let session = Session::open(&root);
-    let applied = session.apply(&plan(vec![edit("src/other.rs", OTHER, "2", "3")]));
+    let applied = session.apply(&plan(&[edit("src/other.rs", OTHER, "2", "3")]));
     assert_eq!(status(&applied), "APPLIED", "{applied:?}");
 
     // Prepared — journalled, backed up, staged — and then abandoned without commit or abort,
@@ -255,7 +255,7 @@ fn hold(path: &Path) -> fs::File {
 
 #[cfg(windows)]
 fn two_file_plan() -> Value {
-    plan(vec![
+    plan(&[
         edit("fixtures/combo.rs", COMBO, "first", "first_x"),
         edit("src/token.rs", TOKEN, "5 * 60", "7 * 60"),
     ])
@@ -266,7 +266,7 @@ fn two_file_plan() -> Value {
 fn a_rollback_stopped_by_a_held_file_is_completed_by_the_next_rollback() {
     let root = repository("held-rollback");
     let session = Session::open(&root);
-    let older = session.apply(&plan(vec![edit("src/other.rs", OTHER, "2", "3")]));
+    let older = session.apply(&plan(&[edit("src/other.rs", OTHER, "2", "3")]));
     assert_eq!(status(&older), "APPLIED", "{older:?}");
     let newer = session.apply(&two_file_plan());
     assert_eq!(status(&newer), "APPLIED", "{newer:?}");
@@ -291,7 +291,7 @@ fn a_rollback_stopped_by_a_held_file_is_completed_by_the_next_rollback() {
     assert!(session.journal("active-undo.jsonl").exists());
 
     // A preview meanwhile explains the pending rollback rather than calling it busy.
-    let preview = session.preview(&plan(vec![edit(
+    let preview = session.preview(&plan(&[edit(
         "src/other.rs",
         &read(&root, "src/other.rs"),
         "3",
@@ -341,7 +341,7 @@ fn a_rollback_stopped_half_way_is_completed_before_the_next_apply() {
     );
     assert!(read(&root, "fixtures/combo.rs").contains("first_x"));
 
-    let next = plan(vec![edit("src/other.rs", OTHER, "2", "5")]);
+    let next = plan(&[edit("src/other.rs", OTHER, "2", "5")]);
     let preview = session.preview(&next);
     assert_eq!(status(&preview), "PREVIEW_OK", "{preview:?}");
     drop(held);
