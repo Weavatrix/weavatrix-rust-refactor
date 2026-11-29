@@ -277,10 +277,17 @@ fn an_organize_imports_plan_previews_and_applies_as_partial() {
         Some("PARTIAL"),
         "{preview:?}"
     );
-    assert!(
-        mentions(&preview, "warnings", "OCCURRENCE_COUNTED_WITHIN_FILE"),
-        "{preview:?}"
-    );
+    // Whatever the planner warned about reaches the agent through the preview. The codes are
+    // the planner's own (organize_imports labels from its evidence), so they are read from its
+    // answer rather than spelled here.
+    let planned_warnings = strings(&planned, "warnings");
+    assert!(!planned_warnings.is_empty(), "{planned:?}");
+    for warning in &planned_warnings {
+        assert!(
+            mentions(&preview, "warnings", warning),
+            "`{warning}` is not carried: {preview:?}"
+        );
+    }
     let applied = call(
         &session,
         &state,
