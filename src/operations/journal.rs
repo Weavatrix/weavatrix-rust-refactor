@@ -154,6 +154,11 @@ pub(super) fn note_apply(root: &Path, undo_id: &str, dirs: &[String]) {
     store(root, &journal);
 }
 
+/// Every apply the journal records, oldest first.
+pub(super) fn recorded_undos(root: &Path) -> Vec<String> {
+    load(root).undos
+}
+
 /// Drops one apply from the journal and returns the directories it created.
 pub(super) fn forget_undo(root: &Path, undo_id: &str) -> Vec<String> {
     let mut journal = load(root);

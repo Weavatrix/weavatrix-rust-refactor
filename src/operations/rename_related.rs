@@ -19,7 +19,7 @@ use crate::token::TokenStore;
 use blazingly_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use weavatrix_rust::RepositoryState;
-use weavatrix_worktree::{UndoRetention, Worktree, WorktreeOperation, WorktreePlan};
+use weavatrix_worktree::{Worktree, WorktreeOperation, WorktreePlan};
 
 /// One requested rename, as the agent wrote it.
 struct Request {
@@ -312,22 +312,23 @@ fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: 
     if let Err(refusal) = super::apply_paths::reserved(&envelope) {
         return refusal;
     }
+    let tree = match super::apply::worktree(root) {
+        Ok(tree) => tree,
+        Err(refusal) => return refusal,
+    };
+    // An interrupted transaction is recovered before the token is spent.
+    let recovered = match super::apply_recovery::before_write(root, &tree) {
+        Ok(recovery) => recovery.map(|recovery| recovery.value),
+        Err(refusal) => return refusal,
+    };
     // The token is bound to the plan, and the plan was just recomputed from the current graph.
     // A batch whose sites moved therefore fails here rather than writing something else.
     // The lock is already held, so a busy repository does not spend the token, and neither do
     // arguments that plan something else: the previewed batch can still be applied with it.
-    if let Some(refusal) = tokens.consume_matching(presented, &envelope, root) {
+    if let Some(mut refusal) = tokens.consume_matching(presented, &envelope, root) {
+        super::apply_recovery::attach(&mut refusal, recovered.as_ref());
         return refusal;
     }
-    let tree = match Worktree::open(root) {
-        Ok(tree) => tree,
-        Err(error) => {
-            return json!({
-                "status": "REPO_BUSY",
-                "reason": format!("the repository could not be opened for writing: {error}"),
-            });
-        }
-    };
     let worktree_plan = WorktreePlan::new(
         envelope.operation.clone(),
         envelope
@@ -337,23 +338,32 @@ fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: 
             .map(WorktreeOperation::Modify)
             .collect(),
     );
-    match tree.apply_plan_retained(&worktree_plan, UndoRetention::default()) {
-        Ok(report) => {
-            let undo_id = report.undo_id().to_string();
-            super::journal::note_apply(root, &undo_id, &[]);
-            json!({
-            "status": "APPLIED",
-            "transactionId": report.apply().transaction_id(),
-            "undoId": undo_id,
-            "renames": batch.names.clone(),
-            "renamedEdits": batch.total,
-            "files": envelope.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
-            "next": "every rename landed in one transaction; rollback_last_apply undoes all of them.",
-            })
+    // The same writer as apply_edit_plan's: recovery, undo capacity, the apply order.
+    match super::apply::commit_retained(root, &tree, &worktree_plan, &[]) {
+        Ok(committed) => {
+            let mut answer = json!({
+                "status": "APPLIED",
+                "transactionId": committed.report.apply().transaction_id(),
+                "undoId": committed.report.undo_id().as_str(),
+                "renames": batch.names.clone(),
+                "renamedEdits": batch.total,
+                "files": envelope.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
+                "next": "every rename landed in one transaction; rollback_last_apply undoes all \
+                         of them.",
+            });
+            committed.record(&mut answer, recovered.as_ref());
+            answer
         }
-        Err(error) => json!({
-            "status": "STALE",
-            "reason": format!("nothing was written; the batch is unchanged on disk: {error}"),
-        }),
+        Err(failure) => failure.answer(
+            |error| {
+                json!({
+                    "status": super::apply::failure_status(error),
+                    "reason": format!(
+                        "nothing was written; the batch is unchanged on disk: {error}"
+                    ),
+                })
+            },
+            recovered.as_ref(),
+        ),
     }
 }

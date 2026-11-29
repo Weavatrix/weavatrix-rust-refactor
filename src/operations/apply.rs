@@ -369,7 +369,7 @@ fn moves_paths(plan: &EditPlan) -> bool {
         .any(|key| plan.extensions.contains_key(*key))
 }
 
-fn worktree(root: &std::path::Path) -> Result<Worktree, Value> {
+pub(super) fn worktree(root: &std::path::Path) -> Result<Worktree, Value> {
     Worktree::open(root).map_err(|error| {
         json!({
             "status": "REPO_BUSY",
@@ -383,16 +383,21 @@ fn worktree(root: &std::path::Path) -> Result<Worktree, Value> {
 /// Matched on the error's own code rather than on its prose. Sniffing a message for "hash" is
 /// how a stale file gets reported as an invalid plan the day someone rewords the error, and the
 /// difference matters: a stale tree is fixed by previewing again, an invalid plan never is.
-fn failure(error: &WorktreeError) -> Value {
+pub(super) fn failure(error: &WorktreeError) -> Value {
     json!({"status": failure_status(error), "reason": error.to_string()})
 }
 
-fn failure_status(error: &WorktreeError) -> &'static str {
+/// `REPO_BUSY` is kept for a lock another process really holds. An interrupted transaction is
+/// recovered before this is reached; one still unresolved after that is `ROLLBACK_INCOMPLETE`.
+pub(super) fn failure_status(error: &WorktreeError) -> &'static str {
     use WorktreeErrorCode as Code;
     match error.code() {
         Code::SourceHashMismatch | Code::ConcurrentModification => "STALE",
-        Code::RootBusy | Code::RecoveryRequired => "REPO_BUSY",
-        Code::RollbackFailed | Code::JournalCorrupt => "ROLLBACK_INCOMPLETE",
+        Code::RootBusy => "REPO_BUSY",
+        Code::RecoveryRequired | Code::RollbackFailed | Code::JournalCorrupt => {
+            "ROLLBACK_INCOMPLETE"
+        }
+        _ if error.recovery_required() => "ROLLBACK_INCOMPLETE",
         _ => "INVALID_PLAN",
     }
 }
@@ -449,22 +454,29 @@ pub(super) fn apply_generated_plan(
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
-    // The recomputed plan carries no notes; what the preview said it left open rides beside
-    // the token the producing tool issued.
-    let previewed = tokens.notes(confirm_token);
-    if let Some(refusal) = tokens.consume(confirm_token, &plan, root) {
-        return refusal;
-    }
     let tree = match worktree(root) {
         Ok(tree) => tree,
         Err(refusal) => return refusal,
     };
+    // An interrupted transaction is recovered before the token is spent, so a recovery that
+    // stops leaves the confirmation usable once the cause is gone.
+    let recovered = match super::apply_recovery::before_write(root, &tree) {
+        Ok(recovery) => recovery.map(|recovery| recovery.value),
+        Err(refusal) => return refusal,
+    };
+    // The recomputed plan carries no notes; what the preview said it left open rides beside
+    // the token the producing tool issued.
+    let previewed = tokens.notes(confirm_token);
+    if let Some(mut refusal) = tokens.consume(confirm_token, &plan, root) {
+        super::apply_recovery::attach(&mut refusal, recovered.as_ref());
+        return refusal;
+    }
     let notes = if previewed.is_null() {
         PlanNotes::read(plan_value)
     } else {
         PlanNotes::read(&previewed)
     };
-    write_plan(root, &tree, &plan, &notes)
+    write_plan(root, &tree, &plan, &notes, recovered.as_ref())
 }
 
 /// `apply_edit_plan`: preview verifies, apply writes.
@@ -493,15 +505,28 @@ pub(super) fn apply_edit_plan(
                 "reason": "the server was started without source edits enabled",
             });
         }
-        let (plan, notes) = match tokens.consume_for_plan_with_notes(presented, root) {
-            Ok(issued) => issued,
-            Err(refusal) => return refusal,
-        };
         let tree = match worktree(root) {
             Ok(tree) => tree,
             Err(refusal) => return refusal,
         };
-        return write_plan(root, &tree, &plan, &PlanNotes::read(&notes));
+        let recovered = match super::apply_recovery::before_write(root, &tree) {
+            Ok(recovery) => recovery.map(|recovery| recovery.value),
+            Err(refusal) => return refusal,
+        };
+        let (plan, notes) = match tokens.consume_for_plan_with_notes(presented, root) {
+            Ok(issued) => issued,
+            Err(mut refusal) => {
+                super::apply_recovery::attach(&mut refusal, recovered.as_ref());
+                return refusal;
+            }
+        };
+        return write_plan(
+            root,
+            &tree,
+            &plan,
+            &PlanNotes::read(&notes),
+            recovered.as_ref(),
+        );
     }
     let Some(plan_value) = arguments.get("plan") else {
         return super::invalid_args("apply_edit_plan", &["plan"]);
@@ -537,10 +562,15 @@ pub(super) fn apply_edit_plan(
             "reason": "the server was started without source edits enabled",
         });
     }
+    let recovered = match super::apply_recovery::before_write(root, &tree) {
+        Ok(recovery) => recovery.map(|recovery| recovery.value),
+        Err(refusal) => return refusal,
+    };
     // What the preview said the plan left open is the authority; the notes ride beside the
     // token because they are not part of what it fingerprints.
     let previewed = tokens.notes(presented);
-    if let Some(refusal) = tokens.consume(presented, &plan, root) {
+    if let Some(mut refusal) = tokens.consume(presented, &plan, root) {
+        super::apply_recovery::attach(&mut refusal, recovered.as_ref());
         return refusal;
     }
     let notes = if previewed.is_null() {
@@ -548,7 +578,7 @@ pub(super) fn apply_edit_plan(
     } else {
         PlanNotes::read(&previewed)
     };
-    write_plan(root, &tree, &plan, &notes)
+    write_plan(root, &tree, &plan, &notes, recovered.as_ref())
 }
 
 /// The preview half of `apply_edit_plan`, including a plan the worktree was never asked to read.
@@ -557,7 +587,49 @@ pub(super) fn apply_edit_plan(
 /// parses today: `PREVIEW_BLOCKED` with `syntaxRegressions`, and no token is issued. The plan is
 /// previewed as apply will write it, with inserted line breaks in each file's own line ending.
 /// `notes` is what the plan said it left open, read and as carried beside the token.
+///
+/// An interrupted transaction is never reported as a busy repository: the preview holds only
+/// the shared lock and does not recover it, so it says it is pending (`pendingRecovery`, and the
+/// `INTERRUPTED_TRANSACTION_PENDING` warning) and that the next write recovers it.
 fn preview_answer(
+    root: &Path,
+    tokens: &TokenStore,
+    tree: &Worktree,
+    plan: &EditPlan,
+    notes: (&PlanNotes, Value),
+) -> Value {
+    let probe = super::apply_recovery::probe(tree);
+    let mut answer = preview_checked(root, tokens, tree, plan, notes);
+    if matches!(probe, super::apply_recovery::Probe::Pending) {
+        let note = super::apply_recovery::pending_note(root);
+        push_warning(
+            &mut answer,
+            "INTERRUPTED_TRANSACTION_PENDING: an interrupted transaction is pending; the next \
+             apply_edit_plan apply or rollback_last_apply recovers it first (pendingRecovery \
+             names it)",
+        );
+        if let Some(object) = answer.as_object_mut() {
+            object.insert("pendingRecovery".to_owned(), note);
+        }
+    }
+    answer
+}
+
+/// Appends one warning to an answer's `warnings`, creating the list when it has none.
+pub(super) fn push_warning(answer: &mut Value, warning: &str) {
+    let Some(object) = answer.as_object_mut() else {
+        return;
+    };
+    match object.get_mut("warnings").and_then(Value::as_array_mut) {
+        Some(warnings) => warnings.push(warning.into()),
+        None => {
+            object.insert("warnings".to_owned(), json!([warning]));
+        }
+    }
+}
+
+/// [`preview_answer`] for a repository with no transaction pending, or with one it reports.
+fn preview_checked(
     root: &Path,
     tokens: &TokenStore,
     tree: &Worktree,
@@ -664,7 +736,31 @@ fn record_findings(
 /// token-stored one, or one a producing tool recomputed — so no write can break a file that
 /// parses, even if the tree moved between preview and apply. Inserted line breaks are written in
 /// each file's own line ending.
-fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan, notes: &PlanNotes) -> Value {
+///
+/// `recovered` is what recovering an interrupted transaction did before the confirmation was
+/// spent; the answer repeats it, whatever it says.
+fn write_plan(
+    root: &Path,
+    tree: &Worktree,
+    plan: &EditPlan,
+    notes: &PlanNotes,
+    recovered: Option<&Value>,
+) -> Value {
+    let mut answer = write_checked(root, tree, plan, notes, recovered);
+    if answer.get("recovered").is_none() {
+        super::apply_recovery::attach(&mut answer, recovered);
+    }
+    answer
+}
+
+/// [`write_plan`] without the report of an earlier recovery.
+fn write_checked(
+    root: &Path,
+    tree: &Worktree,
+    plan: &EditPlan,
+    notes: &PlanNotes,
+    earlier: Option<&Value>,
+) -> Value {
     let _lock = match super::journal::acquire(root, true) {
         Ok(lock) => lock,
         Err(refusal) => return refusal,
@@ -696,18 +792,115 @@ fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan, notes: &PlanNotes) 
             return refusal;
         }
     };
-    match apply_retained_evicting(root, tree, &operations) {
-        Ok(report) => {
-            let undo_id = report.undo_id().to_string();
-            super::journal::note_apply(root, &undo_id, &created);
-            let mut answer = applied_answer(&plan, &report, &created, notes);
+    match commit_retained(root, tree, &operations, &created) {
+        Ok(committed) => {
+            let mut answer = applied_answer(&plan, &committed.report, &created, notes);
             record_findings(&mut answer, review, &converted, notes);
+            committed.record(&mut answer, earlier);
             answer
         }
-        Err(error) => {
+        Err(failure) => {
             super::journal::prune_empty(root, &created);
-            plan_failure(&error, &plan, true)
+            failure.answer(|error| plan_failure(error, &plan, true), earlier)
         }
+    }
+}
+
+/// A retained commit, and what had to happen for it.
+pub(super) struct Committed {
+    pub(super) report: weavatrix_worktree::RetainedApplyReport,
+    /// What recovering an interrupted transaction did during the commit.
+    recovered: Option<Value>,
+}
+
+impl Committed {
+    /// Adds `recovered` to an `APPLIED` answer — this commit's recovery and an `earlier` one.
+    pub(super) fn record(&self, answer: &mut Value, earlier: Option<&Value>) {
+        attach_recoveries(answer, earlier, self.recovered.as_ref());
+    }
+}
+
+/// A retained commit that did not happen.
+pub(super) enum CommitFailure {
+    /// weavatrix-worktree refused, after any recovery it asked for (`Option`) ran.
+    Tree(Box<WorktreeError>, Option<Value>),
+    /// A complete refusal: a recovery that stopped.
+    Refused(Value),
+}
+
+impl CommitFailure {
+    /// The refusal, `describe` turning a worktree failure into its answer.
+    pub(super) fn answer(
+        self,
+        describe: impl FnOnce(&WorktreeError) -> Value,
+        earlier: Option<&Value>,
+    ) -> Value {
+        match self {
+            Self::Tree(error, recovered) => {
+                let mut answer = describe(error.as_ref());
+                attach_recoveries(&mut answer, earlier, recovered.as_ref());
+                answer
+            }
+            Self::Refused(mut refusal) => {
+                attach_recoveries(&mut refusal, earlier, None);
+                refusal
+            }
+        }
+    }
+}
+
+/// `recovered`: one recovery as an object, two (one before the confirmation was spent, one
+/// during the commit) as a list.
+fn attach_recoveries(answer: &mut Value, earlier: Option<&Value>, during: Option<&Value>) {
+    let value = match (earlier, during) {
+        (Some(earlier), Some(during)) => json!([earlier, during]),
+        (Some(one), None) | (None, Some(one)) => one.clone(),
+        (None, None) => return,
+    };
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("recovered".to_owned(), value);
+    }
+}
+
+/// Commits `operations` keeping an undo receipt, and records the apply's place in the order.
+///
+/// Every writer goes through here. When weavatrix-worktree says an interrupted transaction must
+/// be recovered, it is recovered under the exclusive repository lock the caller holds; a
+/// journal that was pending before this commit began is followed by the commit once more, while
+/// one this commit left (a failure it could not roll back itself) is recovered and the failure
+/// reported. `dirs` are the directories made for the plan's destinations.
+///
+/// # Errors
+///
+/// [`CommitFailure`]: the worktree's refusal, or a recovery that stopped.
+pub(super) fn commit_retained(
+    root: &Path,
+    tree: &Worktree,
+    operations: &WorktreePlan,
+    dirs: &[String],
+) -> Result<Committed, CommitFailure> {
+    let (result, recovered) = match apply_retained_evicting(root, tree, operations) {
+        Err(error) if super::apply_recovery::needs_recovery(&error) => {
+            match super::apply_recovery::recover(root, tree) {
+                Err(refusal) => return Err(CommitFailure::Refused(refusal)),
+                Ok(recovery) => {
+                    let recovered = recovery.map(|recovery| recovery.value);
+                    if error.phase() == TransactionPhase::Lock {
+                        (apply_retained_evicting(root, tree, operations), recovered)
+                    } else {
+                        (Err(error), recovered)
+                    }
+                }
+            }
+        }
+        other => (other, None),
+    };
+    match result {
+        Ok(report) => {
+            super::journal::note_apply(root, report.undo_id().as_str(), dirs);
+            Ok(Committed { report, recovered })
+        }
+        Err(error) => Err(CommitFailure::Tree(Box::new(error), recovered)),
     }
 }
 
@@ -1111,71 +1304,4 @@ fn reject_linked_ancestor(root: &Path, parent: &Path) -> Result<(), Value> {
         }
     }
     Ok(())
-}
-
-/// What to do after a rollback, naming only steps this server offers.
-pub(super) const ROLLED_BACK_NEXT: &str = "the files are back to their content before that \
-     apply. To retry the refactor, run the tool that produced the plan again for a fresh one and \
-     preview it with apply_edit_plan; rollback_last_apply again undoes the apply before this one.";
-
-/// `rollback_last_apply`: restores the most recent retained transaction.
-pub(super) fn rollback_last_apply(root: &std::path::Path, write_allowed: bool) -> Value {
-    if !write_allowed {
-        return json!({
-            "status": "WRITE_GATE_CLOSED",
-            "reason": "the server was started without source edits enabled",
-        });
-    }
-    let _lock = match super::journal::acquire(root, true) {
-        Ok(lock) => lock,
-        Err(refusal) => return refusal,
-    };
-    let tree = match worktree(root) {
-        Ok(tree) => tree,
-        Err(refusal) => return refusal,
-    };
-    let receipts = match tree.undo_receipts() {
-        Ok(receipts) => receipts,
-        Err(error) => return failure(&error),
-    };
-    let ids = receipts
-        .iter()
-        .map(|receipt| receipt.id().as_str().to_owned())
-        .collect::<Vec<_>>();
-    let Some(latest) = super::journal::latest_undo(root, &ids) else {
-        return json!({
-            "status": "NO_CHANGE",
-            "reason": "no retained apply exists for this repository; there is nothing to roll back",
-        });
-    };
-    let Some(receipt) = receipts
-        .iter()
-        .find(|receipt| receipt.id().as_str() == latest)
-    else {
-        return json!({
-            "status": "NO_CHANGE",
-            "reason": "no retained apply exists for this repository; there is nothing to roll back",
-        });
-    };
-    match tree.rollback_undo(receipt.id()) {
-        Ok(report) => {
-            let dirs = super::journal::forget_undo(root, receipt.id().as_str());
-            super::journal::prune_empty(root, &dirs);
-            json!({
-                "status": "ROLLED_BACK",
-                "restored": report.restored_paths(),
-                "rollbackTransactionId": report.rollback_transaction_id(),
-                "next": ROLLED_BACK_NEXT,
-            })
-        }
-        Err(error) => {
-            let text = error.to_string();
-            json!({
-                "status": "ROLLBACK_INCOMPLETE",
-                "reason": format!(
-                    "the retained contents are kept and the rollback can be retried: {text}"
-                ),
-            })
-        }
-    }
 }
