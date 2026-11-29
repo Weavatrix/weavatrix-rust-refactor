@@ -167,6 +167,22 @@ pub(super) fn rename_related_symbols(
     let previewing = arguments.get("mode").and_then(Value::as_str) != Some("apply");
     if previewing {
         rename_checks::settle(state, &mut renames);
+        // A method whose callers stay unproven is refused here exactly as rename_symbol refuses
+        // it, so a batch never renames a declaration out from under its own call sites.
+        for (rename, request) in renames.iter().zip(&requested) {
+            if let Some(cause) = super::rename_calls::left_calls(rename) {
+                return json!({
+                    "status": "BLOCKED",
+                    "reason": format!(
+                        "{} could not be renamed, so none of the {} renames were planned",
+                        request.symbol,
+                        requested.len()
+                    ),
+                    "failed": {"symbol": request.symbol, "newName": request.new_name},
+                    "cause": cause,
+                });
+            }
+        }
     }
     let (uncertain, uncertain_count) = rename_checks::merged_uncertain(&renames);
     let batch = Batch {
@@ -180,6 +196,7 @@ pub(super) fn rename_related_symbols(
             .collect(),
         total: renames.iter().map(Rename::edits).sum(),
         ordering: chains(&renames),
+        lexical: renames.iter().any(|rename| !rename.lexical.is_empty()),
     };
 
     if previewing {
@@ -208,6 +225,21 @@ struct Batch {
     /// Every rename's net is clear.
     complete: bool,
     total: usize,
+    /// Some call sites are proven by a method name nothing else carries.
+    lexical: bool,
+}
+
+impl Batch {
+    fn warnings(&self) -> Vec<&'static str> {
+        let mut warnings = Vec::new();
+        if !self.complete {
+            warnings.push("GRAPH_PROVEN_SITES_ONLY");
+        }
+        if self.lexical {
+            warnings.push("METHOD_CALLS_MATCHED_BY_UNIQUE_NAME");
+        }
+        warnings
+    }
 }
 
 /// Verifies the batch against the working tree and issues the token that unlocks it.
@@ -246,11 +278,7 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
                 "ordering": batch.ordering.clone(),
                 "uncertainReferences": batch.uncertain.clone(),
                 "uncertainCount": batch.uncertain_count,
-                "warnings": if batch.complete {
-                    Vec::new()
-                } else {
-                    vec!["GRAPH_PROVEN_SITES_ONLY"]
-                },
+                "warnings": batch.warnings(),
                 "plan": batch.plan.clone(),
                 "confirmToken": token.value,
                 "expiresAt": token.expires_at,

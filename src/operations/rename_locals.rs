@@ -73,6 +73,9 @@ pub(super) struct Locals {
     pub macros: Vec<Range>,
     /// Attributes: a name inside one is an attribute or a `cfg` key, never an item.
     pub attributes: Vec<Range>,
+    /// Macro calls whose arguments are not plain expressions: a name inside one may become any
+    /// part of the expansion (`call!(obj, name)` can expand to `obj.name()`).
+    pub invocations: Vec<Range>,
 }
 
 impl Locals {
@@ -90,6 +93,13 @@ impl Locals {
         self.macros
             .iter()
             .chain(&self.attributes)
+            .any(|(start, end)| *start <= offset && offset < *end)
+    }
+
+    /// Whether `offset` sits in a macro call whose arguments did not parse as expressions.
+    pub fn invoked(&self, offset: usize) -> bool {
+        self.invocations
+            .iter()
             .any(|(start, end)| *start <= offset && offset < *end)
     }
 
@@ -271,6 +281,8 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             for argument in &arguments {
                 self.visit_expr(argument);
             }
+        } else {
+            self.locals.invocations.push(range(mac));
         }
     }
 

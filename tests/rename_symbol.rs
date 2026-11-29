@@ -1250,9 +1250,11 @@ fn rust_grouped_use_is_renamed_and_macro_and_value_uses_are_listed() {
 }
 
 /// `TokenStore::issue` is called on a value whose type is named by full path. The graph has no
-/// edge for a method call, so every call site must be listed — first, ahead of unrelated noise.
+/// edge for a method call, but no other method is named `issue` — the field `issue` and the local
+/// `issue` cannot answer to `.issue()` — so the call is renamed by the name, and the field, its
+/// read and the local are left alone.
 #[test]
-fn a_rust_method_rename_lists_its_call_sites_first() {
+fn a_rust_method_call_is_renamed_beside_a_field_of_the_same_name() {
     let root = repository(
         "rust-method",
         &[
@@ -1271,25 +1273,18 @@ fn a_rust_method_rename_lists_its_call_sites_first() {
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
     assert_eq!(
         answer.get("completeness").and_then(Value::as_str),
-        Some("PARTIAL"),
+        Some("COMPLETE"),
         "{answer:?}"
     );
-    let uncertain = uncertain_of(&answer);
-    let first = uncertain.first().cloned().unwrap_or(Value::Null);
-    assert_eq!(
-        (
-            first.get("file").and_then(Value::as_str),
-            first.get("line").and_then(Value::as_u64),
-            first.get("form").and_then(Value::as_str),
-        ),
-        (Some("src/c.rs"), Some(7), Some("METHOD_CALL")),
-        "the method call has to lead the list: {uncertain:?}"
-    );
+    let in_c = edits_of(&answer)
+        .into_iter()
+        .filter(|(path, ..)| path == "src/c.rs")
+        .map(|(_, line, ..)| line)
+        .collect::<Vec<_>>();
+    assert_eq!(in_c, [7], "only the method call: {answer:?}");
     assert!(
-        edits_of(&answer)
-            .iter()
-            .all(|(path, ..)| path == "src/a.rs"),
-        "{answer:?}"
+        format!("{answer:?}").contains("LEXICAL_EXACT"),
+        "the call is proven by its name, not resolved: {answer:?}"
     );
 }
 
@@ -1358,6 +1353,52 @@ fn a_keyword_is_not_a_new_name() {
     );
     let answer = rename(&root, "alpha", "src/core.rs", "match");
     assert_eq!(status(&answer), "INVALID_NEW_NAME", "{answer:?}");
+}
+
+/// `import * as pack` from the declaring module makes `pack.packRecords` the symbol, so the member
+/// is renamed with the named import and the call. In a file that also binds `pack` as a parameter,
+/// the member could read that parameter instead, so nothing there is claimed and it is listed.
+#[test]
+fn js_namespace_import_members_are_renamed() {
+    let root = repository(
+        "js-namespace",
+        &[
+            ("package.json", "{\"name\":\"x\",\"type\":\"module\"}\n"),
+            (
+                "src/pack.mjs",
+                "export function packRecords(list) {\n  return list.length\n}\n",
+            ),
+            (
+                "src/top.mjs",
+                "import * as pack from './pack.mjs'\nimport { packRecords } from './pack.mjs'\n\nexport const viaNamespace = pack.packRecords([1])\nexport const direct = packRecords([2])\n",
+            ),
+            (
+                "src/shadow.mjs",
+                "import * as pack from './pack.mjs'\n\nexport function f(pack) {\n  return pack.packRecords([3])\n}\n",
+            ),
+        ],
+    );
+    let answer = rename(&root, "packRecords", "src/pack.mjs", "collectRecords");
+    assert_eq!(status(&answer), "PLANNED", "{answer:?}");
+    let edits = edits_of(&answer);
+    for line in [1, 2, 4, 5] {
+        let expected = line != 1;
+        let renamed = edits
+            .iter()
+            .any(|(path, at, ..)| path == "src/top.mjs" && *at == line);
+        assert_eq!(renamed, expected, "src/top.mjs:{line}: {edits:?}");
+    }
+    assert!(
+        !edits.iter().any(|(path, ..)| path == "src/shadow.mjs"),
+        "{edits:?}"
+    );
+    assert!(
+        uncertain_of(&answer).iter().any(|entry| {
+            entry.get("file").and_then(Value::as_str) == Some("src/shadow.mjs")
+                && entry.get("line").and_then(Value::as_u64) == Some(4)
+        }),
+        "{answer:?}"
+    );
 }
 
 /// `export { x } from` and `export { x as y } from` forward the symbol; both are edged as

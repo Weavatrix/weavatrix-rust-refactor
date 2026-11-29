@@ -276,6 +276,9 @@ pub(super) struct ImportSites {
     pub stars: Vec<String>,
     /// The declaring file and every file proven to re-export the symbol under its own name.
     pub targets: BTreeSet<String>,
+    /// JavaScript and TypeScript `import * as ns` statements of a target: the importing file
+    /// and the namespace's local name, whose `ns.name` members are the symbol.
+    pub namespaces: Vec<(String, String)>,
 }
 
 /// One script file read for its import statements.
@@ -347,6 +350,17 @@ pub(super) fn import_sites(
                         grew |= found.targets.insert(script.path.to_owned());
                     }
                     continue;
+                }
+                if !python
+                    && let Some((_, local)) = import
+                        .bindings
+                        .iter()
+                        .find(|(imported, local)| imported == "*" && !local.is_empty())
+                {
+                    let namespace = (script.path.to_owned(), local.clone());
+                    if !found.namespaces.contains(&namespace) {
+                        found.namespaces.push(namespace);
+                    }
                 }
                 let named = import.bindings.iter().any(|(imported, _)| imported == name);
                 let default = !python
@@ -434,6 +448,49 @@ fn record_import(
         }
     }
     grew
+}
+
+/// The `namespace.name` members in a script file whose `import * as namespace` is proven to
+/// import the symbol's module. Nothing is claimed when the namespace's name is used in the file
+/// other than as `namespace.x` (a parameter, a local, a reassignment), since that binding could
+/// shadow the import where the member is read.
+pub(super) fn namespace_members(
+    path: &str,
+    source: &str,
+    namespace: &str,
+    name: &str,
+) -> Vec<usize> {
+    let code = crate::lexical::code_only(path, source);
+    let only_a_namespace = occurrences(path, source, namespace)
+        .iter()
+        .filter(|occurrence| occurrence.context.is_code())
+        .all(|occurrence| {
+            let tail = code[occurrence.end..].trim_start();
+            let head = code[..occurrence.start].trim_end();
+            // `ns.x`, another object's member `y.ns`, or the import's own `as ns`.
+            (tail.starts_with('.') && !tail.starts_with(".."))
+                || (head.ends_with('.') && !head.ends_with(".."))
+                || word_before(&code, occurrence.start) == "as"
+        });
+    if !only_a_namespace {
+        return Vec::new();
+    }
+    occurrences(path, source, name)
+        .into_iter()
+        .filter(|occurrence| occurrence.context.is_code())
+        .filter(|occurrence| {
+            let Some(before) = code[..occurrence.start].trim_end().strip_suffix('.') else {
+                return false;
+            };
+            let before = before.trim_end();
+            let word = word_before(before, before.len());
+            word == namespace
+                && !before[..before.len() - word.len()]
+                    .trim_end()
+                    .ends_with('.')
+        })
+        .map(|occurrence| occurrence.start)
+        .collect()
 }
 
 /// Unqualified references in script files whose own binding of the name is not renamed with
@@ -1156,11 +1213,18 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
         let mut ids = BTreeSet::new();
         let mut method = false;
         let mut callable = true;
+        // The languages the renamed symbols are declared in; `None` once one is unknown.
+        let mut families = Some(BTreeSet::new());
         for rename in members.iter().filter_map(|index| renames.get(*index)) {
             if let Some(scope) = rename.scope.as_ref() {
                 ids.insert(scope.id.clone());
                 method |= scope.method;
                 callable &= scope.callable;
+                let family = super::rename_calls::family(&scope.declaring);
+                families = families.zip(family).map(|(mut known, family)| {
+                    known.insert(family);
+                    known
+                });
             }
             for (file, sites) in &rename.planned {
                 for (offset, _) in sites {
@@ -1179,7 +1243,7 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
             ..NameNet::default()
         };
         for occurrence in found {
-            if explained.covers(&occurrence) {
+            if explained.covers(&occurrence) || foreign(families.as_ref(), &occurrence) {
                 continue;
             }
             if occurrence.occurrence.context.is_code() {
@@ -1189,14 +1253,49 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
             }
         }
         let (listed, total) = listing(state, &net, method);
+        let calls = if method { call_forms(state, &net) } else { 0 };
         for index in members {
             if let Some(rename) = renames.get_mut(index) {
                 rename.complete = net.code_is_clear();
                 rename.uncertain.clone_from(&listed);
                 rename.uncertain_count = total;
+                if rename.scope.as_ref().is_some_and(|scope| scope.method) {
+                    rename.call_sites = calls;
+                }
             }
         }
     }
+}
+
+/// A code occurrence in a file of another language than every renamed symbol's: code in one
+/// language never calls a symbol declared in another. Text stays, since a string may name it.
+fn foreign(families: Option<&BTreeSet<&'static str>>, found: &RepoOccurrence) -> bool {
+    found.occurrence.context.is_code()
+        && families.is_some_and(|families| {
+            super::rename_calls::family(&found.file)
+                .is_some_and(|family| !families.is_empty() && !families.contains(family))
+        })
+}
+
+/// How many unexplained code occurrences are written the way a method is called or named:
+/// `.name(..)`, `Type::name`, and — outside Rust, where `x.name` reads a field — `x.name`.
+fn call_forms(state: &RepositoryState, net: &NameNet) -> usize {
+    let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    let mut calls = 0;
+    for found in &net.unexplained {
+        let source = sources
+            .entry(found.file.as_str())
+            .or_insert_with(|| read_source(state.root(), &found.file));
+        let Some(source) = source.as_deref() else {
+            continue;
+        };
+        let shape = form(source, found.occurrence.start, found.occurrence.end);
+        let rust = super::rename_calls::family(&found.file) == Some("rust");
+        if matches!(shape, "METHOD_CALL" | "PATH") || (shape == "MEMBER" && !rust) {
+            calls += 1;
+        }
+    }
+    calls
 }
 
 /// What kind of symbols a group of renames with one old name is.
