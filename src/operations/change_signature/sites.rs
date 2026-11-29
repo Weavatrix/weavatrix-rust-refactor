@@ -29,7 +29,7 @@ use super::params::{Declaration, Receiver as ReceiverParam};
 use super::scope::{self, Bindings, Context, Function, Kind, Resolution, innermost};
 use super::source::{Family, Source};
 use crate::lexical::RepoOccurrence;
-use crate::operations::name_net::{Explained, NameNet, bare_name};
+use crate::operations::name_net::{Explained, NameNet, Provenance, bare_name};
 use crate::operations::signature::List;
 use blazingly_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
@@ -44,7 +44,68 @@ pub(super) struct Site {
     pub list: List,
     /// The receiver rides in the call syntax (`x.m(a)`), not in the argument list.
     pub implicit_receiver: bool,
-    pub evidence: &'static str,
+    pub evidence: Evidence,
+    /// `CODE`, or `INTERPOLATION` for a call inside a template literal or an f-string.
+    pub context: &'static str,
+}
+
+/// What proves a call reaches the declaration, which decides the provenance its edit carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Evidence {
+    /// A graph edge the resolver bound through scope or an exact imported-name binding.
+    GraphEdge,
+    /// A graph edge that only matched the name through an import of the declaring module, and
+    /// a parsed import of exactly this declaration that binds the name here.
+    NameEdgeAndExactImport,
+    /// `ns.name(...)`, where `ns` is parsed as a namespace import of the declaring module.
+    NamespaceImport,
+    /// A graph edge bound through an exact import alias (`import { f as g }`).
+    AliasEdge,
+    /// `this.m` / `self.m` inside a method of the owning type.
+    ReceiverThis,
+    /// `Self::m` inside the owning type.
+    ReceiverSelfType,
+    /// `Owner.m` / `Owner::m`, the owner resolved through its import or declaration.
+    ReceiverOwner,
+    /// A fresh instance of the owning type.
+    ReceiverNewInstance,
+    /// A variable whose binding in effect is typed as the owning type.
+    ReceiverTypedVariable,
+}
+
+impl Evidence {
+    /// The words a `callSites` entry reports.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::GraphEdge => "graph edge",
+            Self::NameEdgeAndExactImport => {
+                "graph edge and an exact import of the declaring module"
+            }
+            Self::NamespaceImport => "namespace import",
+            Self::AliasEdge => "graph edge through an import alias",
+            Self::ReceiverThis => "receiver is this/self inside the owning type",
+            Self::ReceiverSelfType => "receiver is Self inside the owning type",
+            Self::ReceiverOwner => "receiver names the owning type",
+            Self::ReceiverNewInstance => "receiver is a new instance of the owning type",
+            Self::ReceiverTypedVariable => "receiver variable is bound to the owning type",
+        }
+    }
+
+    /// `RESOLVED` only when a graph edge's resolver bound this very call; every other proof is
+    /// read from the syntax — an import, a namespace, a receiver — and is `EXTRACTED`. A graph
+    /// method edge is a name match, so a method call is never `RESOLVED` here.
+    pub(super) const fn provenance(self) -> Provenance {
+        match self {
+            Self::GraphEdge | Self::AliasEdge => Provenance::Resolved,
+            Self::NameEdgeAndExactImport
+            | Self::NamespaceImport
+            | Self::ReceiverThis
+            | Self::ReceiverSelfType
+            | Self::ReceiverOwner
+            | Self::ReceiverNewInstance
+            | Self::ReceiverTypedVariable => Provenance::Extracted,
+        }
+    }
 }
 
 /// What discovery found.
@@ -120,6 +181,15 @@ struct Alias {
 
 fn uncertain(file: &str, line: u32, kind: &str, reason: &str) -> Value {
     json!({"file": file, "line": line, "kind": kind, "reason": reason})
+}
+
+/// `entry` with the context its occurrence sits in (`CODE`, `INTERPOLATION`, `STRING`), unless
+/// it already names one.
+fn in_context(mut entry: Value, context: &str) -> Value {
+    if let Some(object) = entry.as_object_mut() {
+        object.entry("context").or_insert(Value::from(context));
+    }
+    entry
 }
 
 /// Everything about the repository that proof needs, gathered once.
@@ -216,14 +286,7 @@ fn edges_at(
         ) else {
             continue;
         };
-        let strong = matches!(
-            detail.as_deref(),
-            Some(
-                "resolved in the referencing file's own scope"
-                    | "resolved through an exact imported-name binding"
-                    | "resolved as a method on the implementing type"
-            )
-        );
+        let strong = Provenance::of_edge(detail.as_deref()) == Provenance::Resolved;
         let alias = detail.as_deref() == Some("resolved through an exact imported-name binding");
         edges.entry(file).or_default().push(EdgeAt {
             start,
@@ -259,12 +322,16 @@ fn string_lookups(state: &RepositoryState, net: &NameNet, found: &mut Discovery)
             .copied();
         let after = bytes.get(occurrence.occurrence.end).copied();
         if matches!(before, Some(b'"' | b'\'' | b'`')) && before == after {
-            found.uncertain.push(uncertain(
-                &occurrence.file,
-                occurrence.occurrence.line,
-                "NAME_IN_STRING",
-                "a string that holds exactly the name: a dynamic lookup (getattr, obj[\"name\"], a \
-                 dispatch table) may call the declaration, and such a call is never rewritten",
+            found.uncertain.push(in_context(
+                uncertain(
+                    &occurrence.file,
+                    occurrence.occurrence.line,
+                    "NAME_IN_STRING",
+                    "a string that holds exactly the name: a dynamic lookup (getattr, \
+                     obj[\"name\"], a dispatch table) may call the declaration, and such a call \
+                     is never rewritten",
+                ),
+                occurrence.occurrence.context.as_str(),
             ));
         }
     }
@@ -408,16 +475,20 @@ impl<'a> Facts<'a> {
         let start = occurrence.occurrence.start;
         let line = occurrence.occurrence.line;
         let Some(source) = sources.get(file) else {
-            found.uncertain.push(uncertain(
-                file,
-                line,
-                "UNSUPPORTED_FILE",
-                "the name occurs in code this engine does not rewrite (another language, or an \
-                 unreadable file)",
+            found.uncertain.push(in_context(
+                uncertain(
+                    file,
+                    line,
+                    "UNSUPPORTED_FILE",
+                    "the name occurs in code this engine does not rewrite (another language, or \
+                     an unreadable file)",
+                ),
+                occurrence.occurrence.context.as_str(),
             ));
             return;
         };
         let in_code = occurrence.occurrence.context == crate::lexical::Context::Code;
+        let context = occurrence.occurrence.context.as_str();
         if in_code
             && source.family == self.decl.family()
             && let Some(index) = source.at(start)
@@ -426,14 +497,17 @@ impl<'a> Facts<'a> {
             if let Some(alias) = specifier.alias {
                 let name = source.text_of(alias).to_owned();
                 if specifier.exported {
-                    found.uncertain.push(uncertain(
-                        file,
-                        line,
-                        "ALIASED_REFERENCE",
-                        &format!(
-                            "re-exported as `{name}`; a call through that name is listed where \
-                             it is found, never rewritten"
+                    found.uncertain.push(in_context(
+                        uncertain(
+                            file,
+                            line,
+                            "ALIASED_REFERENCE",
+                            &format!(
+                                "re-exported as `{name}`; a call through that name is listed \
+                                 where it is found, never rewritten"
+                            ),
                         ),
+                        context,
                     ));
                 }
                 aliases.push(Alias {
@@ -445,8 +519,11 @@ impl<'a> Facts<'a> {
             return;
         }
         match self.classify(source, start, in_code) {
-            Ok(site) => found.sites.push(site),
-            Err(Some(entry)) => found.uncertain.push(entry),
+            Ok(mut site) => {
+                site.context = context;
+                found.sites.push(site);
+            }
+            Err(Some(entry)) => found.uncertain.push(in_context(entry, context)),
             Err(None) => found.other += 1,
         }
     }
@@ -507,6 +584,7 @@ impl<'a> Facts<'a> {
                 list,
                 implicit_receiver,
                 evidence,
+                context: "CODE",
             }),
             Err(Refusal::Unproven(kind, reason)) => Err(Some(uncertain(file, line, kind, &reason))),
             Err(Refusal::Other) => Err(None),
@@ -554,7 +632,7 @@ impl<'a> Facts<'a> {
         source: &Source,
         start: usize,
         receiver: &Receiver,
-    ) -> Result<(bool, &'static str), Refusal> {
+    ) -> Result<(bool, Evidence), Refusal> {
         // `x.name(...)` in Rust is method-call syntax, which never reaches a free function.
         if source.family == Family::Rust && source.text[..start].trim_end().ends_with('.') {
             return Err(Refusal::Other);
@@ -570,7 +648,7 @@ impl<'a> Facts<'a> {
                 colons,
             } => {
                 if self.namespace_of_declaring_module(source, *token, text, *chained, *colons) {
-                    Ok((false, "namespace import"))
+                    Ok((false, Evidence::NamespaceImport))
                 } else {
                     Err(unproven(
                         "UNPROVEN_CALL",
@@ -607,7 +685,7 @@ impl<'a> Facts<'a> {
         source: &Source,
         start: usize,
         spelled: &str,
-    ) -> Result<&'static str, Refusal> {
+    ) -> Result<Evidence, Refusal> {
         let Some(edge) = self.edge_at(source, start) else {
             return Err(unproven(
                 "GRAPH_MISSED",
@@ -619,10 +697,10 @@ impl<'a> Facts<'a> {
             return Err(refusal);
         }
         if edge.strong {
-            return Ok("graph edge");
+            return Ok(Evidence::GraphEdge);
         }
         if self.imports_exactly(source, start, spelled) {
-            return Ok("graph edge and an exact import of the declaring module");
+            return Ok(Evidence::NameEdgeAndExactImport);
         }
         Err(unproven(
             "NAME_ONLY_EDGE",
@@ -812,7 +890,7 @@ impl<'a> Facts<'a> {
         source: &Source,
         start: usize,
         receiver: &Receiver,
-    ) -> Result<(bool, &'static str), Refusal> {
+    ) -> Result<(bool, Evidence), Refusal> {
         let Some(owner) = self.decl.owner.as_ref() else {
             return Err(unproven(
                 "RECEIVER_UNPROVEN",
@@ -836,10 +914,10 @@ impl<'a> Facts<'a> {
                 "a method is never called without a receiver; this bare call matches the name only",
             )),
             Receiver::This if self.inside_owner_method(source, start, true) => {
-                instance("receiver is this/self inside the owning type")
+                instance(Evidence::ReceiverThis)
             }
             Receiver::SelfType if self.inside_owner_method(source, start, false) => {
-                static_form("receiver is Self inside the owning type")
+                static_form(Evidence::ReceiverSelfType)
             }
             Receiver::This | Receiver::SelfType => unproven_receiver("this/self/Self"),
             Receiver::Name {
@@ -858,7 +936,7 @@ impl<'a> Facts<'a> {
                     !chained && !colons && self.names_owner(source, *token)
                 };
                 if visible && named {
-                    static_form("receiver names the owning type")
+                    static_form(Evidence::ReceiverOwner)
                 } else {
                     unproven_receiver(text)
                 }
@@ -873,7 +951,7 @@ impl<'a> Facts<'a> {
                 if *name == owner.label =>
             {
                 if visible && self.names_owner(source, *token) {
-                    instance("receiver is a new instance of the owning type")
+                    instance(Evidence::ReceiverNewInstance)
                 } else {
                     unproven_receiver(name)
                 }
@@ -909,7 +987,7 @@ impl<'a> Facts<'a> {
         token: usize,
         text: &str,
         visible: bool,
-    ) -> Result<(bool, &'static str), Refusal> {
+    ) -> Result<(bool, Evidence), Refusal> {
         let owner_label = self
             .decl
             .owner
@@ -926,7 +1004,7 @@ impl<'a> Facts<'a> {
                 ));
             }
             if visible && self.names_owner(source, *named) {
-                return Ok((true, "receiver variable is bound to the owning type"));
+                return Ok((true, Evidence::ReceiverTypedVariable));
             }
         }
         Err(unproven(
@@ -1046,12 +1124,15 @@ impl<'a> Facts<'a> {
                 handled.insert((file.clone(), edge.start));
                 let line = source.line_of(edge.start);
                 if self.decl.is_method || !edge.alias || source.family != self.decl.family() {
-                    found.uncertain.push(uncertain(
-                        file,
-                        line,
-                        "ALIASED_REFERENCE",
-                        "the graph links this differently named reference to the declaration, \
-                         but not through an exact import binding",
+                    found.uncertain.push(in_context(
+                        uncertain(
+                            file,
+                            line,
+                            "ALIASED_REFERENCE",
+                            "the graph links this differently named reference to the \
+                             declaration, but not through an exact import binding",
+                        ),
+                        "CODE",
                     ));
                     continue;
                 }
@@ -1065,35 +1146,38 @@ impl<'a> Facts<'a> {
     fn alias_call(&self, source: &Source, index: usize, edge: &EdgeAt, found: &mut Discovery) {
         let file = source.path.as_str();
         let line = source.line_of(edge.start);
-        match shape_at(source, index, 0) {
+        let entry = match shape_at(source, index, 0) {
             Shape::Call(list) if matches!(receiver_at(source, index), Receiver::Bare) => {
                 if let Some(Refusal::Unproven(kind, reason)) =
                     self.shadowed(source, edge.start, source.text_of(index))
                 {
-                    found.uncertain.push(uncertain(file, line, kind, &reason));
+                    uncertain(file, line, kind, &reason)
+                } else {
+                    found.sites.push(Site {
+                        file: file.to_owned(),
+                        line,
+                        list,
+                        implicit_receiver: false,
+                        evidence: Evidence::AliasEdge,
+                        context: "CODE",
+                    });
                     return;
                 }
-                found.sites.push(Site {
-                    file: file.to_owned(),
-                    line,
-                    list,
-                    implicit_receiver: false,
-                    evidence: "graph edge through an import alias",
-                });
             }
-            Shape::Call(_) | Shape::Unparsed => found.uncertain.push(uncertain(
+            Shape::Call(_) | Shape::Unparsed => uncertain(
                 file,
                 line,
                 "ALIASED_CALL",
                 "an aliased call whose arguments could not be read",
-            )),
-            _ => found.uncertain.push(uncertain(
+            ),
+            _ => uncertain(
                 file,
                 line,
                 "VALUE_USE",
                 "an import alias used as a value; calls made through it are not rewritten",
-            )),
-        }
+            ),
+        };
+        found.uncertain.push(in_context(entry, "CODE"));
     }
 
     /// Every occurrence of an alias the graph did not link, in its file and the files that
@@ -1157,15 +1241,18 @@ impl<'a> Facts<'a> {
             {
                 continue;
             }
-            found.uncertain.push(uncertain(
-                file,
-                occurrence.line,
-                "ALIAS_REFERENCE",
-                &format!(
-                    "`{}` is another name for the declaration (`{} as {}`); a call through it is \
-                     listed, never rewritten",
-                    alias.name, self.decl.name, alias.name
+            found.uncertain.push(in_context(
+                uncertain(
+                    file,
+                    occurrence.line,
+                    "ALIAS_REFERENCE",
+                    &format!(
+                        "`{}` is another name for the declaration (`{} as {}`); a call through \
+                         it is listed, never rewritten",
+                        alias.name, self.decl.name, alias.name
+                    ),
                 ),
+                occurrence.context.as_str(),
             ));
         }
     }

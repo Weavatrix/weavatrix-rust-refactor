@@ -197,7 +197,8 @@ fn removing_a_parameter_edits_the_declaration_and_the_call() {
     assert_eq!(
         planned.get("completeness").and_then(Value::as_str),
         Some("PARTIAL"),
-        "call sites come from graph edges, so this can never be COMPLETE"
+        "the spreading call in src/spread.js cannot be rewritten by position, so it stays open \
+         and the plan is PARTIAL: {planned:?}"
     );
 
     let core = apply(&session, &state, &root, &planned, "src/core.js");

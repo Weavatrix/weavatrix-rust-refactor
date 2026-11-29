@@ -11,6 +11,7 @@
 //! with no cascade. That is almost certainly what was meant, but it is the opposite of what
 //! running two renames back to back would do, so it is reported rather than left to be assumed.
 
+use super::name_net::Completeness;
 use super::rename_checks;
 use super::rename_symbol::{Rename, Site, build_plan, conflict_answer, sites};
 use crate::envelope::read_envelope;
@@ -173,7 +174,11 @@ pub(super) fn rename_related_symbols(
         plan: build_plan("rename_related_symbols", &renames),
         uncertain,
         uncertain_count,
-        complete: renames.iter().all(|rename| rename.complete),
+        completeness: renames
+            .iter()
+            .fold(Completeness::Complete, |batch, rename| {
+                batch.and(rename.completeness)
+            }),
         names: renames
             .iter()
             .map(|rename| json!({"from": rename.old_name, "to": rename.new_name}))
@@ -205,8 +210,8 @@ struct Batch {
     ordering: Vec<Value>,
     uncertain: Vec<Value>,
     uncertain_count: usize,
-    /// Every rename's net is clear.
-    complete: bool,
+    /// `COMPLETE` only when every rename is: each site backed, each net clear.
+    completeness: Completeness,
     total: usize,
 }
 
@@ -236,7 +241,7 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
             let token = tokens.issue(&envelope, root);
             json!({
                 "status": "PREVIEW_OK",
-                "completeness": if batch.complete { "COMPLETE" } else { "PARTIAL" },
+                "completeness": batch.completeness.as_str(),
                 "backend": "graph+lexical",
                 "renames": batch.names.clone(),
                 "renamedEdits": batch.total,
@@ -246,7 +251,7 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
                 "ordering": batch.ordering.clone(),
                 "uncertainReferences": batch.uncertain.clone(),
                 "uncertainCount": batch.uncertain_count,
-                "warnings": if batch.complete {
+                "warnings": if batch.completeness.is_complete() {
                     Vec::new()
                 } else {
                     vec!["GRAPH_PROVEN_SITES_ONLY"]

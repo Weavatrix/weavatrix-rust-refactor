@@ -30,7 +30,7 @@ mod text;
 
 use crate::declaration::{DeclarationRange, locate};
 use crate::evidence::{declaring_file, read_source};
-use crate::operations::name_net::{Explained, NameNet, bare_name};
+use crate::operations::name_net::{Completeness, Explained, NameNet, bare_name};
 use crate::plan::PlanBuilder;
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
@@ -368,12 +368,11 @@ fn answer(
     };
     let net = NameNet::scan(state, request.name, &planned.explained);
     let mut uncertain = planned.uncertain;
-    uncertain.extend(unexplained(&net, request.name));
-    let completeness = if uncertain.is_empty() {
-        "COMPLETE"
-    } else {
-        "PARTIAL"
-    };
+    uncertain.extend(net.open_references(request.name));
+    // Every edit is placed by a parser (the declaration's extent, a parsed `use` tree or import
+    // statement, the destination's own items), so none rests on a text match: completeness
+    // turns on what the planner and the net leave open.
+    let completeness = Completeness::from_evidence(0, uncertain.len()).as_str();
     let plan = match build_plan(
         request,
         planned.edits,
@@ -415,7 +414,7 @@ fn answer(
         "uncertainReferences": uncertain,
         "unexplainedOccurrences": net.report(),
         "adjustments": planned.adjustments,
-        "next": if completeness == "COMPLETE" {
+        "next": if uncertain.is_empty() {
             "apply the plan with apply_edit_plan (preview -> confirm); every occurrence of the \
              name is accounted for"
         } else {
@@ -423,37 +422,6 @@ fn answer(
              apply_edit_plan, and build the project afterwards"
         },
     })
-}
-
-/// Unexplained code occurrences and unread files, one entry per file.
-fn unexplained(net: &NameNet, name: &str) -> Vec<Value> {
-    let mut by_file: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
-    for found in &net.unexplained {
-        by_file
-            .entry(found.file.as_str())
-            .or_default()
-            .push(found.occurrence.line);
-    }
-    let mut entries = by_file
-        .into_iter()
-        .map(|(file, lines)| {
-            json!({
-                "file": file,
-                "lines": lines,
-                "reason": format!(
-                    "code here names `{name}` and the plan does not account for it: it may still \
-                     reach the old place"
-                ),
-            })
-        })
-        .collect::<Vec<_>>();
-    entries.extend(net.unreadable.iter().map(|file| {
-        json!({
-            "file": file,
-            "reason": "the file could not be read, so references in it are unknown",
-        })
-    }));
-    entries
 }
 
 /// The edit plan, after checking that every planned file still parses.

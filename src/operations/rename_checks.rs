@@ -22,7 +22,7 @@
 //!   merely contains the name. A renamed call is kept only in a file whose own binding of the
 //!   name is renamed with it.
 
-use super::name_net::{Explained, NameNet};
+use super::name_net::{Completeness, Explained, NameNet};
 use super::rename_symbol::{Rename, Role, Scope};
 use crate::evidence::read_source;
 use crate::lexical::{Occurrence, RepoOccurrence, occurrences, repository_occurrences};
@@ -471,6 +471,9 @@ pub(super) fn unbound_references(
 /// parameter, an assignment, a loop variable, a nested `def`: never a plain call. So the file's
 /// bare uses are claimed only when every one of them is a call; a single other bare use and
 /// none is, because that one could be the binding that shadows the rest.
+///
+/// References a graph edge already claimed are returned too when every one of them is a call:
+/// the scope proves them as well, so they are parsed sites rather than an edge's name match.
 pub(super) fn scope_sites(
     declaring: &str,
     name: &str,
@@ -517,20 +520,40 @@ pub(super) fn scope_sites(
             continue;
         }
         let code = crate::lexical::code_only(path, source);
-        let candidates = occurrences(path, source, name)
+        let python = is_python(path);
+        let bare = occurrences(path, source, name)
             .into_iter()
             .filter(|occurrence| {
-                occurrence.context.is_code()
-                    && !sites.is_some_and(|sites| sites.contains_key(&occurrence.start))
-                    && !qualified(source, occurrence.start)
+                occurrence.context.is_code() && !qualified(source, occurrence.start)
             })
             .collect::<Vec<_>>();
-        if candidates
-            .iter()
-            .all(|occurrence| script_call(&code, occurrence.start, occurrence.end, is_python(path)))
-        {
+        let (claimed, candidates): (Vec<_>, Vec<_>) = bare.iter().partition(|occurrence| {
+            sites.is_some_and(|sites| sites.contains_key(&occurrence.start))
+        });
+        let calls = |list: &[&crate::lexical::Occurrence]| {
+            list.iter()
+                .all(|occurrence| script_call(&code, occurrence.start, occurrence.end, python))
+        };
+        if !calls(&candidates) {
+            continue;
+        }
+        found.extend(
+            candidates
+                .iter()
+                .map(|occurrence| (path.clone(), occurrence.start)),
+        );
+        // The references an edge already claimed are proven by the same scope when every one of
+        // them is a call too: returned as well, so their proof is the scope's, not an edge's
+        // name match. The binding sites themselves (the declaration, the import) are not uses.
+        let references = claimed
+            .into_iter()
+            .filter(|occurrence| {
+                sites.and_then(|sites| sites.get(&occurrence.start)) == Some(&Role::Reference)
+            })
+            .collect::<Vec<_>>();
+        if calls(&references) {
             found.extend(
-                candidates
+                references
                     .iter()
                     .map(|occurrence| (path.clone(), occurrence.start)),
             );
@@ -1139,9 +1162,47 @@ fn line_of(source: &str, offset: usize) -> usize {
 // Completeness
 // ---------------------------------------------------------------------------------------------
 
-/// Decides each rename's completeness from the repository-wide net and lists what it could not
-/// prove. Renames that share an old name share one net, so one never reports another's sites.
+/// Decides each rename's completeness from its evidence and lists what it could not prove.
+///
+/// A rename is `COMPLETE` only when every site it plans is backed by a graph edge or a parser
+/// and the repository-wide net leaves no code occurrence unexplained and no file unread.
+/// Renames that share an old name share one net, so one never reports another's sites. A rename
+/// that rewrites text (a route, a label that is not an identifier) is judged by
+/// [`settle_text`].
 pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
+    settle_symbols(state, renames);
+    for rename in renames.iter_mut().filter(|rename| rename.scope.is_none()) {
+        settle_text(state, rename);
+    }
+}
+
+/// Settles one rename against what its net leaves open (`open` sites, `listed` of `total`).
+fn settle_one(rename: &mut Rename, open: usize, listed: &[Value], total: usize) {
+    let own = rename.unbacked.len() + rename.beyond.len();
+    rename.completeness =
+        Completeness::from_evidence(rename.unbacked.len(), open + rename.beyond.len());
+    let mut uncertain = listed.to_vec();
+    uncertain.extend(rename.unbacked.iter().chain(&rename.beyond).cloned());
+    rename.uncertain = uncertain;
+    rename.uncertain_count = total + own;
+}
+
+/// A text rewrite's completeness: the text is what it renames, so every other spelling of it —
+/// in code, a string or a comment — is open, as is every file the net could not read.
+fn settle_text(state: &RepositoryState, rename: &mut Rename) {
+    let mut explained = Explained::new();
+    for (file, sites) in &rename.planned {
+        for (offset, _) in sites {
+            explained.range(file, *offset, offset + rename.old_name.len());
+        }
+    }
+    let net = NameNet::scan(state, &rename.old_name, &explained);
+    let (listed, total) = listing(state, &net, false);
+    settle_one(rename, net.open_count() + net.text.len(), &listed, total);
+}
+
+/// [`settle`] for the renames of identifier-named symbols.
+fn settle_symbols(state: &RepositoryState, renames: &mut [Rename]) {
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (index, rename) in renames.iter().enumerate() {
         if rename.scope.is_some() {
@@ -1191,9 +1252,7 @@ pub(super) fn settle(state: &RepositoryState, renames: &mut [Rename]) {
         let (listed, total) = listing(state, &net, method);
         for index in members {
             if let Some(rename) = renames.get_mut(index) {
-                rename.complete = net.code_is_clear();
-                rename.uncertain.clone_from(&listed);
-                rename.uncertain_count = total;
+                settle_one(rename, net.open_count(), &listed, total);
             }
         }
     }
@@ -1334,6 +1393,28 @@ fn excerpt(source: &str, offset: usize) -> String {
     source[start..end].trim().chars().take(160).collect()
 }
 
+/// Why a code occurrence of the old name is open, by how it is written.
+fn unproven_reason(form: &str) -> &'static str {
+    match form {
+        "METHOD_CALL" => {
+            "a method call of the old name; no graph edge or receiver proves it calls the renamed \
+             symbol, so it is not edited"
+        }
+        "MEMBER" => {
+            "a member or field of the old name; nothing proves it is, or is not, the renamed \
+             symbol, so it is not edited"
+        }
+        "PATH" => {
+            "a path ending in the old name that no scope resolves to the renamed symbol; it is not \
+             edited"
+        }
+        _ => {
+            "code naming the old name that no graph edge, import or scope proves is the renamed \
+             symbol (a macro body, a value use, an unlinked consumer); it is not edited"
+        }
+    }
+}
+
 /// The uncertain references of one net, most relevant first, capped; and how many there are.
 ///
 /// For a method, a `.name(` call is the likeliest real call site and leads the list; for
@@ -1370,6 +1451,7 @@ fn listing(state: &RepositoryState, net: &NameNet, method: bool) -> (Vec<Value>,
                 "context": occurrence.context.as_str(),
                 "form": shape,
                 "excerpt": excerpt(source, occurrence.start),
+                "reason": unproven_reason(shape),
             })
         } else {
             json!({
@@ -1378,6 +1460,8 @@ fn listing(state: &RepositoryState, net: &NameNet, method: bool) -> (Vec<Value>,
                 "kind": "TEXT_OCCURRENCE",
                 "context": occurrence.context.as_str(),
                 "excerpt": excerpt(source, occurrence.start),
+                "reason": "string or comment text spelling the old name; it is not edited, and a \
+                           dynamic lookup, a route table or a doc link may still depend on it",
             })
         };
         entries.push((rank, found.file.clone(), occurrence.line, entry));

@@ -24,6 +24,14 @@
 //! * an indexed file that could not be read, and a file outside the index (`Cargo.toml`, a
 //!   lock file, a source the indexer could not read) that matches.
 //!
+//! A plan of selected `occurrence_ids` follows the same rule: a listed match left out is the
+//! caller's choice, but a match the scan saw and could not offer for choosing — any of the
+//! above, or one past a capped listing — keeps it `PARTIAL`.
+//!
+//! Every edit is `LEXICAL_EXACT`: a match of the caller's pattern, classified as code (or, with
+//! `include_trivia`, as text) by the lexer. That is the whole of what a text replacement claims,
+//! so it does not hold `COMPLETE` back; whether the scan saw a match it did not plan does.
+//!
 //! The pattern runs over whole files, so it can match across lines; `^` and `$` anchor at every
 //! line, as they did when the scan went line by line, and `s` lets `.` cross a line end.
 
@@ -32,6 +40,7 @@ mod outside;
 mod rust_format;
 mod sites;
 
+use crate::operations::name_net::{Completeness, Provenance};
 use crate::plan::PlanBuilder;
 use blazingly_json::{Value, json};
 use regex::{Regex, RegexBuilder};
@@ -314,12 +323,30 @@ impl Scan<'_> {
                     json!({
                         "file": site.file,
                         "line": site.line,
+                        "context": site.context,
                         "before": site.before,
                         "reason": site.reason,
                     })
                 })
                 .collect(),
         )
+    }
+
+    /// How many matches or files the scan saw and a plan leaves open: matches it could not
+    /// plan, unread files, matching files outside the index, a walk that stopped early, and —
+    /// when `listing_counts` — matches past a capped listing, which no caller was offered.
+    fn open(&self, listing_counts: bool) -> usize {
+        let found = self.found;
+        let unlisted = if listing_counts && found.capped() {
+            found.total - found.occurrences.len()
+        } else {
+            0
+        };
+        unlisted
+            + found.uncertain_count
+            + self.unreadable().len()
+            + self.outside.matched.len()
+            + usize::from(self.outside.truncated)
     }
 
     /// What was and was not searched. A fact is listed only when it is not empty, so a plain
@@ -562,34 +589,48 @@ impl Scan<'_> {
                 occurrence.end_char,
                 occurrence.before.clone(),
                 occurrence.after.clone(),
-                "LEXICAL_EXACT",
+                Provenance::LexicalExact.as_str(),
             );
         }
         if selection.is_some() {
-            // A selection is exactly what the caller chose; what it leaves out is its choice.
-            let mut warnings = vec!["INDEXED_FILES_ONLY"];
-            if self.rematches {
-                warnings.push("REPLACEMENT_MATCHES_PATTERN");
-            }
-            return json!({
-                "status": "PLANNED",
-                "completeness": "COMPLETE",
-                "total": chosen.len(),
-                "matched": found.total,
-                "scannedFiles": found.scanned,
-                "plan": builder.build(),
-                "uncertainReferences": [],
-                "warnings": warnings,
-                "next": "apply with apply_edit_plan (preview -> confirm)",
-            });
+            return self.planned_selection(builder, chosen.len());
         }
         self.planned_all(builder, chosen.len())
+    }
+
+    /// The plan of the occurrences the caller chose. A listed match left out is the caller's
+    /// choice; a match the scan saw and could not offer — one it could not plan, one in an
+    /// unread or unindexed file, one past a capped listing — is not, so it keeps the plan
+    /// `PARTIAL` and is named.
+    fn planned_selection(&self, builder: PlanBuilder, total: usize) -> Value {
+        let found = self.found;
+        // Every edit is a match of the caller's pattern, which is all a text replacement claims.
+        let completeness = Completeness::from_evidence(0, self.open(true));
+        let mut warnings = vec!["INDEXED_FILES_ONLY"];
+        if self.rematches {
+            warnings.push("REPLACEMENT_MATCHES_PATTERN");
+        }
+        let mut answer = json!({
+            "status": "PLANNED",
+            "completeness": completeness.as_str(),
+            "total": total,
+            "matched": found.total,
+            "scannedFiles": found.scanned,
+            "plan": builder.build(),
+            "uncertainReferences": self.uncertain_references(),
+            "warnings": warnings,
+            "next": "apply with apply_edit_plan (preview -> confirm)",
+        });
+        with_batch(&mut answer, found);
+        answer
     }
 
     /// The plan of every listed match. `COMPLETE` only when that is every match there is.
     fn planned_all(&self, builder: PlanBuilder, total: usize) -> Value {
         let found = self.found;
-        let complete = !found.capped() && !self.doubtful();
+        // Every edit is a match of the caller's pattern, which is all a text replacement claims;
+        // what decides completeness is whether the scan saw a match it did not plan.
+        let completeness = Completeness::from_evidence(0, self.open(true));
         let mut warnings = vec!["INDEXED_FILES_ONLY"];
         if found.capped() {
             warnings.push("BATCH_CAPPED");
@@ -616,7 +657,7 @@ impl Scan<'_> {
         };
         let mut answer = json!({
             "status": "PLANNED",
-            "completeness": if complete { "COMPLETE" } else { "PARTIAL" },
+            "completeness": completeness.as_str(),
             "total": total,
             "matched": found.total,
             "scannedFiles": found.scanned,
@@ -650,6 +691,14 @@ impl Scan<'_> {
                 "file": file,
                 "matches": matches,
                 "reason": "the graph does not index this file; it matches and is never edited",
+            })
+        }));
+        references.extend(self.found.unlisted.iter().take(REPORT_CAP).map(|(file, matches)| {
+            json!({
+                "file": file,
+                "matches": matches,
+                "reason": "matches past the listing cap: not in this plan, reached by the next \
+                           batch after the apply",
             })
         }));
         Value::Array(references)

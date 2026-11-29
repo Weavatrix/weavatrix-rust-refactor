@@ -61,6 +61,9 @@ pub(super) struct Uncertain {
     pub file: String,
     pub line: u32,
     pub before: String,
+    /// What the match sits in, as [`Site::as_str`] names it: `MIXED`, `MAYBE_INTERPOLATION`,
+    /// `UNLEXED`, or the context of a match no edit position can express.
+    pub context: &'static str,
     pub reason: &'static str,
 }
 
@@ -107,13 +110,21 @@ impl Found {
         self.total > self.occurrences.len()
     }
 
-    fn note_uncertain(&mut self, file: &str, line: u32, before: &str, reason: &'static str) {
+    fn note_uncertain(
+        &mut self,
+        file: &str,
+        line: u32,
+        before: &str,
+        site: Site,
+        reason: &'static str,
+    ) {
         self.uncertain_count += 1;
         if self.uncertain.len() < UNCERTAIN_KEPT {
             self.uncertain.push(Uncertain {
                 file: file.to_owned(),
                 line,
                 before: before.to_owned(),
+                context: site.as_str(),
                 reason,
             });
         }
@@ -260,7 +271,13 @@ fn scan_file(found: &mut Found, request: &Request, file: &str, source: &str) {
                 Site::Code | Site::Interpolation => None,
             };
             if let Some(reason) = doubt {
-                found.note_uncertain(file, lines.line_of(whole.start()), whole.as_str(), reason);
+                found.note_uncertain(
+                    file,
+                    lines.line_of(whole.start()),
+                    whole.as_str(),
+                    site,
+                    reason,
+                );
                 continue;
             }
         }
@@ -272,6 +289,7 @@ fn scan_file(found: &mut Found, request: &Request, file: &str, source: &str) {
                 file,
                 lines.line_of(whole.start()),
                 whole.as_str(),
+                site,
                 UNPLACEABLE,
             );
             continue;
