@@ -8,6 +8,10 @@
 //! `BLOCKED`. Neither answer is a missing tool.
 
 mod apply;
+mod apply_eol;
+mod apply_failure;
+mod apply_notes;
+mod apply_paths;
 mod bulk_replace;
 mod change_signature;
 mod delete_closure;
@@ -103,7 +107,7 @@ impl RefactorSession {
             Ok(guard) => guard,
             Err(refusal) => return Ok(refusal),
         };
-        Ok(match operation {
+        let mut answer = match operation {
             Operation::DeleteReadiness => delete_readiness::delete_readiness(state, arguments),
             Operation::EditSymbol => edit_symbol::edit_symbol(state, arguments),
             Operation::BulkReplace => bulk_replace::bulk_replace(state, arguments),
@@ -131,7 +135,11 @@ impl RefactorSession {
             Operation::ExtractDuplicate => extract_duplicate::extract_duplicate(state, arguments),
             Operation::ExtractWindow => extract_window::extract_window(state, arguments),
             Operation::ShareMethodBody => share_method_body::share_method_body(state, arguments),
-        })
+        };
+        // A planner's completeness, uncertain references and warnings travel inside the plan
+        // it returns, so apply_edit_plan can repeat them to an agent that reads only its answer.
+        apply_notes::stamp_into_plan(&mut answer);
+        Ok(answer)
     }
 }
 
