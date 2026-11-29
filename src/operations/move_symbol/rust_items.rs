@@ -141,8 +141,22 @@ pub(super) struct Item {
     /// Fields (or tuple indices) and inherent methods only the declaring module can reach.
     pub(super) private_members: Vec<String>,
     /// Names an item macro invocation (`thread_local!`, `lazy_static!`) declares, which `syn`
-    /// does not see as items.
+    /// does not see as items; for a `macro_rules!` definition, the names its transcribers
+    /// declare literally (`static LIMIT`, not `static $name`).
     pub(super) declares: Vec<String>,
+    /// For an item macro invocation: the macro's path as written (`make_static`) and every
+    /// identifier its arguments pass, any of which a `macro_rules!` transcriber may declare.
+    pub(super) macro_arguments: Option<(String, Vec<String>)>,
+    /// For a trait: its associated functions and constants, which a caller reaches only with
+    /// the trait in scope.
+    pub(super) trait_members: Vec<String>,
+}
+
+/// An item inside an inline module (`mod inner { .. }`), with the inline modules around it.
+#[derive(Debug, Clone)]
+pub(super) struct Nested {
+    pub(super) scope: Vec<String>,
+    pub(super) item: Item,
 }
 
 /// A `use` tree, as written.
@@ -293,6 +307,8 @@ pub(super) struct Use {
     pub(super) tree: Tree,
     /// Inline modules between the file's own module and this `use`.
     pub(super) scope: Vec<String>,
+    /// The visibility written on the `use`.
+    pub(super) vis: Vis,
 }
 
 /// What one file declares.
@@ -300,12 +316,44 @@ pub(super) struct Use {
 pub(super) struct RustFile {
     pub(super) items: Vec<Item>,
     pub(super) uses: Vec<Use>,
+    /// The items of every inline module, at any depth.
+    pub(super) nested: Vec<Nested>,
 }
 
 impl RustFile {
     /// Top-level `use` items.
     pub(super) fn top_uses(&self) -> impl Iterator<Item = &Use> {
         self.uses.iter().filter(|found| found.scope.is_empty())
+    }
+
+    /// The items declared directly in the inline module `scope` (the file's own items for an
+    /// empty scope).
+    pub(super) fn items_in<'f>(
+        &'f self,
+        scope: &'f [String],
+    ) -> Box<dyn Iterator<Item = &'f Item> + 'f> {
+        if scope.is_empty() {
+            Box::new(self.items.iter())
+        } else {
+            Box::new(
+                self.nested
+                    .iter()
+                    .filter(move |nested| nested.scope == scope)
+                    .map(|nested| &nested.item),
+            )
+        }
+    }
+
+    /// Whether the inline modules `scope` exist, each declared inline inside the one before.
+    pub(super) fn has_inline(&self, scope: &[String]) -> bool {
+        (1..=scope.len()).all(|depth| {
+            let (Some(parent), Some(name)) = (scope.get(..depth - 1), scope.get(depth - 1)) else {
+                return false;
+            };
+            self.items_in(parent).any(|item| {
+                item.kind == Kind::Mod && item.inline && item.name.as_ref() == Some(name)
+            })
+        })
     }
 }
 
@@ -324,9 +372,39 @@ pub(super) fn parse(source: &str) -> Option<RustFile> {
             .iter()
             .map(|item| item_of(source, item))
             .collect();
-        Some(RustFile { items, uses })
+        let mut nested = Vec::new();
+        collect_nested(source, &file.items, &mut Vec::new(), &mut nested);
+        Some(RustFile {
+            items,
+            uses,
+            nested,
+        })
     })
     .flatten()
+}
+
+/// The items of every inline module below `items`, each with the inline modules around it.
+fn collect_nested(
+    source: &str,
+    items: &[syn::Item],
+    scope: &mut Vec<String>,
+    found: &mut Vec<Nested>,
+) {
+    for item in items {
+        if !scope.is_empty() {
+            found.push(Nested {
+                scope: scope.clone(),
+                item: item_of(source, item),
+            });
+        }
+        if let syn::Item::Mod(inner) = item
+            && let Some((_, content)) = &inner.content
+        {
+            scope.push(inner.ident.to_string());
+            collect_nested(source, content, scope, found);
+            scope.pop();
+        }
+    }
 }
 
 fn range(span: proc_macro2::Span) -> (usize, usize) {
@@ -516,10 +594,40 @@ fn item_of(source: &str, item: &syn::Item) -> Item {
         impl_target: None,
         private_members: Vec::new(),
         declares: Vec::new(),
+        macro_arguments: None,
+        trait_members: Vec::new(),
     };
     match item {
         syn::Item::Macro(inner) if inner.ident.is_none() => {
             found.declares = macro_declares(source.get(start..end).unwrap_or_default());
+            let path = inner
+                .mac
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            let (body, _) = range(inner.mac.delimiter.span().open());
+            let arguments = macro_arguments(source.get(body..end).unwrap_or_default());
+            found.macro_arguments = Some((path, arguments));
+        }
+        syn::Item::Macro(_) => {
+            found.declares = macro_declares(source.get(start..end).unwrap_or_default())
+                .into_iter()
+                .filter(|name| !name.starts_with('$'))
+                .collect();
+        }
+        syn::Item::Trait(inner) => {
+            found.trait_members = inner
+                .items
+                .iter()
+                .filter_map(|member| match member {
+                    syn::TraitItem::Fn(function) => Some(function.sig.ident.to_string()),
+                    syn::TraitItem::Const(constant) => Some(constant.ident.to_string()),
+                    _ => None,
+                })
+                .collect();
         }
         syn::Item::Struct(inner) => found.private_members = fields_private(&inner.fields),
         syn::Item::Union(inner) => {
@@ -572,6 +680,37 @@ fn macro_declares(invocation: &str) -> Vec<String> {
     declared
 }
 
+/// The identifiers an item macro invocation passes (its body, delimiters included): every
+/// word a `macro_rules!` transcriber could turn into a declaration. Paths' later segments,
+/// fields, macro names, keywords, primitive types and prelude names are not.
+fn macro_arguments(body: &str) -> Vec<String> {
+    let code = crate::lexical::code_only("item.rs", body);
+    let mut found: Vec<String> = Vec::new();
+    for (offset, word) in super::text::words(&code) {
+        let rest = code.get(offset + word.len()..).unwrap_or_default();
+        let next = rest.trim_start();
+        let call = (next.starts_with('!') && !next.starts_with("!=")) || next.starts_with("::");
+        if call
+            || super::text::before(&code, offset) != super::text::Before::Other
+            || NOT_DECLARED.contains(&word)
+            || super::rust_modules::is_keyword(word)
+            || found.iter().any(|seen| seen == word)
+        {
+            continue;
+        }
+        found.push(word.to_owned());
+    }
+    found
+}
+
+/// Names an item macro can pass without declaring them: primitive types, prelude names and
+/// the roots of paths.
+const NOT_DECLARED: [&str; 31] = [
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32",
+    "f64", "bool", "char", "str", "String", "Vec", "Option", "Some", "None", "Result", "Ok", "Err",
+    "Box", "std", "core", "alloc", "ident", "expr",
+];
+
 /// The first byte at or after `offset` that is not whitespace or a comment.
 fn past_trivia(source: &str, mut offset: usize) -> usize {
     loop {
@@ -615,6 +754,7 @@ fn collect_uses(source: &str, items: &[syn::Item], scope: &mut Vec<String>, foun
                     tree_span: range(inner.tree.span()),
                     tree: tree_of(&inner.tree),
                     scope: scope.clone(),
+                    vis: vis_of(&inner.vis).0,
                 });
             }
             syn::Item::Mod(inner) => {

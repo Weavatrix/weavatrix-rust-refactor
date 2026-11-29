@@ -22,6 +22,7 @@ use super::rust_items::{self, Cfg, Item, Kind, Leaf, RustFile, Vis};
 use super::rust_modules::{self, Files, ModDecl, Module};
 use super::rust_needs::{self, Needs};
 use super::rust_refs::{self, References};
+use super::rust_traits::{Calls, TraitUse, trait_like, trait_use};
 use super::text::{self, Before, Eol};
 use super::{Planned, Request};
 use crate::declaration::{DeclarationRange, removal_span};
@@ -618,9 +619,10 @@ fn keep_old_path(
     Ok(keep)
 }
 
-/// Drops the old file's private `use` leaves that only the moved code named, so the old file is
-/// not left with an unused import, and returns the `use` items removed whole. A leaf the code
-/// left behind may still need for its method calls (a trait) stays.
+/// Drops the old file's private `use` leaves that only the moved code used — by name, or as the
+/// trait its method calls or `write!` needed — so the old file is not left with an unused
+/// import, and returns the `use` items removed whole. A leaf the code left behind still needs
+/// for its own method calls (a trait) stays.
 fn tidy_source(
     request: &Request<'_>,
     layout: &Layout,
@@ -634,15 +636,14 @@ fn tidy_source(
         .collect::<BTreeSet<_>>();
     let mut hidden = moving.cuts.clone();
     hidden.extend(source.top_uses().map(|found| (found.start, found.end)));
-    let remaining = text::blank(
-        &crate::lexical::code_only(request.from, request.source),
-        &hidden,
-    );
+    let old_code = crate::lexical::code_only(request.from, request.source);
+    let remaining = text::blank(&old_code, &hidden);
     let left = text::words(&remaining)
         .into_iter()
         .map(|(_, word)| word.to_owned())
         .collect::<BTreeSet<_>>();
-    let methods = text::calls_methods(&remaining);
+    let moved_calls = Calls::of(&moving.code);
+    let left_calls = Calls::of(&remaining);
     let local = |name: &str| {
         source
             .items
@@ -663,14 +664,24 @@ fn tidy_source(
             .leaves()
             .into_iter()
             .filter(|leaf| {
-                let only_moved = leaf
-                    .binding()
-                    .is_some_and(|binding| moved.contains(binding) && !left.contains(binding));
-                only_moved && {
-                    let absolute =
-                        rust_modules::absolute(&layout.from.path, &leaf.path_with_name(), &local);
-                    !(methods && rust_needs::trait_like(layout, files, leaf, absolute.as_deref()))
+                let binding = leaf.binding();
+                if leaf.name == "*" || binding.is_some_and(|binding| left.contains(binding)) {
+                    return false;
                 }
+                let absolute =
+                    rust_modules::absolute(&layout.from.path, &leaf.path_with_name(), &local);
+                let absolute = absolute.as_deref();
+                let taken = binding.is_some_and(|binding| moved.contains(binding))
+                    || trait_use(layout, files, leaf, absolute, &moved_calls, &old_code)
+                        == TraitUse::Needed;
+                taken
+                    && match trait_use(layout, files, leaf, absolute, &left_calls, &old_code) {
+                        TraitUse::Needed => false,
+                        TraitUse::Unknown => {
+                            !(left_calls.any_method && trait_like(layout, files, leaf, absolute))
+                        }
+                        TraitUse::NotNeeded | TraitUse::NotTrait => true,
+                    }
             })
             .collect::<Vec<_>>();
         if drops.is_empty() {
@@ -1000,8 +1011,26 @@ fn private_member_risk(request: &Request<'_>, moving: &Moving, planned: &mut Pla
         &crate::lexical::code_only(request.from, request.source),
         &moving.cuts,
     );
+    // The type's own private members are its fields; its `impl` blocks' are methods. `.x()`
+    // calls a method and `.x` reads a field, so a public method named like a private field
+    // (`p.x()` beside `x: u32`) is no risk.
+    let fields = &moving.item.private_members;
+    let methods = moving
+        .impls
+        .iter()
+        .flat_map(|block| block.private_members.iter())
+        .collect::<BTreeSet<_>>();
     let named = text::words(&code).into_iter().any(|(offset, word)| {
-        let member = members.contains(word) && text::before(&code, offset) == Before::Member;
+        let call = code.get(offset + word.len()..).is_some_and(|rest| {
+            let rest = rest.trim_start();
+            rest.starts_with('(') || rest.starts_with("::")
+        });
+        let private = if call {
+            methods.iter().any(|method| method.as_str() == word)
+        } else {
+            fields.iter().any(|field| field == word)
+        };
+        let member = private && text::before(&code, offset) == Before::Member;
         let built = word == request.name
             && text::before(&code, offset) != Before::Member
             && text::builds(&code, offset, word);

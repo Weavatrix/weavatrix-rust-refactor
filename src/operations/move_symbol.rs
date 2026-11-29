@@ -24,6 +24,7 @@ mod rust_modules;
 mod rust_needs;
 mod rust_private;
 mod rust_refs;
+mod rust_traits;
 mod script;
 mod target;
 mod text;

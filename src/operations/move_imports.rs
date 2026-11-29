@@ -33,6 +33,17 @@ pub(super) struct Style {
 impl Style {
     /// The style of `source`, read from its first import, or inferred from its statements.
     pub(super) fn of(path: &str, source: &str, imports: &[Import]) -> Self {
+        Self::of_or(path, source, imports, None)
+    }
+
+    /// [`Style::of`], with `convention` (whether the repository's relative specifiers write
+    /// their extension) deciding for a file that has no relative import of its own.
+    pub(super) fn of_or(
+        path: &str,
+        source: &str,
+        imports: &[Import],
+        convention: Option<bool>,
+    ) -> Self {
         let typescript = std::path::Path::new(path)
             .extension()
             .and_then(|extension| extension.to_str())
@@ -40,7 +51,9 @@ impl Style {
         let extension = imports
             .iter()
             .find(|import| is_relative(&import.specifier))
-            .map_or(!typescript, |import| written_extension(&import.specifier));
+            .map_or(convention.unwrap_or(!typescript), |import| {
+                written_extension(&import.specifier)
+            });
         for import in imports {
             let Some(statement) = source.get(import.span.start..import.span.end) else {
                 continue;
@@ -87,6 +100,30 @@ impl Style {
         format!("{keyword} {clause} from {quote}{specifier}{quote}{terminator}")
     }
 
+    /// `import { a, b as c } from 'specifier';` for several named bindings (`keyword` may be
+    /// `import type`), in this style.
+    pub(super) fn statement_many(
+        self,
+        keyword: &str,
+        bindings: &[(String, String)],
+        specifier: &str,
+    ) -> String {
+        let quote = self.quote;
+        let terminator = if self.semicolon { ";" } else { "" };
+        let clause = bindings
+            .iter()
+            .map(|(imported, local)| {
+                if imported == local {
+                    local.clone()
+                } else {
+                    format!("{imported} as {local}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{keyword} {{ {clause} }} from {quote}{specifier}{quote}{terminator}")
+    }
+
     /// The relative specifier `importer` writes for `target`.
     pub(super) fn specifier(self, importer: &str, target: &str) -> String {
         let full = between(importer, target);
@@ -114,6 +151,24 @@ pub(super) struct Retargets {
     pub(super) rewritten: Vec<String>,
     /// `(importer, target)` of every binding-less `export * from` in the repository.
     pub(super) stars: Vec<(String, String)>,
+    /// Relative script specifiers in the repository written with an extension, and without.
+    pub(super) extension_votes: (usize, usize),
+    /// Files that reach the old file as a whole — `import * as`, `import()`, a bare
+    /// `import`/`require`, or `export *` — and so may name the symbol without importing it.
+    pub(super) whole_module: Vec<String>,
+}
+
+impl Retargets {
+    /// Whether the repository's relative specifiers write the file extension (`./a.ts`), when
+    /// most of them agree; for a file with no relative import of its own to copy.
+    pub(super) fn extension_convention(&self) -> Option<bool> {
+        let (with, without) = self.extension_votes;
+        match with.cmp(&without) {
+            std::cmp::Ordering::Greater => Some(true),
+            std::cmp::Ordering::Less => Some(false),
+            std::cmp::Ordering::Equal => None,
+        }
+    }
 }
 
 pub(super) struct Origin<'a> {
@@ -138,6 +193,18 @@ pub(super) fn retargets(state: &RepositoryState, origin: &Origin<'_>) -> Retarge
         let style = Style::of(&file, &text, &facts.imports);
         let mut changed = false;
         for import in &facts.imports {
+            vote_extension(&import.specifier, &mut found.extension_votes);
+            let whole = (import.bindings.is_empty() && import.names.is_empty())
+                || import
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.imported == "*");
+            if whole
+                && points_at(&file, &import.specifier, origin.from)
+                && !found.whole_module.contains(&file)
+            {
+                found.whole_module.push(file.clone());
+            }
             if import.reexport && import.bindings.is_empty() && import.names.is_empty() {
                 if let Some(target) = resolve_script(&file, &import.specifier) {
                     found.stars.push((file.clone(), target));
@@ -159,6 +226,64 @@ pub(super) fn retargets(state: &RepositoryState, origin: &Origin<'_>) -> Retarge
         }
     }
     found
+}
+
+/// Counts a relative specifier that names a script, or no extension at all, into
+/// `(with extension, without)`.
+fn vote_extension(specifier: &str, votes: &mut (usize, usize)) {
+    if !is_relative(specifier) {
+        return;
+    }
+    let last = specifier.rsplit('/').next().unwrap_or(specifier);
+    match last.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => {
+            if SCRIPT_EXTENSIONS.contains(&extension) {
+                votes.0 += 1;
+            }
+        }
+        _ if last != "." && last != ".." => votes.1 += 1,
+        _ => {}
+    }
+}
+
+const SCRIPT_EXTENSIONS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts"];
+
+/// Whether the binding of `import` that `local` names is written type-only: the whole
+/// statement (`import type { .. }`) or the binding (`import { f, type Opts }`).
+pub(super) fn type_binding(source: &str, import: &Import, local: &str) -> bool {
+    if import.type_only {
+        return true;
+    }
+    let end = semicolon_end(source, import.span.end);
+    let Some(statement) = source.get(import.span.start..end) else {
+        return false;
+    };
+    let (imported, local) = import
+        .bindings
+        .iter()
+        .find(|binding| binding.local == local)
+        .map_or((local, local), |binding| {
+            (binding.imported.as_str(), binding.local.as_str())
+        });
+    binding_at(statement, imported, local).is_some_and(|(start, _)| {
+        statement
+            .get(..start)
+            .is_some_and(|head| type_modifier(head).is_some())
+    })
+}
+
+/// When `head` (the text before a binding) ends with an inline `type` modifier after `{` or
+/// `,`, where that modifier starts.
+fn type_modifier(head: &str) -> Option<usize> {
+    let trimmed = head.trim_end();
+    if trimmed.len() == head.len() {
+        return None; // `type` must be followed by whitespace
+    }
+    let before = trimmed.strip_suffix("type")?;
+    before
+        .trim_end()
+        .ends_with(['{', ','])
+        .then_some(before.len())
 }
 
 fn retarget(
@@ -185,7 +310,7 @@ fn retarget(
             .map_or(origin.name, |binding| binding.local.as_str());
         unbind(source, import, &[local])?
     } else if sole {
-        let updated = retarget_relative(file, &import.specifier, origin.to_file);
+        let updated = retarget_relative(file, &import.specifier, origin.from, origin.to_file);
         (
             import.span.start,
             end,
@@ -196,9 +321,25 @@ fn retarget(
             .bindings
             .iter()
             .find(|binding| binding.local == origin.name || binding.imported == origin.name)?;
-        let keyword = if import.reexport { "export" } else { "import" };
-        let specifier = retarget_relative(file, &import.specifier, origin.to_file);
-        let fresh = style.statement(keyword, &binding.imported, &binding.local, &specifier);
+        // `import { f, type Opts }` keeps `Opts` type-only in its own statement: under
+        // `verbatimModuleSyntax` or Node's type stripping, a value import of a type fails.
+        let typed = type_binding(source, import, &binding.local);
+        let keyword = match (import.reexport, typed) {
+            (true, true) => "export type",
+            (true, false) => "export",
+            (false, true) => "import type",
+            (false, false) => "import",
+        };
+        let specifier = retarget_relative(file, &import.specifier, origin.from, origin.to_file);
+        let fresh = if typed {
+            style.statement_many(
+                keyword,
+                &[(binding.imported.clone(), binding.local.clone())],
+                &specifier,
+            )
+        } else {
+            style.statement(keyword, &binding.imported, &binding.local, &specifier)
+        };
         let without = remove_binding(statement, import, origin.name);
         (import.span.start, end, format!("{without}\n{fresh}"))
     };
@@ -241,9 +382,25 @@ fn semicolon_end(source: &str, end: usize) -> usize {
     }
 }
 
-fn retarget_relative(importer: &str, specifier: &str, to_file: &str) -> String {
+fn retarget_relative(importer: &str, specifier: &str, from: &str, to_file: &str) -> String {
     let updated = between(importer, to_file);
     if written_extension(specifier) {
+        // `./a.js` written for `a.ts` (TypeScript's NodeNext convention) names the new file the
+        // same way: `./b.js` for `b.ts`.
+        let extension = |path: &str| {
+            path.rsplit('/')
+                .next()
+                .and_then(|last| last.rsplit_once('.'))
+                .map(|(_, extension)| extension.to_owned())
+        };
+        if let (Some(written), Some(actual), Some(target)) =
+            (extension(specifier), extension(from), extension(to_file))
+            && written != actual
+            && target == actual
+            && let Some((stem, _)) = updated.rsplit_once('.')
+        {
+            return format!("{stem}.{written}");
+        }
         return updated;
     }
     match updated.rsplit_once('.') {
@@ -326,7 +483,7 @@ fn remove_binding(statement: &str, import: &Import, name: &str) -> String {
         .map_or((name, name), |binding| {
             (binding.imported.as_str(), binding.local.as_str())
         });
-    let Some((start, end)) = binding_at(statement, imported, local) else {
+    let Some((start, end)) = binding_with_modifier(statement, imported, local) else {
         return statement.to_owned();
     };
     let (start, end) = comma_around(statement, start, end);
@@ -345,6 +502,17 @@ fn binding_at(statement: &str, imported: &str, local: &str) -> Option<(usize, us
     }
     let start = word_at(statement, local)?;
     Some((start, start + local.len()))
+}
+
+/// [`binding_at`], widened over an inline `type` modifier written before the binding, so
+/// removing `Opts` from `{ f, type Opts }` leaves `{ f }` rather than `{ f, type }`.
+fn binding_with_modifier(statement: &str, imported: &str, local: &str) -> Option<(usize, usize)> {
+    let (start, end) = binding_at(statement, imported, local)?;
+    let start = statement
+        .get(..start)
+        .and_then(type_modifier)
+        .unwrap_or(start);
+    Some((start, end))
 }
 
 /// Widens a binding's range over one separating comma and the spaces after it, so removing

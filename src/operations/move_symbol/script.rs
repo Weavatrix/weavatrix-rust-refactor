@@ -17,7 +17,7 @@ use crate::declaration::removal_span;
 use crate::lexical::{Occurrence, code_only, repository_occurrences};
 use blazingly_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use weavatrix_parse::{Declaration, Facts};
+use weavatrix_parse::{Declaration, DeclarationKind, Facts};
 
 /// Plans the move, or refuses it with the status that says why.
 pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
@@ -79,9 +79,13 @@ pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
         ));
     }
     let moving = Moving::new(request, declaration, cut)?;
-    let destination = Destination::read(request)?;
-    let lines = moving.needs(request, &facts, &destination)?;
-    let mut planned = Planned::default();
+    if moving.mutable && writes(&text::blank(&source_code, &[cut]), request.name) {
+        return Err(blocked(format!(
+            "code left in {} assigns to `{}`; imported from {} the binding would be read-only \
+             (TypeError at the assignment). Move the code that writes it too, or keep it here",
+            request.from, request.name, request.to
+        )));
+    }
     let retargets = move_imports::retargets(
         request.state,
         &Origin {
@@ -90,12 +94,19 @@ pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
             name: request.name,
         },
     );
+    let convention = retargets.extension_convention();
+    let destination = Destination::read(request, convention)?;
+    let lines = moving.needs(request, &facts, &destination)?;
+    let mut planned = Planned::default();
     write(
         request,
-        &moving,
-        &destination,
-        &lines,
-        &retargets,
+        &Written {
+            moving: &moving,
+            destination: &destination,
+            lines: &lines,
+            retargets: &retargets,
+            convention,
+        },
         &mut planned,
     );
     classify(request, &retargets, &mut planned);
@@ -340,6 +351,304 @@ fn assigns(code: &str, name: &str) -> bool {
     })
 }
 
+/// Whether `code` writes the free binding `name` in any form: `=` or a compound assignment,
+/// `++`/`--`, a destructuring assignment target (`[name] = ..`, `({ name } = ..)`,
+/// `({ key: name } = ..)`, `[[name = 1]] = ..`), or the target of `for (name of ..)` /
+/// `for (name in ..)`. An imported binding is read-only, so each of these is a `TypeError`.
+fn writes(code: &str, name: &str) -> bool {
+    assigns(code, name) || destructures(code, name) || loops_over(code, name)
+}
+
+/// Whether a destructuring assignment (not a declaration, not a parameter default) has `name`
+/// among its targets.
+fn destructures(code: &str, name: &str) -> bool {
+    let bytes = code.as_bytes();
+    code.match_indices('=').any(|(at, _)| {
+        let previous = at
+            .checked_sub(1)
+            .and_then(|index| bytes.get(index))
+            .copied();
+        let next = bytes.get(at + 1).copied();
+        let operator = matches!(
+            previous,
+            Some(
+                b'=' | b'!'
+                    | b'<'
+                    | b'>'
+                    | b'+'
+                    | b'-'
+                    | b'*'
+                    | b'/'
+                    | b'%'
+                    | b'&'
+                    | b'|'
+                    | b'^'
+                    | b'?'
+            )
+        ) || matches!(next, Some(b'=' | b'>'));
+        let head = code.get(..at).unwrap_or_default().trim_end();
+        if operator || !head.ends_with([']', '}']) {
+            return false;
+        }
+        let close = head.len() - 1;
+        let Some(open) = opening_bracket(code, close) else {
+            return false;
+        };
+        let before = code.get(..open).unwrap_or_default().trim_end();
+        let last_word = text::words(before)
+            .last()
+            .filter(|(offset, word)| offset + word.len() == before.len())
+            .map(|(_, word)| *word);
+        let declared = last_word.is_some_and(|word| matches!(word, "const" | "let" | "var"));
+        // `values[i] = ..` and `f()[0] = ..` index a value: a pattern never follows one.
+        let indexed = (last_word.is_some_and(|word| {
+            !matches!(
+                word,
+                "return" | "typeof" | "void" | "await" | "yield" | "in" | "of"
+            )
+        }) && !declared)
+            || before.ends_with([')', ']', '.']);
+        if declared || indexed || parameter(code, open) {
+            return false;
+        }
+        let mut names = Vec::new();
+        pattern_names(code.get(open..=close).unwrap_or_default(), &mut names);
+        names.iter().any(|bound| bound == name)
+    })
+}
+
+/// Whether `for (name of ..)`, `for (name in ..)` or a destructuring loop target
+/// (`for ([name] of ..)`) assigns `name`, with no declaring keyword.
+fn loops_over(code: &str, name: &str) -> bool {
+    text::words(code).into_iter().any(|(offset, word)| {
+        if word != "for" || text::before(code, offset) == Before::Member {
+            return false;
+        }
+        let rest = code.get(offset + word.len()..).unwrap_or_default();
+        let mut head = rest.trim_start();
+        if let Some(after) = head.strip_prefix("await") {
+            head = after.trim_start();
+        }
+        if !head.starts_with('(') {
+            return false;
+        }
+        let open = code.len() - head.len();
+        let Some(close) = closing_bracket(code, open) else {
+            return false;
+        };
+        let inside = code.get(open + 1..close).unwrap_or_default();
+        let Some(target) = text::words(inside)
+            .into_iter()
+            .find(|(at, word)| {
+                matches!(*word, "of" | "in")
+                    && depth(inside, *at) == 0
+                    && text::before(inside, *at) != Before::Member
+            })
+            .and_then(|(at, _)| inside.get(..at))
+        else {
+            return false;
+        };
+        let target = target.trim();
+        let declared = text::words(target)
+            .first()
+            .is_some_and(|(at, word)| *at == 0 && matches!(*word, "const" | "let" | "var"));
+        if declared {
+            return false;
+        }
+        if target == name {
+            return true;
+        }
+        let mut names = Vec::new();
+        if target.starts_with(['[', '{']) {
+            pattern_names(target, &mut names);
+        }
+        names.iter().any(|bound| bound == name)
+    })
+}
+
+/// The index of the bracket opening the one that closes at `close`.
+fn opening_bracket(code: &str, close: usize) -> Option<usize> {
+    let mut depth = 0_i64;
+    for (index, character) in code.get(..=close)?.char_indices().rev() {
+        match character {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the pattern opening at `open` sits in a parameter list: directly inside `( .. )`
+/// that a function body (`{`) or an arrow (`=>`) follows.
+fn parameter(code: &str, open: usize) -> bool {
+    let mut depth = 0_i64;
+    let head = code.get(..open).unwrap_or_default();
+    for (index, character) in head.char_indices().rev() {
+        match character {
+            ')' | ']' | '}' => depth += 1,
+            '[' | '{' if depth == 0 => return false,
+            '(' if depth == 0 => {
+                return closing_bracket(code, index)
+                    .and_then(|close| code.get(close + 1..))
+                    .is_some_and(|rest| {
+                        let rest = rest.trim_start();
+                        rest.starts_with('{') || rest.starts_with("=>")
+                    });
+            }
+            '(' | '[' | '{' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Names the moved function binds itself: its parameters and what its body declares at its
+/// own top level (`const`, `let`, `var`, `function`, `class`). Each shadows a top-level name
+/// throughout the function, so it is not a use of the sibling of that name.
+fn script_locals(code: &str, name: &str) -> BTreeSet<String> {
+    let mut locals = Vec::new();
+    let words = text::words(code);
+    let Some(index) = words
+        .iter()
+        .position(|(offset, word)| *word == name && depth(code, *offset) == 0)
+    else {
+        return BTreeSet::new();
+    };
+    let Some(&(offset, word)) = words.get(index) else {
+        return BTreeSet::new();
+    };
+    let declared_function = index
+        .checked_sub(1)
+        .and_then(|previous| words.get(previous))
+        .is_some_and(|(_, previous)| *previous == "function");
+    let Some((open, close)) = parameter_list(code, offset + word.len(), declared_function) else {
+        return BTreeSet::new();
+    };
+    if open == close {
+        // `x => ..`: one parameter, written before the arrow.
+        if let Some((_, single)) = text::words(code.get(..open).unwrap_or_default()).last() {
+            locals.push((*single).to_owned());
+        }
+    } else {
+        for parameter in split_commas(code.get(open + 1..close).unwrap_or_default()) {
+            binding_names(parameter, &mut locals);
+        }
+    }
+    let body_from = if open == close { open + 2 } else { close + 1 };
+    let tail = code.get(body_from..).unwrap_or_default();
+    let tail = tail.trim_start();
+    let tail = tail.strip_prefix("=>").map_or(tail, str::trim_start);
+    if tail.starts_with('{') {
+        let open = code.len() - tail.len();
+        if let Some(close) = closing_bracket(code, open) {
+            body_declarations(code.get(open + 1..close).unwrap_or_default(), &mut locals);
+        }
+    }
+    locals.into_iter().collect()
+}
+
+/// The parameter list of the function a declaration binds, from just past its name: `(open,
+/// close)` of `function name(..)`, `name = (..) =>`, `name = async function (..)`, or, for
+/// `name = x =>`, the offset of the arrow twice. `None` when the declaration is no function.
+fn parameter_list(code: &str, after: usize, declared_function: bool) -> Option<(usize, usize)> {
+    let rest = code.get(after..)?;
+    if declared_function {
+        let open = after + rest.find('(')?;
+        let close = closing_bracket(code, open)?;
+        return Some((open, close));
+    }
+    // `name = ..` (a TypeScript annotation before `=` is not followed).
+    let value = rest.trim_start().strip_prefix('=')?;
+    let value = value.trim_start();
+    let value = value
+        .strip_prefix("async")
+        .filter(|tail| tail.starts_with(char::is_whitespace) || tail.starts_with('('))
+        .map_or(value, str::trim_start);
+    let start = code.len() - value.len();
+    let function = value.strip_prefix("function").is_some_and(|tail| {
+        !tail.starts_with(|next: char| next == '_' || next == '$' || next.is_alphanumeric())
+    });
+    if function {
+        let open = start + value.find('(')?;
+        let close = closing_bracket(code, open)?;
+        return Some((open, close));
+    }
+    if value.starts_with('(') {
+        let close = closing_bracket(code, start)?;
+        let after_close = code.get(close + 1..)?.trim_start();
+        // `(..) =>` or `(..): Type =>`.
+        let arrow = after_close.starts_with("=>")
+            || (after_close.starts_with(':')
+                && after_close.find("=>").is_some_and(|at| {
+                    !after_close
+                        .get(..at)
+                        .unwrap_or_default()
+                        .contains([';', '{', '\n'])
+                }));
+        return arrow.then_some((start, close));
+    }
+    let (_, single) = text::words(value).first().copied()?;
+    let arrow = value.get(single.len()..)?.trim_start().starts_with("=>");
+    let at = code.len() - value.get(single.len()..)?.trim_start().len();
+    arrow.then_some((at, at))
+}
+
+/// The names one parameter or declarator binds: `x`, `x = 1`, `...rest`, `{ a, b: c }`.
+fn binding_names(written: &str, into: &mut Vec<String>) {
+    let written = written.trim();
+    let written = written.strip_prefix("...").unwrap_or(written).trim();
+    let (target, _) = before_top_level(written, '=');
+    // A TypeScript annotation (`x: number`) is not part of the name.
+    let target = if target.trim_start().starts_with(['{', '[']) {
+        target.trim()
+    } else {
+        before_top_level(target, ':').0.trim()
+    };
+    if target.starts_with(['{', '[']) {
+        let end = closing_bracket(target, 0).map_or(target.len(), |close| close + 1);
+        pattern_names(target.get(..end).unwrap_or_default(), into);
+    } else if !target.is_empty()
+        && target
+            .chars()
+            .all(|character| character == '_' || character == '$' || character.is_alphanumeric())
+    {
+        into.push(target.to_owned());
+    }
+}
+
+/// What a function body declares at its own top level.
+fn body_declarations(body: &str, into: &mut Vec<String>) {
+    for (offset, word) in text::words(body) {
+        if !matches!(word, "const" | "let" | "var" | "function" | "class")
+            || depth(body, offset) != 0
+            || text::before(body, offset) == Before::Member
+        {
+            continue;
+        }
+        let rest = body.get(offset + word.len()..).unwrap_or_default();
+        let rest = rest.trim_start().trim_start_matches('*').trim_start();
+        if matches!(word, "function" | "class") {
+            if let Some((_, declared)) = text::words(rest).first().filter(|(at, _)| *at == 0) {
+                into.push((*declared).to_owned());
+            }
+            continue;
+        }
+        let end = rest
+            .find([';', '\n'])
+            .map_or(rest.len(), |index| index)
+            .min(rest.len());
+        for declarator in split_commas(rest.get(..end).unwrap_or_default()) {
+            binding_names(declarator, into);
+        }
+    }
+}
+
 /// The ES dialect of a script path: `js` (also `mjs`), `jsx`, `ts` (also `mts`) or `tsx`.
 fn dialect(path: &str) -> &'static str {
     let extension = std::path::Path::new(path)
@@ -410,6 +719,12 @@ struct Moving {
     /// Exported from the old file, so importers retargeted at the new one need it exported.
     public: bool,
     code: String,
+    /// A TypeScript interface or type alias: imported with `import type`.
+    type_only: bool,
+    /// A `let` or `var`, which code left behind cannot assign once it is an import.
+    mutable: bool,
+    /// Names the moved function binds itself (see [`script_locals`]).
+    locals: BTreeSet<String>,
 }
 
 impl Moving {
@@ -428,13 +743,33 @@ impl Moving {
         let public = declaration.exported
             || clause_exports(&code_only(request.from, request.source)).contains(request.name);
         let at = range.start.saturating_sub(start);
+        let code = code_only(request.from, &written);
+        let declared = request.source.get(range.start..).unwrap_or_default();
+        let declared = declared
+            .strip_prefix("export")
+            .map_or(declared, str::trim_start);
         Ok(Self {
             cut,
-            code: code_only(request.from, &written),
+            type_only: typed_dialect(request.from)
+                && matches!(
+                    declaration.kind,
+                    DeclarationKind::Interface | DeclarationKind::TypeAlias
+                ),
+            mutable: declared.starts_with("let ") || declared.starts_with("var "),
+            locals: script_locals(&code, request.name),
+            code,
             export_at: (!written_exports(&written, at)).then_some(at),
             public,
             text: written,
         })
+    }
+
+    /// The free names the moved code uses, the names it binds itself aside.
+    fn used(&self) -> BTreeSet<String> {
+        text::free_names(&self.code)
+            .into_iter()
+            .filter(|name| !self.locals.contains(name))
+            .collect()
     }
 
     /// The text written into the destination, LF endings, exported when `export` is set.
@@ -457,38 +792,20 @@ impl Moving {
         facts: &Facts,
         destination: &Destination,
     ) -> Result<Vec<String>, Value> {
-        let used = text::free_names(&self.code)
-            .into_iter()
-            .collect::<BTreeSet<_>>();
+        let used = self.used();
         let source_code = code_only(request.from, request.source);
         let clause = clause_exports(&source_code);
-        let mut blocked = Vec::new();
-        let mut wanted: Vec<(String, String, String, String)> = Vec::new();
-        let declared = top_level(facts, &source_code)
-            .map(|sibling| {
-                let default = request
-                    .source
-                    .get(sibling.span.start..)
-                    .is_some_and(|rest| rest.starts_with("export default"));
-                (
-                    sibling.name.clone(),
-                    sibling.span.start,
-                    sibling.exported && !default,
-                )
-            })
-            .chain(
-                destructured(&source_code)
-                    .into_iter()
-                    .map(|found| (found.name, found.start, found.exported)),
-            )
-            .collect::<Vec<_>>();
-        for (name, start, exported) in declared {
+        let typed = typed_dialect(request.to);
+        let mut written = Vec::new();
+        let mut unexported = Vec::new();
+        let mut wanted = Vec::new();
+        for (name, start, exported, type_only) in siblings(request, facts, &source_code) {
             let inside = start >= self.cut.0 && start < self.cut.1;
             if inside || name == request.name || !used.contains(&name) {
                 continue;
             }
-            if assigns(&self.code, &name) {
-                blocked.push(json!({
+            if writes(&self.code, &name) {
+                written.push(json!({
                     "name": name,
                     "reason": format!(
                         "the moved code assigns to `{name}`, a top-level binding of {}; imported \
@@ -497,14 +814,15 @@ impl Moving {
                     ),
                 }));
             } else if exported || clause.contains(&name) {
-                wanted.push((
-                    name.clone(),
-                    name,
-                    request.from.to_owned(),
-                    destination.style.specifier(request.to, request.from),
-                ));
+                wanted.push(Wanted {
+                    imported: name.clone(),
+                    local: name,
+                    target: request.from.to_owned(),
+                    specifier: destination.style.specifier(request.to, request.from),
+                    type_only: type_only && typed,
+                });
             } else {
-                blocked.push(json!({
+                unexported.push(json!({
                     "name": name,
                     "reason": format!("`{name}` is not exported by {}; the moved code uses it", request.from),
                 }));
@@ -523,24 +841,17 @@ impl Moving {
                     || import.specifier.clone(),
                     |resolved| crate::specifier::rewrite(request.to, &import.specifier, resolved),
                 );
-                wanted.push((
-                    binding.imported.clone(),
-                    binding.local.clone(),
-                    target.unwrap_or_else(|| import.specifier.clone()),
+                wanted.push(Wanted {
+                    imported: binding.imported.clone(),
+                    local: binding.local.clone(),
+                    target: target.unwrap_or_else(|| import.specifier.clone()),
                     specifier,
-                ));
+                    type_only: typed
+                        && move_imports::type_binding(request.source, import, &binding.local),
+                });
             }
         }
-        if !blocked.is_empty() {
-            return Err(request.refuse(
-                "BLOCKED",
-                format!(
-                    "the moved code names declarations {} does not export; export them first",
-                    request.from
-                ),
-                blocked,
-            ));
-        }
+        refuse_unreachable(request, written, unexported)?;
         destination.lines(request, wanted)
     }
 }
@@ -551,6 +862,86 @@ fn written_exports(text: &str, at: usize) -> bool {
         .is_some_and(|rest| rest.starts_with("export"))
 }
 
+/// Whether `path` is TypeScript, where a type can be imported with `import type`.
+fn typed_dialect(path: &str) -> bool {
+    matches!(dialect(path), "ts" | "tsx")
+}
+
+/// The old file's top-level bindings: `(name, start, exported by name, type-only)`.
+fn siblings(
+    request: &Request<'_>,
+    facts: &Facts,
+    source_code: &str,
+) -> Vec<(String, usize, bool, bool)> {
+    top_level(facts, source_code)
+        .map(|sibling| {
+            let default = request
+                .source
+                .get(sibling.span.start..)
+                .is_some_and(|rest| rest.starts_with("export default"));
+            (
+                sibling.name.clone(),
+                sibling.span.start,
+                sibling.exported && !default,
+                matches!(
+                    sibling.kind,
+                    DeclarationKind::Interface | DeclarationKind::TypeAlias
+                ),
+            )
+        })
+        .chain(
+            destructured(source_code)
+                .into_iter()
+                .map(|found| (found.name, found.start, found.exported, false)),
+        )
+        .collect()
+}
+
+/// Refuses a move whose code assigns top-level bindings of the old file (`written`) or names
+/// ones it does not export (`unexported`), with a reason that says which.
+fn refuse_unreachable(
+    request: &Request<'_>,
+    written: Vec<Value>,
+    unexported: Vec<Value>,
+) -> Result<(), Value> {
+    let reason = match (written.is_empty(), unexported.is_empty()) {
+        (true, true) => return Ok(()),
+        (false, true) => format!(
+            "the moved code assigns top-level bindings of {}; an imported binding is read-only, \
+             so it cannot write them from {}. Move the bindings with it, or keep the code that \
+             writes them in {}",
+            request.from, request.to, request.from
+        ),
+        (true, false) => format!(
+            "the moved code names declarations {} does not export; export them first",
+            request.from
+        ),
+        (false, false) => format!(
+            "the moved code assigns top-level bindings of {} (read-only once imported) and names \
+             declarations it does not export",
+            request.from
+        ),
+    };
+    let mut details = written;
+    details.extend(unexported);
+    Err(request.refuse("BLOCKED", reason, details))
+}
+
+/// The statement an import line joins: `(type-only, specifier)` for named bindings, `None` for
+/// a default or namespace import that stands alone.
+type GroupKey = Option<(bool, String)>;
+
+/// One name the destination imports.
+struct Wanted {
+    imported: String,
+    local: String,
+    /// The file (or package) it comes from.
+    target: String,
+    specifier: String,
+    /// Written `import type`.
+    type_only: bool,
+}
+
 /// The destination as it is, or `None` text when it is created.
 struct Destination {
     text: Option<String>,
@@ -559,14 +950,14 @@ struct Destination {
 }
 
 impl Destination {
-    fn read(request: &Request<'_>) -> Result<Self, Value> {
+    fn read(request: &Request<'_>, convention: Option<bool>) -> Result<Self, Value> {
         let Some(text) = request.destination else {
             let source = weavatrix_parse::extract_path(request.from, request.source);
             let imports = source.map(|facts| facts.imports).unwrap_or_default();
             return Ok(Self {
                 text: None,
                 facts: None,
-                style: Style::of(request.from, request.source, &imports),
+                style: Style::of_or(request.from, request.source, &imports, convention),
             });
         };
         let facts = weavatrix_parse::extract_path(request.to, text).ok_or_else(|| {
@@ -609,19 +1000,16 @@ impl Destination {
             ));
         }
         Ok(Self {
-            style: Style::of(request.to, text, &facts.imports),
+            style: Style::of_or(request.to, text, &facts.imports, convention),
             text: Some(text.to_owned()),
             facts: Some(facts),
         })
     }
 
-    /// Import lines for `(imported, local, target, specifier)`, skipping what the destination
-    /// already imports and refusing a name it binds to something else.
-    fn lines(
-        &self,
-        request: &Request<'_>,
-        wanted: Vec<(String, String, String, String)>,
-    ) -> Result<Vec<String>, Value> {
+    /// Import lines for what the moved code needs — one statement per module, `import type`
+    /// apart — skipping what the destination already imports and refusing a name it binds to
+    /// something else.
+    fn lines(&self, request: &Request<'_>, wanted: Vec<Wanted>) -> Result<Vec<String>, Value> {
         let mut bound: BTreeMap<String, (String, String)> = BTreeMap::new();
         if let (Some(facts), Some(text)) = (&self.facts, &self.text) {
             let code = code_only(request.to, text);
@@ -642,24 +1030,51 @@ impl Destination {
                 }
             }
         }
-        let mut lines = Vec::new();
+        // `(type-only, specifier)` -> named bindings, in the order first needed; a default or
+        // namespace import is a statement of its own.
+        let mut groups: Vec<(GroupKey, Vec<(String, String)>)> = Vec::new();
         let mut conflicts = Vec::new();
-        for (imported, local, target, specifier) in wanted {
-            match bound.get(&local) {
-                Some((have, at)) if *have == imported && same_target(at, &target) => continue,
+        for want in wanted {
+            match bound.get(&want.local) {
+                Some((have, at)) if *have == want.imported && same_target(at, &want.target) => {
+                    continue;
+                }
                 Some(_) => {
-                    conflicts.push(json!({"name": local, "file": request.to}));
+                    conflicts.push(json!({"name": want.local, "file": request.to}));
                     continue;
                 }
                 None => {}
             }
-            let line = self
-                .style
-                .statement("import", &imported, &local, &specifier);
-            if !lines.contains(&line) {
-                lines.push(line);
+            let pair = (want.imported.clone(), want.local.clone());
+            if matches!(want.imported.as_str(), "*" | "default") {
+                let line =
+                    self.style
+                        .statement("import", &want.imported, &want.local, &want.specifier);
+                let seen = groups.iter().any(|(key, single)| {
+                    key.is_none() && single.first().is_some_and(|(written, _)| *written == line)
+                });
+                if !seen {
+                    groups.push((None, vec![(line, String::new())]));
+                }
+                continue;
+            }
+            let key = Some((want.type_only, want.specifier));
+            match groups.iter_mut().find(|(found, _)| *found == key) {
+                Some((_, bindings)) if !bindings.contains(&pair) => bindings.push(pair),
+                Some(_) => {}
+                None => groups.push((key, vec![pair])),
             }
         }
+        let lines = groups
+            .into_iter()
+            .filter_map(|(key, bindings)| match key {
+                Some((type_only, specifier)) => {
+                    let keyword = if type_only { "import type" } else { "import" };
+                    Some(self.style.statement_many(keyword, &bindings, &specifier))
+                }
+                None => bindings.into_iter().next().map(|(line, _)| line),
+            })
+            .collect::<Vec<_>>();
         if conflicts.is_empty() {
             Ok(lines)
         } else {
@@ -684,14 +1099,25 @@ fn same_target(left: &str, right: &str) -> bool {
     left == right || stem(left) == stem(right)
 }
 
-fn write(
-    request: &Request<'_>,
-    moving: &Moving,
-    destination: &Destination,
-    lines: &[String],
-    retargets: &Retargets,
-    planned: &mut Planned,
-) {
+/// What a script move writes: the declaration, the destination's import lines, and the
+/// retargeted imports elsewhere.
+struct Written<'w> {
+    moving: &'w Moving,
+    destination: &'w Destination,
+    lines: &'w [String],
+    retargets: &'w Retargets,
+    /// Whether the repository's relative specifiers carry their extension.
+    convention: Option<bool>,
+}
+
+fn write(request: &Request<'_>, written: &Written<'_>, planned: &mut Planned) {
+    let Written {
+        moving,
+        destination,
+        lines,
+        retargets,
+        convention,
+    } = *written;
     for edit in &retargets.edits {
         let Some(text) = crate::evidence::read_source(request.state.root(), &edit.file) else {
             continue;
@@ -716,28 +1142,23 @@ fn write(
     let imports = source_facts.map(|facts| facts.imports).unwrap_or_default();
     let mut excluded = tidy_source(request, moving, &imports, planned);
     excluded.push(moving.cut);
-    if still_used {
-        let style = Style::of(request.from, request.source, &imports);
-        let line = style.statement(
-            "import",
-            request.name,
-            request.name,
-            &style.specifier(request.from, request.to),
-        );
-        let (at, inserted) = import_insertion(
-            request.source,
-            &imports,
-            &excluded,
-            std::slice::from_ref(&line),
-        );
-        planned
-            .edits
-            .insert(request.from, request.source, at, &inserted);
-        planned.adjustments.push(format!(
-            "{} imports `{}` from {} now: `{line}`",
-            request.from, request.name, request.to
-        ));
-    }
+    let whole_module = if moving.public {
+        retargets.whole_module.as_slice()
+    } else {
+        &[]
+    };
+    old_file_lines(
+        request,
+        &OldFile {
+            moving,
+            convention,
+            imports: &imports,
+            excluded: &excluded,
+            still_used,
+            whole_module,
+        },
+        planned,
+    );
     if export {
         planned.adjustments.push(format!(
             "exported `{}` from {}: {} still uses it",
@@ -786,6 +1207,61 @@ fn write(
         .insert(request.to, text, text.len(), &format!("{gap}{rendered}\n"));
 }
 
+/// What the old file keeps of the moved name.
+struct OldFile<'o> {
+    moving: &'o Moving,
+    convention: Option<bool>,
+    imports: &'o [weavatrix_parse::Import],
+    /// What the plan removes from the old file.
+    excluded: &'o [(usize, usize)],
+    /// The old file's own code still names it.
+    still_used: bool,
+    /// Files that reach the old module as a whole.
+    whole_module: &'o [String],
+}
+
+/// What the old file gains: an import of the moved name when its own code still uses it, and a
+/// re-export when files reach the old module as a whole (`import * as A`, `import()`,
+/// `export *`), so `A.helper` keeps resolving the way a Rust `pub use` keeps the old path.
+fn old_file_lines(request: &Request<'_>, old: &OldFile<'_>, planned: &mut Planned) {
+    let style = Style::of_or(request.from, request.source, old.imports, old.convention);
+    let specifier = style.specifier(request.from, request.to);
+    let pair = [(request.name.to_owned(), request.name.to_owned())];
+    let typed = |keyword: &str| {
+        if old.moving.type_only {
+            format!("{keyword} type")
+        } else {
+            keyword.to_owned()
+        }
+    };
+    let mut lines = Vec::new();
+    if old.still_used {
+        let line = style.statement_many(&typed("import"), &pair, &specifier);
+        planned.adjustments.push(format!(
+            "{} imports `{}` from {} now: `{line}`",
+            request.from, request.name, request.to
+        ));
+        lines.push(line);
+    }
+    if let Some(first) = old.whole_module.first() {
+        let line = style.statement_many(&typed("export"), &pair, &specifier);
+        planned.adjustments.push(format!(
+            "left `{line}` in {} so the old module keeps providing it: {} file(s) reach that \
+             module as a whole (first: {first})",
+            request.from,
+            old.whole_module.len()
+        ));
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let (at, inserted) = import_insertion(request.source, old.imports, old.excluded, &lines);
+    planned
+        .edits
+        .insert(request.from, request.source, at, &inserted);
+}
+
 /// Drops the old file's import bindings that only the moved code used; returns the statements
 /// removed whole.
 fn tidy_source(
@@ -794,9 +1270,7 @@ fn tidy_source(
     imports: &[weavatrix_parse::Import],
     planned: &mut Planned,
 ) -> Vec<(usize, usize)> {
-    let moved = text::free_names(&moving.code)
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+    let moved = moving.used();
     let mut hidden = vec![moving.cut];
     hidden.extend(
         imports
@@ -988,7 +1462,7 @@ fn explained_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{assigns, destructured, dialect};
+    use super::{assigns, destructured, dialect, script_locals, writes};
 
     #[test]
     fn destructuring_declarations_bind_their_pattern_names() {
@@ -1025,6 +1499,58 @@ mod tests {
         ] {
             assert!(!assigns(read, "counter"), "{read}");
         }
+    }
+
+    #[test]
+    fn writes_are_found_in_every_assignment_form() {
+        for written in [
+            "[counter] = [0];",
+            "({ counter } = { counter: 0 });",
+            "({ value: counter } = { value: 0 });",
+            "[, [counter = 1]] = [0, [0]];",
+            "({ a: [counter] } = x);",
+            "for (counter of [0]) {}",
+            "for (counter in { x: 1 }) {}",
+            "for await (counter of xs) {}",
+            "for ([counter] of [[0]]) {}",
+            "counter **= 2;",
+        ] {
+            assert!(writes(written, "counter"), "{written}");
+        }
+        for read in [
+            "const [first] = [counter];",
+            "values[counter] = 1;",
+            "f()[counter] = 1;",
+            "const { counter } = x;",
+            "let [counter] = x;",
+            "for (const counter of xs) {}",
+            "for (let counter in xs) {}",
+            "function f({ counter } = {}) {}",
+            "const g = ([counter] = []) => counter;",
+            "x = [counter] == 3;",
+            "({ [counter]: v } = obj);",
+        ] {
+            assert!(!writes(read, "counter"), "{read}");
+        }
+    }
+
+    #[test]
+    fn a_moved_function_binds_its_parameters_and_top_level_declarations() {
+        let locals = |code: &str| script_locals(code, "moved").into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            locals(
+                "export function moved(x, { a, b: c }, ...rest) {\n  const arm = x;\n  let [d] = rest;\n  function inner() {}\n  if (x) { const nested = 1; }\n}"
+            ),
+            ["a", "arm", "c", "d", "inner", "rest", "x"]
+        );
+        assert_eq!(locals("export const moved = (arm) => arm + 1;"), ["arm"]);
+        assert_eq!(locals("export const moved = arm => arm + 1;"), ["arm"]);
+        assert_eq!(
+            locals("export const moved = async function (x: number): number { return x; };"),
+            ["x"]
+        );
+        assert!(locals("export const moved = sum(low, high);").is_empty());
+        assert!(locals("export class moved { m(arm) { return arm; } }").is_empty());
     }
 
     #[test]

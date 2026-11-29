@@ -160,23 +160,24 @@ fn members(
             }
         }
     }
-    let indexed = lost
-        .members
-        .iter()
-        .filter(|private| {
-            private
-                .member
-                .starts_with(|first: char| first.is_ascii_digit())
-        })
-        .filter(|private| {
-            private
-                .owner
-                .as_deref()
-                .is_some_and(|owner| named.contains(owner))
-                && code.contains(&format!(".{}", private.member))
-        })
-        .map(label);
-    doubted.extend(indexed);
+    // `w.0` reads a private tuple field: refused when the moved code names the tuple struct
+    // (like a named field), doubted when it does not.
+    for private in lost.members.iter().filter(|private| {
+        private
+            .member
+            .starts_with(|first: char| first.is_ascii_digit())
+            && reads_index(code, &private.member)
+    }) {
+        let owner_named = private
+            .owner
+            .as_deref()
+            .is_some_and(|owner| named.contains(owner));
+        if owner_named {
+            refused.insert(label(private));
+        } else {
+            doubted.insert(label(private));
+        }
+    }
     let from = context.layout.from.rust_path();
     let to = context.layout.to.rust_path();
     for label in refused {
@@ -196,6 +197,28 @@ fn members(
             ),
         }));
     }
+}
+
+/// Whether `code` reads tuple field `index` of a value (`w.0`, `f().0`, `a[1].0`), not a float
+/// literal (`1.0`).
+fn reads_index(code: &str, index: &str) -> bool {
+    code.match_indices(&format!(".{index}")).any(|(at, found)| {
+        let follows = code
+            .get(at + found.len()..)
+            .and_then(|rest| rest.chars().next())
+            .is_none_or(|next| !next.is_ascii_digit());
+        let head = code.get(..at).unwrap_or_default();
+        let word = head
+            .trim_end_matches(|character: char| character == '_' || character.is_alphanumeric());
+        let value = if word.len() < head.len() {
+            // An identifier, not the integer part of a float.
+            head.get(word.len()..)
+                .is_some_and(|ident| !ident.starts_with(|first: char| first.is_ascii_digit()))
+        } else {
+            head.ends_with([')', ']'])
+        };
+        follows && value
+    })
 }
 
 fn label(private: &Private) -> String {

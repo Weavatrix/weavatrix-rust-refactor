@@ -346,11 +346,11 @@ impl Scanner<'_, '_> {
                 .cloned()
                 .collect::<Vec<_>>();
             if at_destination && !aliased.is_empty() {
-                self.retarget(file, source, item, &aliased, remaining.as_ref());
+                self.retarget(file, source, parsed, item, &aliased, remaining.as_ref());
             } else if at_destination {
                 self.remove_at_destination(file, source, item, remaining.as_ref());
             } else {
-                self.retarget(file, source, item, &matching, remaining.as_ref());
+                self.retarget(file, source, parsed, item, &matching, remaining.as_ref());
                 self.references.rewritten.insert(file.to_owned());
             }
             found.rewritten.push((item.start, item.end));
@@ -385,13 +385,14 @@ impl Scanner<'_, '_> {
         &mut self,
         file: &str,
         source: &str,
+        parsed: &RustFile,
         item: &Use,
         matching: &[Leaf],
         remaining: Option<&Tree>,
     ) {
         let indent = text::indentation(source, item.start).to_owned();
         let destination = self.layout.to.rust_path();
-        let lines = matching
+        let fresh = matching
             .iter()
             .map(|leaf| {
                 let alias = leaf
@@ -400,8 +401,12 @@ impl Scanner<'_, '_> {
                     .map_or_else(String::new, |alias| format!(" as {alias}"));
                 format!("{}use {destination}::{}{alias};", item.prefix, leaf.name)
             })
-            .collect::<Vec<_>>()
-            .join(&format!("\n{indent}"));
+            .collect::<Vec<_>>();
+        if item.scope.is_empty() && indent.is_empty() && !item.prefix.contains("#[") {
+            self.retarget_sorted(file, source, parsed, item, &fresh, remaining);
+            return;
+        }
+        let lines = fresh.join(&format!("\n{indent}"));
         match remaining {
             None => self
                 .edits
@@ -412,6 +417,95 @@ impl Scanner<'_, '_> {
                 self.edits
                     .insert(file, source, item.end, &format!("\n{indent}{lines}"));
             }
+        }
+    }
+
+    /// Retargets a top-level `use`, writing each new line where rustfmt sorts it within the run
+    /// of `use` lines that holds the item, so `cargo fmt --check` stays clean.
+    fn retarget_sorted(
+        &mut self,
+        file: &str,
+        source: &str,
+        parsed: &RustFile,
+        item: &Use,
+        fresh: &[String],
+        remaining: Option<&Tree>,
+    ) {
+        let mut uses = parsed
+            .top_uses()
+            .map(|found| {
+                let written = format!("{}use {};", found.prefix, found.tree.print());
+                (found.start, found.end, written)
+            })
+            .collect::<Vec<_>>();
+        uses.sort_by_key(|found| found.0);
+        let adjacent = |earlier: &(usize, usize, String), later: &(usize, usize, String)| {
+            text::line_end(source, earlier.1) == text::line_start(source, later.0)
+        };
+        let index = uses
+            .iter()
+            .position(|found| found.0 == item.start)
+            .unwrap_or_default();
+        let mut first = index;
+        while first > 0
+            && uses
+                .get(first - 1)
+                .zip(uses.get(first))
+                .is_some_and(|(earlier, later)| adjacent(earlier, later))
+        {
+            first -= 1;
+        }
+        let mut last = index;
+        while uses
+            .get(last)
+            .zip(uses.get(last + 1))
+            .is_some_and(|(earlier, later)| adjacent(earlier, later))
+        {
+            last += 1;
+        }
+        let group = uses.get(first..=last).unwrap_or_default();
+        if let Some(tree) = remaining {
+            let (start, end) = item.tree_span;
+            self.edits.replace(file, source, start, end, &tree.print());
+        } else {
+            let end = text::line_end(source, item.end);
+            self.edits.replace(file, source, item.start, end, "");
+        }
+        let staying = group
+            .iter()
+            .filter_map(|(start, _, written)| {
+                if *start == item.start {
+                    remaining.map(|tree| (*start, format!("{}use {};", item.prefix, tree.print())))
+                } else {
+                    Some((*start, written.clone()))
+                }
+            })
+            .collect::<Vec<_>>();
+        let group_end = group
+            .last()
+            .map_or(text::line_end(source, item.end), |found| {
+                text::line_end(source, found.1)
+            });
+        let mut sorted = fresh.to_vec();
+        sorted.sort_by(|left, right| text::use_order(left, right));
+        let mut at: BTreeMap<usize, String> = BTreeMap::new();
+        for line in sorted {
+            let next = staying.iter().find(|(_, written)| {
+                text::use_order(written, &line) == std::cmp::Ordering::Greater
+            });
+            let offset = next.map_or(group_end, |(start, _)| text::line_start(source, *start));
+            let entry = at.entry(offset).or_insert_with(|| {
+                if offset == source.len() && !source.ends_with('\n') {
+                    "\n".to_owned()
+                } else {
+                    String::new()
+                }
+            });
+            entry.push_str(&line);
+            entry.push('\n');
+        }
+        for (offset, inserted) in at {
+            self.edits.insert(file, source, offset, &inserted);
         }
     }
 }
