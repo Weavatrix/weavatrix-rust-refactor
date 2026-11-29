@@ -19,25 +19,39 @@
 //!   still declare the symbol: content that drops or renames it is `BLOCKED`, since its trivia
 //!   would attach to whatever comes next and its callers would break.
 //!
-//! Content follows the file's line endings. Inserted content written at column zero next to an
-//! indented declaration is indented to the declaration's level, except for lines that continue a
-//! multi-line string literal, whose text would change.
+//! Content follows the file's line endings, and its lines are placed at the indentation of the
+//! declaration as one block ([`indent`]): content written at column zero, or copied from a plan's
+//! `before` text (first line bare, later lines at their file columns), lands at the
+//! declaration's level, comments and kept attributes included, while lines that continue a
+//! multi-line string literal or a shell heredoc keep their text and column ([`heredoc`]). When
+//! both shapes fit, the first reading the gate below and the declaration's owner accept is
+//! planned. A Python statement indented less than the content's first code line fits no reading
+//! and is `BLOCKED` with its line. Content that goes in front of a line start (an insertion
+//! there, or a replacement of a Python block, whose end is one) ends with the file's line
+//! ending, so its last line never joins the line after it.
 //!
 //! The edited file is checked before anything is planned. Rust is parsed by `syn`, and a result
 //! that does not parse is `BLOCKED`. Every other tokenized language gets only the lexical gate of
 //! [`super::syntax_gate`] (literals, delimiters, Python block structure), which passes code a
-//! compiler rejects, so those plans stay `PARTIAL` and warn `SYNTAX_CHECK_LEXICAL_ONLY`. A
-//! replacement that changes the signature of a function, or any part of a type (its body
-//! included: for a struct, enum, class or trait the body is its shape), is checked against every
-//! indexed file with [`NameNet`]: the name, and for a type every member name the replacement
-//! drops. An occurrence no edit accounts for keeps the plan `PARTIAL` and is listed under
-//! `uncertainReferences`; so does a file that scan could not read (`UNREADABLE_FILES`). A name
-//! the edit declares that the file already declares or imports at the same level
-//! (`NAME_ALREADY_DECLARED`) keeps it `PARTIAL` too, and so does a replaced declaration the
-//! parser never recorded, whose
+//! compiler rejects, so those plans stay `PARTIAL` and warn `SYNTAX_CHECK_LEXICAL_ONLY`. Where
+//! the parser recorded the declaration, the edited file must still give it the same owner (in
+//! JavaScript and TypeScript, the same enclosing `{ ... }` block): a Python method dedented to
+//! module level parses, and is no longer the method. A replacement
+//! identical to the text it replaces is `NO_CHANGE`. A replacement that changes the signature
+//! of a function, or any part of a type (its body included: for a struct, enum, class or trait
+//! the body is its shape), is checked against every indexed file with [`NameNet`]: the name,
+//! and for a type every member name the replacement drops. Layout, comments and a trailing
+//! comma are not part of a signature. An occurrence no edit accounts for keeps the plan
+//! `PARTIAL` and is listed under `uncertainReferences`, occurrences in the declaration's own
+//! language first; so does a file that scan could not read (`UNREADABLE_FILES`). A name the
+//! edit declares that the file already declares or imports at the same level
+//! (`NAME_ALREADY_DECLARED`; in JavaScript and TypeScript, the same `{ ... }` block) keeps it
+//! `PARTIAL` too, and so does a replaced declaration the parser never recorded, whose
 //! replacement could not be read back (`DECLARATION_NOT_REREAD`). The label is decided by
 //! [`OpenPoints`]: `COMPLETE` carries no warning.
 
+mod heredoc;
+mod indent;
 mod trivia;
 
 use super::edits::{position, with_line_endings_of};
@@ -49,6 +63,7 @@ use crate::evidence::{declaring_file, read_source};
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
+use indent::FirstLine;
 use std::collections::BTreeSet;
 use weavatrix_parse::{Declaration, DeclarationKind, Language, Token, TokenKind, tokenize};
 use weavatrix_rust::RepositoryState;
@@ -189,6 +204,12 @@ struct Anchor {
     declaration: DeclarationRange,
     /// What the parser recorded the declaration as, when it recorded it at all.
     kind: Option<DeclarationKind>,
+    /// The declaration the parser says encloses it, when it recorded it.
+    owner: Option<String>,
+    /// Where the parser's record of it starts, when it recorded it.
+    name_start: Option<usize>,
+    /// A function or method: its callers depend on its signature, not its body.
+    callable: bool,
 }
 
 /// What an edit's byte range covers.
@@ -272,23 +293,15 @@ pub(super) fn edit_symbol(state: &RepositoryState, arguments: &Value) -> Value {
         Err(refusal) => return refusal,
     };
     let content = with_line_endings_of(&anchor.source, content);
-    let target = match operation {
+    let targets = match operation {
         Operation::Replace => replace(&anchor, &content),
         Operation::InsertBefore => insert_before(&anchor, &content),
         Operation::InsertAfter => insert_after(&anchor, &content),
     };
-    let Some(rewritten) =
-        syntax_gate::rewrite(&anchor.source, target.start, target.end, &target.after)
-    else {
-        return super::stale_graph(&anchor.file);
+    let (target, rewritten, gate) = match targets.and_then(|targets| accepted(&anchor, targets)) {
+        Ok(accepted) => accepted,
+        Err(answer) => return answer,
     };
-    let gate = match gate(&anchor.file, &rewritten) {
-        Ok(gate) => gate,
-        Err(refusal) => return refusal,
-    };
-    if let Some(refusal) = dropped_declaration(&anchor, &rewritten, &target) {
-        return refusal;
-    }
     let net = signature_net(state, &anchor, &rewritten, &target);
     let duplicates = duplicate_names(&anchor, &rewritten, &target);
     let evidence = Evidence {
@@ -298,6 +311,84 @@ pub(super) fn edit_symbol(state: &RepositoryState, arguments: &Value) -> Value {
         duplicates: &duplicates,
     };
     planned(&anchor, &target, &evidence)
+}
+
+/// The first reading of the content the syntax gate and the declaration accept, with the file
+/// it writes; otherwise the answer to give: `NO_CHANGE` for a reading that writes the text
+/// already there, or the refusal of every reading.
+fn accepted(anchor: &Anchor, targets: Vec<Target>) -> Result<(Target, String, Gate), Value> {
+    let mut refusals = Vec::new();
+    for target in targets {
+        if anchor.source.get(target.start..target.end) == Some(target.after.as_str()) {
+            return Err(no_change(anchor, &target));
+        }
+        let Some(rewritten) =
+            syntax_gate::rewrite(&anchor.source, target.start, target.end, &target.after)
+        else {
+            return Err(super::stale_graph(&anchor.file));
+        };
+        let checked = gate(&anchor.file, &rewritten).and_then(|gate| {
+            match dropped_declaration(anchor, &rewritten, &target)
+                .or_else(|| moved_declaration(anchor, &rewritten, &target))
+            {
+                Some(refusal) => Err(refusal),
+                None => Ok(gate),
+            }
+        });
+        match checked {
+            Ok(gate) => return Ok((target, rewritten, gate)),
+            Err(refusal) => refusals.push(refusal),
+        }
+    }
+    Err(refused(refusals))
+}
+
+/// The first reading's refusal, with the reasons the other readings were refused for too.
+fn refused(refusals: Vec<Value>) -> Value {
+    let reason = |refusal: &Value| {
+        refusal
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut refusals = refusals.into_iter();
+    let Some(mut answer) = refusals.next() else {
+        return json!({
+            "status": "BLOCKED",
+            "reason": "the content has no reading to plan",
+        });
+    };
+    let first = reason(&answer);
+    let others = refusals
+        .map(|refusal| reason(&refusal))
+        .filter(|other| *other != first)
+        .collect::<Vec<_>>();
+    if !others.is_empty()
+        && let Some(object) = answer.as_object_mut()
+    {
+        object.insert(
+            "reason".to_owned(),
+            Value::from(format!(
+                "{first} With every line moved as one block to the declaration's indentation \
+                 instead: {}",
+                others.join(" ")
+            )),
+        );
+    }
+    answer
+}
+
+fn no_change(anchor: &Anchor, target: &Target) -> Value {
+    json!({
+        "status": "NO_CHANGE",
+        "symbol": anchor.label,
+        "scope": target.scope.as_str(),
+        "reason": format!(
+            "{}: the edit writes exactly the text already there; there is nothing to apply",
+            anchor.file
+        ),
+    })
 }
 
 fn arguments_of(arguments: &Value) -> Result<(Operation, &str, &str), Value> {
@@ -369,14 +460,50 @@ fn anchor(state: &RepositoryState, symbol: &str) -> Result<Anchor, Value> {
         with_rust_modifiers(&source, &file, located),
         parsed.as_ref(),
     );
+    let callable = parsed.as_ref().map_or_else(
+        || unrecorded_rust_fn(&source, &file, declaration.start, &name),
+        |parsed| {
+            matches!(
+                parsed.kind,
+                DeclarationKind::Function | DeclarationKind::Method
+            )
+        },
+    );
     Ok(Anchor {
         file,
         label: node.label.clone(),
         name,
         declaration,
-        kind: parsed.map(|parsed| parsed.kind),
+        kind: parsed.as_ref().map(|parsed| parsed.kind),
+        owner: parsed.as_ref().and_then(|parsed| parsed.owner.clone()),
+        name_start: parsed.as_ref().map(|parsed| parsed.span.start),
+        callable,
         source,
     })
+}
+
+/// Whether a Rust declaration the parser has no record of is a function.
+///
+/// The parser records `pub const fn f` as a constant named `fn`, and nothing named `f`; without
+/// this its signature would be compared whole, body included.
+fn unrecorded_rust_fn(source: &str, path: &str, start: usize, name: &str) -> bool {
+    if language_of(path) != Some(Language::Rust) {
+        return false;
+    }
+    let Some(rest) = source.get(start..) else {
+        return false;
+    };
+    let head = rest
+        .get(..rest.find(['{', ';']).unwrap_or(rest.len()))
+        .unwrap_or(rest);
+    let words = tokenize(head, Language::Rust)
+        .into_iter()
+        .filter(|token| token.kind == TokenKind::Identifier)
+        .map(|token| token.text(head).to_owned())
+        .collect::<Vec<_>>();
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "fn" && pair[1] == name)
 }
 
 /// `NOT_FOUND`, saying outright when the name matched several symbols.
@@ -626,37 +753,80 @@ fn layout_or_comment(token: &Token) -> bool {
 // Where the edit goes
 // ---------------------------------------------------------------------------------------------
 
-fn replace(anchor: &Anchor, content: &str) -> Target {
+/// The replacement, once for each reading of the content's indentation ([`indent`]).
+fn replace(anchor: &Anchor, content: &str) -> Result<Vec<Target>, Value> {
     let declaration = &anchor.declaration;
+    let source = &anchor.source;
+    let language = language_of(&anchor.file);
     if is_block(&anchor.file, content)
-        && let Some((body, close)) = body_range(&anchor.source, &anchor.file, declaration)
+        && let Some((body, close)) = body_range(source, &anchor.file, declaration)
         && let Some(open) = body.checked_sub(1)
     {
         // The content brings its own braces, so they are replaced along with what is between.
-        return Target::new(
-            open,
-            close.saturating_add(1),
-            content.to_owned(),
-            Scope::Body,
-        );
+        // The `{` continues a line of the declaration, which sets the block's indentation.
+        let readings = readings_of(
+            content,
+            indentation_at(source, open),
+            FirstLine::AfterIndent,
+            language,
+        )?;
+        return Ok(readings
+            .into_iter()
+            .map(|after| Target::new(open, close.saturating_add(1), after, Scope::Body))
+            .collect());
     }
-    let whole = Target::new(
-        declaration.start,
-        declaration.end,
-        content.to_owned(),
-        Scope::Declaration,
-    );
-    let Some(language) = language_of(&anchor.file) else {
-        return whole;
-    };
-    let (brought, _) = trivia::leading_items(content, language);
-    let attached = anchor
-        .source
+    let brings_trivia =
+        language.is_some_and(|language| !trivia::leading_items(content, language).0.is_empty());
+    let attached = source
         .get(declaration.leading..declaration.start)
         .unwrap_or_default();
-    if brought.is_empty() || attached.is_empty() {
-        return whole;
-    }
+    let with_trivia = brings_trivia && !attached.is_empty();
+    let start = if with_trivia {
+        declaration.leading
+    } else {
+        declaration.start
+    };
+    // The end of a Python block is a line start, where trailing indentation would only push
+    // whatever follows the declaration, and a last line without its line ending would take that
+    // line in.
+    let content = if at_line_start(source, declaration.end) {
+        ending_its_line(source, indent::without_trailing_indentation(content))
+    } else {
+        content.to_owned()
+    };
+    let readings = match line_indentation_before(source, start) {
+        Some(indent) => readings_of(&content, indent, FirstLine::AfterIndent, language)?,
+        // A declaration that shares its line with other code: no column to place lines at.
+        None => vec![content],
+    };
+    Ok(readings
+        .into_iter()
+        .map(|reading| match language.filter(|_| with_trivia) {
+            Some(language) => with_trivia_target(anchor, &reading, attached, language),
+            None => Target::new(
+                declaration.start,
+                declaration.end,
+                reading,
+                Scope::Declaration,
+            ),
+        })
+        .collect())
+}
+
+/// A replacement whose content opens with trivia of its own, over the declaration and its
+/// attached trivia.
+///
+/// `content` is one placed reading. The trivia it brings is found in that text, never in the
+/// content as written: placing lines shifts every offset after the first line.
+fn with_trivia_target(
+    anchor: &Anchor,
+    content: &str,
+    attached: &str,
+    language: Language,
+) -> Target {
+    let declaration = &anchor.declaration;
+    let (brought, _) = trivia::leading_items(content, language);
+    let brought = brought.as_slice();
     let (old, old_end) = trivia::leading_items(attached, language);
     let (after, removed) = if old_end < attached.len() {
         // Trivia that is not only attributes and comments cannot be split by kind: the content
@@ -664,7 +834,7 @@ fn replace(anchor: &Anchor, content: &str) -> Target {
         (content.to_owned(), vec![squeezed(attached)])
     } else {
         let indent = indentation_at(&anchor.source, declaration.start);
-        with_kept_trivia(content, &brought, attached, &old, indent, language)
+        with_kept_trivia(content, brought, attached, &old, indent, language)
     };
     Target {
         start: declaration.leading,
@@ -672,6 +842,51 @@ fn replace(anchor: &Anchor, content: &str) -> Target {
         after: with_line_endings_of(&anchor.source, &after),
         scope: Scope::WithTrivia,
         removed,
+    }
+}
+
+/// [`indent::readings`], with a refusal for content no reading places.
+fn readings_of(
+    content: &str,
+    indent: &str,
+    first: FirstLine,
+    language: Option<Language>,
+) -> Result<Vec<String>, Value> {
+    indent::readings(content, indent, first, language).map_err(|reason| {
+        json!({
+            "status": "BLOCKED",
+            "reason": format!("the content's indentation cannot be placed: {reason}"),
+        })
+    })
+}
+
+/// The spaces and tabs between the start of `offset`'s line and `offset`, or `None` when
+/// anything else is there.
+fn line_indentation_before(source: &str, offset: usize) -> Option<&str> {
+    let line_start = source
+        .get(..offset)
+        .and_then(|before| before.rfind('\n'))
+        .map_or(0, |index| index + 1);
+    source
+        .get(line_start..offset)
+        .filter(|prefix| prefix.trim_matches([' ', '\t']).is_empty())
+}
+
+fn at_line_start(source: &str, offset: usize) -> bool {
+    offset
+        .checked_sub(1)
+        .is_none_or(|index| source.as_bytes().get(index) == Some(&b'\n'))
+}
+
+/// `content` for a place in front of a line start, ending with the file's line ending: without
+/// one its last line and the line it lands in front of would be one line (`x = 1` before
+/// `@classmethod` is `x = 1    @classmethod`, the matrix product `1 @ classmethod`). Empty
+/// content stays empty.
+fn ending_its_line(source: &str, content: &str) -> String {
+    if content.is_empty() || content.ends_with('\n') {
+        content.to_owned()
+    } else {
+        format!("{content}{}", with_line_endings_of(source, "\n"))
     }
 }
 
@@ -694,14 +909,15 @@ fn with_kept_trivia(
             Vec::new(),
         );
     }
+    // An attribute only laid out differently (`@cache(\n    maxsize=1,\n)`) is the same one.
     let repeated = trivia::texts(content, brought, trivia::Kind::Attribute)
         .into_iter()
-        .map(squeezed)
+        .map(|attribute| normalized(Some(language), attribute))
         .collect::<Vec<_>>();
     let removed = old_attributes
         .iter()
+        .filter(|attribute| !repeated.contains(&normalized(Some(language), attribute)))
         .map(|attribute| squeezed(attribute))
-        .filter(|attribute| !repeated.contains(attribute))
         .collect();
     let after = if brings(trivia::Kind::Comment) {
         content.to_owned()
@@ -755,37 +971,50 @@ fn under_comments(content: &str, attributes: &[&str], indent: &str, language: La
     text
 }
 
-fn insert_before(anchor: &Anchor, content: &str) -> Target {
+/// The insertion at the start of the line the attached trivia begins on, placed at its
+/// indentation; or, when code shares that line, right before the trivia as written.
+fn insert_before(anchor: &Anchor, content: &str) -> Result<Vec<Target>, Value> {
     let source = &anchor.source;
     let leading = anchor.declaration.leading;
-    let line_start = source
-        .get(..leading)
-        .and_then(|before| before.rfind('\n'))
-        .map_or(0, |index| index + 1);
-    let prefix = source.get(line_start..leading).unwrap_or_default();
-    let (at, after) = if prefix.trim_matches([' ', '\t']).is_empty() {
-        let language = language_of(&anchor.file);
-        (line_start, indented(content, prefix, true, language))
-    } else {
-        (leading, content.to_owned())
+    let Some(prefix) = line_indentation_before(source, leading) else {
+        return Ok(vec![Target::new(
+            leading,
+            leading,
+            content.to_owned(),
+            Scope::Before,
+        )]);
     };
-    Target::new(at, at, after, Scope::Before)
+    let at = leading.saturating_sub(prefix.len());
+    let content = ending_its_line(source, indent::without_trailing_indentation(content));
+    let readings = readings_of(
+        &content,
+        prefix,
+        FirstLine::LineStart,
+        language_of(&anchor.file),
+    )?;
+    Ok(readings
+        .into_iter()
+        .map(|after| Target::new(at, at, after, Scope::Before))
+        .collect())
 }
 
-fn insert_after(anchor: &Anchor, content: &str) -> Target {
+fn insert_after(anchor: &Anchor, content: &str) -> Result<Vec<Target>, Value> {
     let source = &anchor.source;
     let at = past_trailing_comment(source, &anchor.file, anchor.declaration.end);
-    let at_line_start = at
-        .checked_sub(1)
-        .is_none_or(|index| source.as_bytes().get(index) == Some(&b'\n'));
+    let (content, first) = if at_line_start(source, at) {
+        (
+            ending_its_line(source, indent::without_trailing_indentation(content)),
+            FirstLine::LineStart,
+        )
+    } else {
+        (content.to_owned(), FirstLine::Continues)
+    };
     let indent = indentation_at(source, anchor.declaration.start);
-    let language = language_of(&anchor.file);
-    Target::new(
-        at,
-        at,
-        indented(content, indent, at_line_start, language),
-        Scope::After,
-    )
+    let readings = readings_of(&content, indent, first, language_of(&anchor.file))?;
+    Ok(readings
+        .into_iter()
+        .map(|after| Target::new(at, at, after, Scope::After))
+        .collect())
 }
 
 /// `end`, moved past comments that share its line: `fn f() {} // note` keeps its note.
@@ -832,64 +1061,6 @@ fn indentation_at(source: &str, offset: usize) -> &str {
         .unwrap_or_default();
     let width = line.len() - line.trim_start_matches([' ', '\t']).len();
     line.get(..width).unwrap_or_default()
-}
-
-/// `content` moved to `indent` when it is written at column zero.
-///
-/// Only lines that will start a line in the file count: the first one does when the insertion
-/// lands at a line start. A line that begins inside a string literal is part of the literal's
-/// value and never moves. Content that is already indented anywhere is left as written.
-fn indented(content: &str, indent: &str, first_line: bool, language: Option<Language>) -> String {
-    if indent.is_empty() {
-        return content.to_owned();
-    }
-    let in_literal = lines_inside_literals(content, language);
-    let starts_line = |index: usize, line: &str| {
-        (first_line || index > 0) && !line.trim().is_empty() && !in_literal.contains(&index)
-    };
-    let at_column_zero = content
-        .split('\n')
-        .enumerate()
-        .any(|(index, line)| starts_line(index, line) && !line.starts_with([' ', '\t']));
-    if !at_column_zero {
-        return content.to_owned();
-    }
-    content
-        .split('\n')
-        .enumerate()
-        .map(|(index, line)| {
-            if starts_line(index, line) {
-                format!("{indent}{line}")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The 0-based indexes of the lines of `content` that begin inside a string literal: a
-/// multi-line `"..."`, raw string, triple-quoted string or template literal continues there.
-fn lines_inside_literals(content: &str, language: Option<Language>) -> Vec<usize> {
-    let Some(language) = language else {
-        return Vec::new();
-    };
-    let literals = tokenize(content, language)
-        .into_iter()
-        .filter(|token| matches!(token.kind, TokenKind::String | TokenKind::Unterminated))
-        .collect::<Vec<_>>();
-    let mut inside = Vec::new();
-    let mut offset = 0_usize;
-    for (index, line) in content.split('\n').enumerate() {
-        if literals
-            .iter()
-            .any(|literal| literal.start < offset && offset < literal.end)
-        {
-            inside.push(index);
-        }
-        offset = offset.saturating_add(line.len()).saturating_add(1);
-    }
-    inside
 }
 
 fn code_tokens(content: &str, language: Language) -> Vec<Token> {
@@ -999,7 +1170,89 @@ fn dropped_declaration(anchor: &Anchor, rewritten: &str, target: &Target) -> Opt
     })
 }
 
+/// A refusal when the edited file gives the declaration another owner than before.
+///
+/// Python decides by indentation which class a method belongs to: content whose lines are not
+/// placed as the method's block can leave `def` at module level, where the file still parses
+/// and the class no longer has the method. Checked where the parser recorded the original, for
+/// a replacement and for an insertion before it; never for a document heading, whose level is
+/// its text.
+///
+/// In JavaScript and TypeScript the enclosing `{ ... }` block is compared instead of the
+/// parser's owner: the parser makes a declaration that follows a braceless arrow function
+/// (`export const triple = (v) => v * 3`) that function's member, so inserting another one in
+/// front of it changes the owner while nothing moves.
+fn moved_declaration(anchor: &Anchor, rewritten: &str, target: &Target) -> Option<Value> {
+    let name_start = anchor.name_start?;
+    if matches!(anchor.kind, None | Some(DeclarationKind::Heading)) {
+        return None;
+    }
+    let written = written_span(target);
+    let now = weavatrix_parse::extract_path(&anchor.file, rewritten)?
+        .declarations
+        .into_iter()
+        .find(|declaration| {
+            declaration.name == anchor.name
+                && match target.scope {
+                    Scope::Declaration | Scope::WithTrivia => {
+                        written.contains(&declaration.span.start)
+                    }
+                    Scope::Before => {
+                        declaration.span.start == name_start.saturating_add(target.after.len())
+                    }
+                    Scope::Body | Scope::After => false,
+                }
+        })?;
+    let moved = match language_of(&anchor.file) {
+        Some(language @ (Language::JavaScript | Language::TypeScript)) => {
+            let before = innermost_block(&blocks_of(&anchor.source, language), name_start)
+                .map(|open| shifted(open, target));
+            let after = innermost_block(&blocks_of(rewritten, language), now.span.start);
+            before != after.map(Some)
+        }
+        _ => now.owner != anchor.owner,
+    };
+    if !moved {
+        return None;
+    }
+    let place = |owner: &Option<String>| {
+        owner
+            .as_ref()
+            .map_or_else(|| "the top level".to_owned(), |owner| format!("`{owner}`"))
+    };
+    let movement = if now.owner == anchor.owner {
+        "into another `{ ... }` block".to_owned()
+    } else {
+        format!("from {} to {}", place(&anchor.owner), place(&now.owner))
+    };
+    Some(json!({
+        "status": "BLOCKED",
+        "reason": format!(
+            "{}: as written, the edit moves `{}` {movement}: its lines do not keep the \
+             declaration's block. Write the content at the declaration's indentation, or as one \
+             block whose first code line is at column zero.",
+            anchor.file, anchor.name,
+        ),
+        "symbol": anchor.label,
+    }))
+}
+
+/// Where an offset of the original source is in the edited file; `None` inside the text the
+/// edit replaces.
+fn shifted(offset: usize, target: &Target) -> Option<usize> {
+    if offset < target.start {
+        Some(offset)
+    } else if offset >= target.end {
+        Some(offset - (target.end - target.start) + target.after.len())
+    } else {
+        None
+    }
+}
+
 /// The replacement's declaration, located in the edited file the way the original was.
+///
+/// Where the parser has no record of the original (`pub const fn f`), the replacement's own
+/// first code byte in the written text is taken as its start.
 fn rewritten_declaration(
     anchor: &Anchor,
     rewritten: &str,
@@ -1011,7 +1264,16 @@ fn rewritten_declaration(
         .into_iter()
         .find(|declaration| {
             declaration.name == anchor.name && written.contains(&declaration.span.start)
-        })?;
+        });
+    let Some(parsed) = parsed else {
+        if anchor.kind.is_some() {
+            return None;
+        }
+        let start = target
+            .start
+            .saturating_add(unrecorded_start(anchor, target)?);
+        return range_from(rewritten, &anchor.file, start);
+    };
     let located = locate(rewritten, &anchor.file, &anchor.name, parsed.span.line)?;
     Some(proven_end(
         rewritten,
@@ -1021,18 +1283,27 @@ fn rewritten_declaration(
     ))
 }
 
+/// Where the declaration begins in a replacement's text: past the trivia it opens with.
+fn unrecorded_start(anchor: &Anchor, target: &Target) -> Option<usize> {
+    let after = target.after.as_str();
+    match target.scope {
+        Scope::WithTrivia => {
+            language_of(&anchor.file).map(|language| trivia::leading_items(after, language).1)
+        }
+        Scope::Declaration => Some(after.len() - after.trim_start().len()),
+        Scope::Body | Scope::Before | Scope::After => None,
+    }
+}
+
 /// What callers depend on: a function's text up to its body, any other declaration whole.
 fn signature_of<'a>(
     source: &'a str,
     path: &str,
     range: &DeclarationRange,
-    kind: Option<DeclarationKind>,
+    callable: bool,
 ) -> &'a str {
     let whole = source.get(range.start..range.end).unwrap_or_default();
-    if !matches!(
-        kind,
-        Some(DeclarationKind::Function | DeclarationKind::Method)
-    ) {
+    if !callable {
         return whole;
     }
     body_range(source, path, range)
@@ -1044,11 +1315,84 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn callable(kind: Option<DeclarationKind>) -> bool {
-    matches!(
-        kind,
-        Some(DeclarationKind::Function | DeclarationKind::Method)
-    )
+/// The code tokens of `text`, without layout, comments, or a comma that only trails a list:
+/// two declarations that differ only there declare the same thing. The comma of a one-element
+/// tuple, `(u32,)` or `return (a,)`, is what makes it a tuple, and stays; after a name, `(`
+/// opens an argument or parameter list, where a trailing comma means nothing.
+fn normalized(language: Option<Language>, text: &str) -> String {
+    let Some(language) = language else {
+        return squeezed(text);
+    };
+    let tokens = code_tokens(text, language)
+        .into_iter()
+        .filter(|token| !matches!(token.kind, TokenKind::LineComment | TokenKind::BlockComment))
+        .collect::<Vec<_>>();
+    let mut words = Vec::with_capacity(tokens.len());
+    // For each open bracket: whether a trailing comma in it is layout only, and the commas seen.
+    let mut open = Vec::<(bool, usize)>::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let word = token.text(text);
+        if token.kind == TokenKind::Punctuation {
+            match word {
+                "(" => open.push((opens_list(text, &tokens, index), 0)),
+                "[" | "{" => open.push((true, 0)),
+                ")" | "]" | "}" => {
+                    open.pop();
+                }
+                "," => {
+                    let closes = tokens
+                        .get(index + 1)
+                        .is_some_and(|next| matches!(next.text(text), ")" | "]" | "}"));
+                    let (list, earlier) = open.last().copied().unwrap_or((false, 0));
+                    if let Some((_, count)) = open.last_mut() {
+                        *count += 1;
+                    }
+                    if closes && (list || earlier > 0) {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        words.push(word);
+    }
+    words.join(" ")
+}
+
+/// Whether the `(` at `tokens[index]` opens an argument or parameter list, where a trailing
+/// comma means nothing: after a name that is no keyword (`f(`, `Fn(`, `@cache(`), after a call or
+/// an index (`f()(`, `x[0](`), or after generic arguments (`f::<T>(`, `f<T>(`).
+///
+/// Everything else may be a tuple, whose one-element comma is the tuple: after a keyword
+/// (`return (a,)`, `*const (u32,)`, `&mut (u32,)`, `impl X for (u32,)`), and after the arrows
+/// `->` and `=>`, which the tokenizer splits into `-` `>` and `=` `>` (`-> (u32,)`). An unknown
+/// case keeps the comma: a false `SIGNATURE_CHANGED` only asks for a look, a false match plans a
+/// broken build as complete.
+fn opens_list(text: &str, tokens: &[Token], index: usize) -> bool {
+    /// Words before `(` that make it a parenthesised expression, a tuple type or a pattern.
+    const BEFORE_TUPLE: [&str; 33] = [
+        "return", "yield", "in", "not", "and", "or", "if", "elif", "while", "await", "assert",
+        "del", "is", "lambda", "else", "match", "case", "with", "raise", "except", "for", "from",
+        "mut", "const", "dyn", "impl", "as", "let", "break", "ref", "move", "where", "static",
+    ];
+    let Some(previous) = index.checked_sub(1).and_then(|at| tokens.get(at)) else {
+        return false;
+    };
+    let word = previous.text(text);
+    match previous.kind {
+        TokenKind::Identifier => !BEFORE_TUPLE.contains(&word),
+        TokenKind::Punctuation if matches!(word, ")" | "]") => true,
+        TokenKind::Punctuation if word == ">" => {
+            let arrow = index
+                .checked_sub(2)
+                .and_then(|at| tokens.get(at))
+                .is_some_and(|before| {
+                    before.end == previous.start && matches!(before.text(text), "-" | "=")
+                });
+            !arrow
+        }
+        _ => false,
+    }
 }
 
 /// What callers depend on, before and after the edit, or `None` when the edit cannot change it.
@@ -1067,15 +1411,15 @@ fn compared<'a>(
                 &anchor.source,
                 &anchor.file,
                 &anchor.declaration,
-                anchor.kind,
+                anchor.callable,
             );
             let replaced = rewritten_declaration(anchor, rewritten, target);
             let after = replaced.as_ref().map_or(target.after.as_str(), |range| {
-                signature_of(rewritten, &anchor.file, range, anchor.kind)
+                signature_of(rewritten, &anchor.file, range, anchor.callable)
             });
             Some((before, after))
         }
-        Scope::Body if !callable(anchor.kind) => Some((
+        Scope::Body if !anchor.callable => Some((
             anchor
                 .source
                 .get(target.start..target.end)
@@ -1106,7 +1450,8 @@ fn signature_net(
     target: &Target,
 ) -> Option<Affected> {
     let (before, after) = compared(anchor, rewritten, target)?;
-    if squeezed(before) == squeezed(after) {
+    let language = language_of(&anchor.file);
+    if normalized(language, before) == normalized(language, after) {
         return None;
     }
     let mut explained = Explained::new();
@@ -1117,7 +1462,7 @@ fn signature_net(
     );
     let mut net = NameNet::scan(state, &anchor.name, &explained);
     let mut truncated = false;
-    if !callable(anchor.kind) {
+    if !anchor.callable {
         let dropped = dropped_members(&anchor.file, before, after, &anchor.name);
         truncated = dropped.len() > MEMBER_SCANS;
         for member in dropped.iter().take(MEMBER_SCANS) {
@@ -1160,9 +1505,14 @@ fn dropped_members(path: &str, before: &str, after: &str, name: &str) -> Vec<Str
 /// the same level. The declaration a replacement replaces is not one of them.
 ///
 /// Rust parses a second `fn helper` without complaint and then refuses to compile it (E0428),
-/// and refuses one beside `use crate::b::helper;` (E0255); JavaScript refuses a declaration
-/// beside an import of its name, and Python quietly lets the later one win. None is a result to
-/// call complete. A body replacement declares nothing at the file's levels.
+/// and refuses one beside `use crate::b::helper;` (E0255); a JavaScript module refuses a second
+/// `const`, or a declaration beside an import of its name, and Python quietly lets the later one
+/// win. None is a result to call complete. A body replacement declares nothing at the file's
+/// levels.
+///
+/// The level is the parser's owner. In JavaScript and TypeScript it is also the enclosing
+/// `{ ... }` block, because the parser makes a declaration that follows a braceless arrow
+/// function (`export const triple = (v) => v * 3`) that function's member.
 fn duplicate_names(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<String> {
     let mut names = declared_twice(anchor, rewritten, target);
     for name in imported_twice(anchor, rewritten, target) {
@@ -1220,7 +1570,19 @@ fn declared_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<Stri
     let Some(facts) = weavatrix_parse::extract_path(&anchor.file, rewritten) else {
         return Vec::new();
     };
-    let rust = language_of(&anchor.file) == Some(Language::Rust);
+    let language = language_of(&anchor.file);
+    let blocks = match language {
+        Some(language @ (Language::JavaScript | Language::TypeScript)) => {
+            Some(blocks_of(rewritten, language))
+        }
+        _ => None,
+    };
+    let same_block = |old: &Declaration, new: &Declaration| {
+        blocks.as_ref().is_some_and(|blocks| {
+            innermost_block(blocks, old.span.start) == innermost_block(blocks, new.span.start)
+        })
+    };
+    let rust = language == Some(Language::Rust);
     // The parser reports the `unsafe` of `const unsafe fn` as a declaration of its own.
     let declared = facts
         .declarations
@@ -1235,14 +1597,46 @@ fn declared_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<Stri
         if replacing && new.name == anchor.name {
             continue;
         }
-        let clash = declared
-            .iter()
-            .any(|old| !inserted(old) && old.name == new.name && old.owner == new.owner);
+        let clash = declared.iter().any(|old| {
+            !inserted(old)
+                && old.name == new.name
+                && (old.owner == new.owner || same_block(old, new))
+        });
         if clash && !names.contains(&new.name) {
             names.push(new.name.clone());
         }
     }
     names
+}
+
+/// The `{ ... }` blocks of a braced file, as the byte offsets of their braces.
+fn blocks_of(source: &str, language: Language) -> Vec<(usize, usize)> {
+    let mut open = Vec::new();
+    let mut blocks = Vec::new();
+    for token in tokenize(source, language) {
+        if token.kind != TokenKind::Punctuation {
+            continue;
+        }
+        match token.text(source) {
+            "{" => open.push(token.start),
+            "}" => {
+                if let Some(start) = open.pop() {
+                    blocks.push((start, token.start));
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// The opening brace of the innermost block around `offset`; `None` at the top level.
+fn innermost_block(blocks: &[(usize, usize)], offset: usize) -> Option<usize> {
+    blocks
+        .iter()
+        .filter(|(open, close)| *open < offset && offset < *close)
+        .map(|(open, _)| *open)
+        .max()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1311,8 +1705,8 @@ fn planned(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Value {
     });
     if let Some(object) = answer.as_object_mut() {
         if let Some(net) = affected {
-            object.insert("uncertainReferences".to_owned(), uncertain(net));
-            object.insert("unexplainedOccurrences".to_owned(), net.report());
+            object.insert("uncertainReferences".to_owned(), uncertain(anchor, net));
+            object.insert("unexplainedOccurrences".to_owned(), counted(net));
         }
         if !duplicates.is_empty() {
             object.insert(
@@ -1330,10 +1724,15 @@ fn planned(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Value {
     answer
 }
 
-fn uncertain(net: &NameNet) -> Value {
+/// The code occurrences a changed signature may break, those in files of the declaration's own
+/// language first: a `.yml` or `.md` that names a method cannot fail to compile.
+fn uncertain(anchor: &Anchor, net: &NameNet) -> Value {
+    let language = language_of(&anchor.file);
+    let mut found = net.unexplained.iter().collect::<Vec<_>>();
+    found.sort_by_key(|found| language_of(&found.file) != language);
     Value::Array(
-        net.unexplained
-            .iter()
+        found
+            .into_iter()
             .take(LISTED)
             .map(|found| {
                 json!({
@@ -1346,6 +1745,17 @@ fn uncertain(net: &NameNet) -> Value {
             })
             .collect(),
     )
+}
+
+/// The name net's report without its lists: `uncertainReferences` already lists the code
+/// occurrences, and a mention in a string or comment breaks no caller, so only the counts stay.
+fn counted(net: &NameNet) -> Value {
+    let mut report = net.report();
+    if let Some(object) = report.as_object_mut() {
+        object.remove("unexplainedCode");
+        object.remove("uncertainText");
+    }
+    report
 }
 
 fn plan_for(anchor: &Anchor, target: &Target) -> Option<Value> {
@@ -1373,7 +1783,7 @@ fn plan_for(anchor: &Anchor, target: &Target) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{edit_symbol, indented, past_trailing_comment};
+    use super::{edit_symbol, normalized, past_trailing_comment, unrecorded_rust_fn};
     use crate::test_support::fixture_state;
     use blazingly_json::{Value, json};
     use weavatrix_parse::Language;
@@ -1515,44 +1925,52 @@ mod tests {
     }
 
     #[test]
-    fn content_at_column_zero_takes_the_declaration_indentation() {
+    fn layout_comments_and_a_trailing_comma_are_not_a_signature_change() {
         let rust = Some(Language::Rust);
         assert_eq!(
-            indented("#[test]\nfn t() {\n    1;\n}\n\n", "    ", true, rust),
-            "    #[test]\n    fn t() {\n        1;\n    }\n\n"
+            normalized(
+                rust,
+                "pub fn f(\n    a: u32, // first\n    b: u32,\n) -> u32"
+            ),
+            normalized(rust, "pub fn f(a: u32, b: u32) -> u32")
         );
+        assert_ne!(
+            normalized(rust, "fn f(x: (u32,))"),
+            normalized(rust, "fn f(x: (u32))"),
+            "the comma of a one-element tuple is the tuple"
+        );
+        for (with_comma, without) in [
+            ("pub fn f() -> (u32,)", "pub fn f() -> (u32)"),
+            ("cell: *const (u32,)", "cell: *const (u32)"),
+            ("cell: &mut (u32,)", "cell: &mut (u32)"),
+            ("let (a,) = x;", "let (a) = x;"),
+            ("impl T for (u32,) {}", "impl T for (u32) {}"),
+            ("match x { _ => (1,) }", "match x { _ => (1) }"),
+        ] {
+            assert_ne!(
+                normalized(rust, with_comma),
+                normalized(rust, without),
+                "{with_comma} is a one-element tuple"
+            );
+        }
         assert_eq!(
-            indented("\n\nfn t() {}", "    ", false, rust),
-            "\n\n    fn t() {}"
+            normalized(rust, "f::<u8>(\n    a,\n)"),
+            normalized(rust, "f::<u8>(a)"),
+            "a turbofish call is still a call"
         );
+        let python = Some(Language::Python);
         assert_eq!(
-            indented("    fn t() {}\n", "    ", true, rust),
-            "    fn t() {}\n",
-            "content that is already indented is left alone"
+            normalized(python, "@cache(\n    maxsize=1,\n)"),
+            normalized(python, "@cache(maxsize=1)")
         );
-        assert_eq!(indented("fn t() {}\n", "", true, rust), "fn t() {}\n");
     }
 
     #[test]
-    fn a_line_inside_a_string_literal_keeps_its_column() {
-        assert_eq!(
-            indented(
-                "fn t() {\n    let s = \"a\nb\";\n    let r = r#\"c\nd\"#;\n}\n",
-                "    ",
-                true,
-                Some(Language::Rust)
-            ),
-            "    fn t() {\n        let s = \"a\nb\";\n        let r = r#\"c\nd\"#;\n    }\n"
-        );
-        assert_eq!(
-            indented(
-                "def f():\n    \"\"\"Doc.\nMore.\n\"\"\"\n",
-                "    ",
-                true,
-                Some(Language::Python)
-            ),
-            "    def f():\n        \"\"\"Doc.\nMore.\n\"\"\"\n"
-        );
+    fn an_unrecorded_const_fn_is_still_a_function() {
+        let source = "pub const fn const_fn() -> u32 { 20 }\npub const LIMIT: u32 = 4;\n";
+        assert!(unrecorded_rust_fn(source, "src/lib.rs", 0, "const_fn"));
+        assert!(!unrecorded_rust_fn(source, "src/lib.rs", 38, "LIMIT"));
+        assert!(!unrecorded_rust_fn(source, "src/lib.py", 0, "const_fn"));
     }
 
     #[test]
