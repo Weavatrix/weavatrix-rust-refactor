@@ -761,9 +761,11 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
         "warnings": ["OCCURRENCE_COUNTED_WITHIN_FILE"],
         "next": "apply with apply_edit_plan (preview -> confirm). A removed binding has no code \
                  occurrence in its scope, in a path through it or in the child modules that \
-                 can reach it, and each rewritten statement was read back; macro expansions \
-                 defined in other files are not seen, so build or test after applying. Sorting \
-                 is left to the formatter.",
+                 can reach it, and each rewritten statement was read back. A Rust import that \
+                 a `macro_rules!` macro of this repository, invoked in its scope, may expand \
+                 to is kept (see uncertain); procedural macros and macros from outside the \
+                 repository are not seen, so build or test after applying. Sorting is left to \
+                 the formatter.",
     })
 }
 

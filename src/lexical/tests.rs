@@ -437,6 +437,300 @@ fn the_repository_scan_reads_every_indexed_file_and_names_the_unreadable() {
     crate::test_support::remove_fixture_path(&root);
 }
 
+/// Fails unless [`code_only`], [`super::Classified`] and [`super::context_ranges`] tell every
+/// occurrence of `name` the same story [`occurrences`] tells.
+fn agrees(path: &str, source: &str, name: &str) {
+    let found = occurrences(path, source, name);
+    let classified = super::Classified::new(path, source);
+    assert_eq!(classified.occurrences(name), found, "{path}: Classified");
+    let code = super::code_only(path, source);
+    let ranges = super::context_ranges(path, source);
+    for occurrence in &found {
+        let kept = &code[occurrence.start..occurrence.end] == name;
+        assert_eq!(
+            kept,
+            occurrence.context.is_code(),
+            "{path}: code_only at line {} ({:?})",
+            occurrence.line,
+            occurrence.context
+        );
+        let listed = ranges
+            .iter()
+            .find(|(start, end, _)| *start <= occurrence.start && occurrence.start < *end)
+            .map_or(Code, |range| range.2);
+        assert_eq!(
+            listed, occurrence.context,
+            "{path}: context_ranges at line {}",
+            occurrence.line
+        );
+    }
+}
+
+#[test]
+fn jsx_text_is_text_and_its_expression_containers_are_code() {
+    let source = "export const A = () => <p>see http://widget.example {widget()}</p>\n\
+export const B = () => <p>a // b {widget()} it's</p>\n\
+export const C = () => <p>/* {widget()} */</p>\n\
+export const D = () => <a href=\"http://widget.example\" title='widget'>{/* widget */ widget()}</a>\n\
+export const E = () => <p>copies src/* into dist</p>\n\
+const after = widget()\n\
+export const F = () => <p>\n  see https://example.com and {widget()}\n</p>\n\
+export const G = () => <p>{`t ${widget()}`} \"quote {cond && <b>widget {widget()}</b>}</p>\n";
+    for path in ["v.jsx", "v.tsx", "v.js"] {
+        assert_eq!(
+            seen(path, source, "widget"),
+            vec![
+                (1, StringText),
+                (1, Code),
+                (2, Code),
+                (3, Code),
+                (4, StringText),
+                (4, StringText),
+                (4, Comment),
+                (4, Code),
+                (6, Code),
+                (8, Code),
+                (10, Interpolation),
+                (10, StringText),
+                (10, Code),
+            ],
+            "{path}"
+        );
+        agrees(path, source, "widget");
+    }
+}
+
+#[test]
+fn an_unclosed_block_comment_in_jsx_text_hides_nothing() {
+    let source = "export function widget() { return 1 }\n\
+export const A = () => <p>copies src/* into dist</p>\n\
+export const B = () => widget()\n\
+export function C() {\n  return widget() + 1\n}\n\
+const a = widget() // widget\n";
+    for path in ["v.jsx", "v.tsx", "v.js"] {
+        assert_eq!(
+            seen(path, source, "widget"),
+            vec![(1, Code), (3, Code), (5, Code), (7, Code), (7, Comment)],
+            "{path}"
+        );
+        agrees(path, source, "widget");
+        assert!(
+            super::code_only(path, source).contains("return widget() + 1"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn jsx_tag_names_are_code_and_text_between_tags_is_not() {
+    let source = "import Widget from './w'\n\
+const a = <Widget.Item key=\"Widget\" {...rest}>Widget</Widget.Item>\n\
+const b = <><Widget /> Widget's</>\n\
+const c = <Select<Widget> value={Widget} />\n";
+    for path in ["v.jsx", "v.tsx"] {
+        assert_eq!(
+            seen(path, source, "Widget"),
+            vec![
+                (1, Code),
+                (2, Code),
+                (2, StringText),
+                (2, StringText),
+                (2, Code),
+                (3, Code),
+                (3, StringText),
+                (4, Code),
+                (4, Code),
+            ],
+            "{path}"
+        );
+        agrees(path, source, "Widget");
+    }
+}
+
+#[test]
+fn type_syntax_that_looks_like_a_tag_stays_code() {
+    // A generic arrow in a .tsx file, a generic function type, generic calls and a comparison
+    // are no JSX: the comments after them stay comments and the code stays code.
+    let tsx = "const id = <T,>(x: T) => x; // widget\n\
+const id2 = <T extends object>(x: T) => x; // widget\n\
+type F = <T>(x: T) => T; // widget\n\
+function g<T>(x: T): Array<T> { return [x] } // widget\n\
+const n = a < widget ? 1 : 2; // widget\n\
+const m = useState<string>(widget); // widget\n";
+    assert_eq!(
+        seen("v.tsx", tsx, "widget"),
+        vec![
+            (1, Comment),
+            (2, Comment),
+            (3, Comment),
+            (4, Comment),
+            (5, Code),
+            (5, Comment),
+            (6, Code),
+            (6, Comment),
+        ]
+    );
+    agrees("v.tsx", tsx, "widget");
+    // A .ts file has no JSX at all: `<Widget>value` is a type assertion.
+    let ts =
+        "const v = <Widget>widget; // widget\nconst w = <Widget>(widget as Widget); // 'widget\n";
+    assert_eq!(
+        seen("v.ts", ts, "widget"),
+        vec![(1, Code), (1, Comment), (2, Code), (2, Comment)]
+    );
+    agrees("v.ts", ts, "widget");
+}
+
+#[test]
+fn jsx_that_cannot_be_read_is_code_never_trivia() {
+    // No closing tag: where the text ends is unknown, so nothing after the tag is called a
+    // comment or a string.
+    let source = "export const A = () => <p>a // b {widget()}\nconst B = widget() // widget\n";
+    for path in ["v.jsx", "v.tsx", "v.js"] {
+        assert_eq!(
+            seen(path, source, "widget"),
+            vec![(1, Code), (2, Code), (2, Code)],
+            "{path}"
+        );
+        agrees(path, source, "widget");
+    }
+}
+
+#[test]
+fn a_react_component_reads_markup_containers_and_comments_apart() {
+    let source = "import React, { useState } from 'react';\n\
+// widget comment\n\
+export default function App({ items }) {\n\
+  const [open, setOpen] = useState(false);\n\
+  return (\n\
+    <div className=\"app\" onClick={() => setOpen(!open)}>\n\
+      {/* widget here */}\n\
+      {items.map((item) => (\n\
+        <Item key={item.id} {...item} label={`#${widget}`} />\n\
+      ))}\n\
+      <p>Don't forget: a // b, see https://x.io/*</p>\n\
+      {open && <Modal title='x' onClose={() => setOpen(false)}>widget text</Modal>}\n\
+      <input disabled value={widget} />\n\
+      <svg:rect xlink:href=\"#widget\" />\n\
+      <>\n\
+        <Foo.Bar aria-label=\"widget\" /* widget */ data-x={widget} />\n\
+      </>\n\
+    </div>\n\
+  );\n\
+}\n\
+const after = widget; // widget\n";
+    for path in ["v.jsx", "v.js", "v.tsx"] {
+        assert_eq!(
+            seen(path, source, "widget"),
+            vec![
+                (2, Comment),
+                (7, Comment),
+                (9, Interpolation),
+                (12, StringText),
+                (13, Code),
+                (14, StringText),
+                (16, StringText),
+                (16, Comment),
+                (16, Code),
+                (21, Code),
+                (21, Comment),
+            ],
+            "{path}"
+        );
+        agrees(path, source, "widget");
+        assert_eq!(super::reading(path, source).unread_from, None, "{path}");
+    }
+}
+
+#[test]
+fn typescript_function_types_and_generic_components_in_tsx_stay_code() {
+    let source = "interface Props<T> { render: <U>(x: U) => T; widget: number }\n\
+interface Call { <T>(x: T): T } // widget\n\
+export function List<T,>({ items }: { items: T[] }) {\n\
+  return <ul>{items.map((x, i) => <li key={i}>{String(x)} widget</li>)}</ul>;\n\
+}\n\
+const ref = useRef<HTMLDivElement>(null); // widget\n\
+const n = 1 < 2 ? widget : 0;\n\
+const el = <Select<Widget> value={widget} />; // widget\n";
+    assert_eq!(
+        seen("v.tsx", source, "widget"),
+        vec![
+            (1, Code),
+            (2, Comment),
+            (4, StringText),
+            (6, Comment),
+            (7, Code),
+            (8, Code),
+            (8, Comment),
+        ]
+    );
+    agrees("v.tsx", source, "widget");
+    assert_eq!(super::reading("v.tsx", source).unread_from, None);
+}
+
+#[test]
+fn markup_nested_past_the_bound_is_code_and_never_overflows() {
+    let depth = 400;
+    let mut source = String::from("const v = ");
+    source.push_str(&"<a>".repeat(depth));
+    source.push_str("x // widget {widget}");
+    source.push_str(&"</a>".repeat(depth));
+    source.push_str(";\nconst w = widget; // widget\n");
+    let reading = super::reading("v.jsx", &source);
+    assert_eq!(reading.unread_from, source.find('<'));
+    assert!(
+        seen("v.jsx", &source, "widget")
+            .iter()
+            .all(|(_, context)| *context == Code),
+        "nothing after unread markup is trivia"
+    );
+    agrees("v.jsx", &source, "widget");
+}
+
+#[test]
+fn many_type_signatures_in_tsx_stay_bounded_and_safe() {
+    // Each `<T>(x: T) => T` is tried as an element first. The tries are bounded: what the
+    // budget leaves unread is code, never a comment the scan may skip.
+    let line = "type F = <T>(x: T) => T; // widget\n";
+    let source = line.repeat(2_000);
+    let started = std::time::Instant::now();
+    let found = seen("v.tsx", &source, "widget");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(found.len(), 2_000);
+    let reading = super::reading("v.tsx", &source);
+    let unread = reading.unread_from.unwrap_or(source.len());
+    for occurrence in occurrences("v.tsx", &source, "widget") {
+        let expected = if occurrence.start < unread {
+            Comment
+        } else {
+            Code
+        };
+        assert_eq!(occurrence.context, expected, "line {}", occurrence.line);
+    }
+    assert!(
+        unread > source.len() / 50,
+        "the first signatures read as type syntax"
+    );
+}
+
+#[test]
+fn a_typescript_file_reads_no_markup() {
+    let source = "const v = <Widget>value; // widget\nconst s = '<p>widget</p>';\n";
+    assert_eq!(
+        seen("v.ts", source, "widget"),
+        vec![(1, Comment), (2, StringText)]
+    );
+    assert_eq!(
+        super::reading("v.ts", source),
+        super::reading("v.mts", source)
+    );
+    assert!(super::reading("v.ts", source).markup.is_empty());
+}
+
 #[test]
 fn a_file_classified_once_answers_as_occurrences_does() {
     let cases = [
@@ -457,6 +751,11 @@ fn a_file_classified_once_answers_as_occurrences_does() {
         ),
         ("src/A.kt", "import a.b.C\nval s = \"$C\"\n", "C"),
         ("notes.md", "Call `gamma` first.\n", "gamma"),
+        (
+            "src/v.tsx",
+            "import { Card } from './c';\nconst v = <p>Card's // {Card}</p>;\n",
+            "Card",
+        ),
     ];
     for (path, source, name) in cases {
         let classified = super::Classified::new(path, source);

@@ -231,9 +231,10 @@ const MAYBE_CAPTURE: &str = "the match is a `{name}` field of a Rust string hand
                              attribute that may or may not format it; include_trivia=true lists \
                              it for an explicit choice";
 const UNLEXED: &str = "where strings and comments are is unproven here: the Rust file does not \
-                       lex (an unbalanced delimiter?), or the script holds more stray quotes than \
-                       one scan re-reads; include_trivia=true lists every match for an explicit \
-                       choice";
+                       lex (an unbalanced delimiter?), the script holds JSX before this match \
+                       that the scan cannot read with certainty, or it holds more stray quotes \
+                       than one scan re-reads; include_trivia=true lists every match for an \
+                       explicit choice";
 
 fn scan_file(found: &mut Found, request: &Request, file: &str, source: &str) {
     let classifier = Classifier::new(file, source);

@@ -31,6 +31,12 @@
 //! * Rust is lexed with `proc_macro2` (the tokenizer mis-scans `b"\""` and `br#"..."#`); when
 //!   that lexer refuses the file — an unbalanced delimiter, say — the tokenizer is the fallback.
 //!   The lexing runs on a short-lived thread so its thread-local source map never outlives it.
+//! * JSX in `.jsx`, `.tsx` and JavaScript files is read by JSX's rules (the `jsx` reader): text
+//!   children and quoted attribute values are `StringText` (a `//`, `/*` or quote in them opens
+//!   nothing), tag and attribute names and `{...}` expression containers are `Code`, and
+//!   comments exist only inside containers. JSX the reader cannot read with certainty is `Code`
+//!   from its `<` to the end of the file — reported by [`reading`] as `unread_from` — never a
+//!   comment or string.
 //! * Markdown, reStructuredText and `AsciiDoc` are documentation: every occurrence is a
 //!   `Comment`.
 //! * An extension the tokenizer does not know uses the shared trivia scanner: quoted text is
@@ -152,17 +158,12 @@ pub fn repository_occurrences(
 /// Offsets and line numbers are unchanged, so a hit maps straight back to the source.
 #[must_use]
 pub fn code_only(path: &str, source: &str) -> String {
-    let regions = if matches!(language_of(path), Some(Language::Rust)) {
-        on_fresh_thread(|| regions_for(path, source, true))
-            .unwrap_or_else(|| regions_for(path, source, false))
-    } else {
-        regions_for(path, source, false)
-    };
+    let regions = classify(path, source);
     let mut out = String::with_capacity(source.len());
     for (offset, character) in source.char_indices() {
         let blank = matches!(
             region_at(&regions, offset),
-            Some(Kind::Text | Kind::Comment)
+            Some(Kind::Text | Kind::Markup | Kind::Comment)
         );
         if blank && character != '\n' && character != '\r' {
             out.extend(std::iter::repeat_n(' ', character.len_utf8()));
@@ -184,14 +185,40 @@ pub fn code_only(path: &str, source: &str) -> String {
 /// Rust tokens is code, not comment: only the comment text itself is reported.
 #[must_use]
 pub fn context_ranges(path: &str, source: &str) -> Vec<(usize, usize, Context)> {
+    reading(path, source).ranges
+}
+
+/// [`context_ranges`], and what the lexer could not settle in them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// Exactly what [`context_ranges`] returns.
+    pub ranges: Vec<(usize, usize, Context)>,
+    /// The `StringText` ranges that are JSX text or a JSX attribute value, sorted: text by
+    /// JSX's rules, which a quote may open without closing and a line end does not end.
+    pub markup: Vec<(usize, usize)>,
+    /// Where JSX begins that the lexer could not read with certainty. From here to the end of
+    /// the file nothing is reported as a string or comment: every byte is code, and a caller
+    /// that would skip trivia has to treat what it finds here as unproven.
+    pub unread_from: Option<usize>,
+}
+
+impl Reading {
+    /// Whether `start..end` is one of the [`Reading::markup`] ranges.
+    #[must_use]
+    pub fn is_markup(&self, start: usize, end: usize) -> bool {
+        self.markup.binary_search(&(start, end)).is_ok()
+    }
+}
+
+/// The ranges [`context_ranges`] reports, with the JSX text among them and the offset from
+/// which the file could not be read with certainty.
+#[must_use]
+pub fn reading(path: &str, source: &str) -> Reading {
     let rust = matches!(language_of(path), Some(Language::Rust));
-    let regions = if rust {
-        on_fresh_thread(|| regions_for(path, source, true))
-            .unwrap_or_else(|| regions_for(path, source, false))
-    } else {
-        regions_for(path, source, false)
-    };
+    let regions = classify(path, source);
     let mut out = Vec::with_capacity(regions.len());
+    let mut markup = Vec::new();
+    let mut unread_from = None;
     for (index, region) in regions.iter().enumerate() {
         let context = match region.kind {
             Kind::Comment if rust => {
@@ -204,6 +231,14 @@ pub fn context_ranges(path: &str, source: &str) -> Vec<(usize, usize, Context)> 
             }
             Kind::Comment => Context::Comment,
             Kind::Text => Context::StringText,
+            Kind::Markup => {
+                markup.push((region.start, region.end));
+                Context::StringText
+            }
+            Kind::Unread => {
+                unread_from = Some(region.start);
+                continue;
+            }
             Kind::Interpolation => Context::Interpolation,
             // A prefix glued to the literal after it is part of that literal; the `r#` of a raw
             // identifier is code.
@@ -218,7 +253,34 @@ pub fn context_ranges(path: &str, source: &str) -> Vec<(usize, usize, Context)> 
         };
         out.push((region.start, region.end, context));
     }
-    out
+    Reading {
+        ranges: out,
+        markup,
+        unread_from,
+    }
+}
+
+/// The regions of `source` as the language of `path`; Rust through `proc_macro2` on a thread of
+/// its own, the tokenizer when that lexer refuses the file.
+fn classify(path: &str, source: &str) -> Vec<Region> {
+    if matches!(language_of(path), Some(Language::Rust)) {
+        on_fresh_thread(|| regions_for(path, source, true))
+            .unwrap_or_else(|| regions_for(path, source, false))
+    } else {
+        regions_for(path, source, false)
+    }
+}
+
+/// What an occurrence starting in a region of `kind` (or in none) is; `None` when it is no
+/// occurrence at all.
+fn context_of(kind: Option<Kind>) -> Option<Context> {
+    match kind {
+        Some(Kind::Skip) => None,
+        Some(Kind::Text | Kind::Markup) => Some(Context::StringText),
+        Some(Kind::Interpolation) => Some(Context::Interpolation),
+        Some(Kind::Comment) => Some(Context::Comment),
+        Some(Kind::Unread) | None => Some(Context::Code),
+    }
 }
 
 /// The comments inside a stretch between two Rust tokens, which holds only whitespace and
@@ -287,16 +349,10 @@ impl Classified {
     /// Classifies `source` as the language of `path`, as [`occurrences`] would.
     #[must_use]
     pub fn new(path: &str, source: &str) -> Self {
-        let regions = if matches!(language_of(path), Some(Language::Rust)) {
-            on_fresh_thread(|| regions_for(path, source, true))
-                .unwrap_or_else(|| regions_for(path, source, false))
-        } else {
-            regions_for(path, source, false)
-        };
         Self {
             source: source.to_owned(),
             extra: identifier_extra(path),
-            regions,
+            regions: classify(path, source),
             lines: line_starts(source),
         }
     }
@@ -317,18 +373,11 @@ impl Classified {
         word_matches(&self.source, name, self.extra)
             .into_iter()
             .filter_map(|(start, end)| {
-                let context = match region_at(&self.regions, start) {
-                    Some(Kind::Skip) => return None,
-                    Some(Kind::Text) => Context::StringText,
-                    Some(Kind::Interpolation) => Context::Interpolation,
-                    Some(Kind::Comment) => Context::Comment,
-                    None => Context::Code,
-                };
                 Some(Occurrence {
                     start,
                     end,
                     line: line_of(&self.lines, start),
-                    context,
+                    context: context_of(region_at(&self.regions, start))?,
                 })
             })
             .collect()
@@ -407,10 +456,14 @@ fn identifier_extra(path: &str) -> &'static [char] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Text,
+    /// JSX text or a JSX attribute value: string text by JSX's rules.
+    Markup,
     Interpolation,
     Comment,
     /// Not an occurrence at all: a string prefix like `f` or `b`.
     Skip,
+    /// JSX that could not be read with certainty, to the end of the file: code.
+    Unread,
 }
 
 /// A stretch of source that is not plain code. Regions are disjoint and sorted.
@@ -434,18 +487,11 @@ fn scan(path: &str, source: &str, name: &str, rust_lexer: bool) -> Vec<Occurrenc
     spans
         .into_iter()
         .filter_map(|(start, end)| {
-            let context = match region_at(&regions, start) {
-                Some(Kind::Skip) => return None,
-                Some(Kind::Text) => Context::StringText,
-                Some(Kind::Interpolation) => Context::Interpolation,
-                Some(Kind::Comment) => Context::Comment,
-                None => Context::Code,
-            };
             Some(Occurrence {
                 start,
                 end,
                 line: line_of(&lines, start),
-                context,
+                context: context_of(region_at(&regions, start))?,
             })
         })
         .collect()
@@ -497,6 +543,11 @@ fn regions_for(path: &str, source: &str, rust_lexer: bool) -> Vec<Region> {
         }
         Some(Language::Rust) if rust_lexer => rust_regions(source)
             .unwrap_or_else(|| token_regions(source, 0, source.len(), Language::Rust)),
+        Some(language @ (Language::JavaScript | Language::TypeScript))
+            if jsx::allowed(extension(path).unwrap_or_default()) =>
+        {
+            jsx::regions(source, language)
+        }
         Some(language) => token_regions(source, 0, source.len(), language),
         None => trivia_regions(source, extension(path).unwrap_or_default()),
     }
@@ -1460,6 +1511,8 @@ fn trivia_fields(
     }
     fields
 }
+
+mod jsx;
 
 #[cfg(test)]
 mod tests;

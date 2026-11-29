@@ -24,6 +24,10 @@
 //! `#[validate(custom(function = "check"))]`, `"hex::encode"` — is resolved by a macro through
 //! this import without the name occurring as code; such a binding is reported, not removed.
 //!
+//! A `macro_rules!` macro defined in another file resolves the item names its expansion spells
+//! unqualified where it is invoked, so a binding that such a macro, invoked in the binding's
+//! scope, may expand to is reported with the macro and its file, not removed ([`macros`]).
+//!
 //! A removed group member takes its comma; a group left with one member loses its braces when
 //! no comment would go with them; an item left empty is removed with its attributes and doc
 //! comments, so a `#[cfg(...)]` never slides onto the next item. Each rewritten item is parsed
@@ -36,7 +40,7 @@ use super::organize_imports::{
     skipped_entry, splice, uncertain_entry,
 };
 use crate::lexical::{Classified, Context, Occurrence, code_only, on_fresh_thread};
-use blazingly_json::Value;
+use blazingly_json::{Value, json};
 use std::collections::BTreeSet;
 use std::str::FromStr;
 use syn::spanned::Spanned;
@@ -69,6 +73,8 @@ const RUST_NOT_REREAD: &str = "the rewritten use item did not parse back with ex
      surviving bindings, so it was left in place";
 const RUST_FILE_UNPARSED: &str = "the file would not parse as Rust after this rewrite, so it was \
      left in place";
+
+mod macros;
 
 /// One binding: `name`, `name as alias`, `self` or `self as alias`.
 struct Leaf {
@@ -525,6 +531,24 @@ struct Judge<'a> {
     macro_rules: bool,
     include: bool,
     children: Option<Children>,
+    /// The file's macro invocations and the repository's `macro_rules!` macros, read when a
+    /// binding would first be removed.
+    macros: Option<Expanders>,
+}
+
+/// What a binding that would be removed is checked against: the macros this file invokes, and
+/// what the repository's own `macro_rules!` macros can expand to.
+struct Expanders {
+    invocations: Vec<(usize, String)>,
+    /// `None` when the file invokes no macro, so nothing was read.
+    table: Option<macros::Macros>,
+}
+
+/// A binding kept because a macro invoked in its scope may expand to its name.
+struct MacroHold {
+    reason: String,
+    definition: String,
+    file: String,
 }
 
 impl<'a> Judge<'a> {
@@ -552,6 +576,7 @@ impl<'a> Judge<'a> {
             macro_rules,
             include,
             children: None,
+            macros: None,
         }
     }
 
@@ -594,6 +619,12 @@ impl<'a> Judge<'a> {
                         .uncertain
                         .push(uncertain_entry(&leaf.local, reason, line));
                 }
+                Verdict::Expands(hold) => {
+                    let mut entry = uncertain_entry(&leaf.local, &hold.reason, line);
+                    entry["macro"] = json!(hold.definition);
+                    entry["macroFile"] = json!(hold.file);
+                    outcome.uncertain.push(entry);
+                }
                 Verdict::Remove => removed.push(leaf.start),
             }
         }
@@ -621,7 +652,56 @@ impl<'a> Judge<'a> {
         } else {
             self.child_hold(item, name)
         };
-        hold.map_or(Verdict::Remove, Verdict::Hold)
+        if let Some(reason) = hold {
+            return Verdict::Hold(reason);
+        }
+        self.expansion(item, name)
+            .map_or(Verdict::Remove, Verdict::Expands)
+    }
+
+    /// A hold when a macro invoked in the item's scope is, or may be, a `macro_rules!` macro of
+    /// this repository whose expansion spells `name` unqualified.
+    fn expansion(&mut self, item: &UseItem, name: &str) -> Option<MacroHold> {
+        let (state, path, source) = (self.state, self.path, self.source);
+        let expanders = self.macros.get_or_insert_with(|| {
+            let invocations = macros::invocations(path, source);
+            let table = (!invocations.is_empty()).then(|| macros::Macros::read(state, path));
+            Expanders { invocations, table }
+        });
+        let table = expanders.table.as_ref()?;
+        let in_scope = expanders
+            .invocations
+            .iter()
+            .filter(|(at, _)| {
+                item.scope.0 <= *at && *at < item.scope.1 && !(item.start <= *at && *at < item.end)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let found = table.expanding(&in_scope, name)?;
+        let (invoked, definition, file) = (
+            &found.invoked,
+            &found.definition.name,
+            &found.definition.file,
+        );
+        let reason = if found.unresolved {
+            format!(
+                "this scope invokes `{invoked}!`, which the scan cannot resolve to a definition, \
+                 and the `macro_rules!` macro `{definition}` ({file}) expands to `{name}` \
+                 unqualified; if `{invoked}!` is that macro under another name, its expansion \
+                 resolves `{name}` through this import, so the import is kept"
+            )
+        } else {
+            format!(
+                "this scope invokes `{invoked}!`, and the `macro_rules!` macro `{definition}` \
+                 ({file}) expands to `{name}` unqualified; a macro's expansion resolves item \
+                 names where it is invoked, so this import may be what it uses and is kept"
+            )
+        };
+        Some(MacroHold {
+            reason,
+            definition: definition.clone(),
+            file: file.clone(),
+        })
     }
 
     /// Whether `name` is used inside the item's scope, and whether anywhere else in the file.
@@ -710,6 +790,7 @@ impl<'a> Judge<'a> {
 enum Verdict {
     Used,
     Hold(&'static str),
+    Expands(MacroHold),
     Remove,
 }
 
