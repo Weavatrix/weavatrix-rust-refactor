@@ -1033,8 +1033,8 @@ fn apply_retained_evicting(
     }
 }
 
-/// Discards the oldest retained undo that the journal can date. A receipt the journal does not
-/// name has no known age, so it is never chosen.
+/// Discards a spent receipt, else the oldest retained undo whose age is proven (by the content
+/// ledgers or the apply-order file). A receipt of unknown age is never chosen.
 fn evict_oldest_undo(root: &Path, tree: &Worktree) -> bool {
     let Ok(receipts) = tree.undo_receipts() else {
         return false;
@@ -1043,7 +1043,11 @@ fn evict_oldest_undo(root: &Path, tree: &Worktree) -> bool {
         .iter()
         .map(|receipt| receipt.id().to_string())
         .collect::<Vec<_>>();
-    let Some(oldest) = super::journal::oldest_undo(root, &ids) else {
+    let Some(oldest) = super::journal::apply_order(root, &ids)
+        .evictable()
+        .into_iter()
+        .next()
+    else {
         return false;
     };
     let Some(receipt) = receipts

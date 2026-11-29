@@ -79,21 +79,75 @@ fn retained(root: &Path, tree: &Worktree) -> Result<(Vec<UndoReceipt>, Option<Va
 }
 
 /// Rolls back the newest retained apply.
+///
+/// The order comes from the content ledgers' sequence numbers when every retained apply has
+/// one, else from `refactor-journal.json`. A lost or damaged journal is written again from the
+/// ledgers; when the order still cannot be proven the answer says so — how many applies are
+/// retained, and why none is chosen — instead of claiming there is nothing to roll back.
 fn roll_back_latest(root: &Path, tree: &Worktree, receipts: &[UndoReceipt]) -> Value {
     let ids = receipts
         .iter()
         .map(|receipt| receipt.id().as_str().to_owned())
         .collect::<Vec<_>>();
-    let Some(receipt) = super::journal::latest_undo(root, &ids).and_then(|latest| {
+    super::journal::drop_stale_ledgers(root, &ids);
+    let order = super::journal::apply_order(root, &ids);
+    let rebuilt = super::journal::rebuild(root, &order);
+    let Some(receipt) = order.latest().and_then(|latest| {
         receipts
             .iter()
             .find(|receipt| receipt.id().as_str() == latest)
     }) else {
+        return unprovable(&order);
+    };
+    let mut answer = roll_back(root, tree, receipt);
+    if rebuilt {
+        super::apply::push_warning(
+            &mut answer,
+            &format!(
+                "APPLY_ORDER_REBUILT: .weavatrix/refactor-journal.json was {}; the order of the \
+                 {} retained apply(es) was taken from their content ledgers and the file written \
+                 again",
+                order.journal.describe(),
+                order.ordered.len()
+            ),
+        );
+    }
+    answer
+}
+
+/// The answer when no retained apply can be chosen: `NO_CHANGE` when none is retained (or every
+/// one was already undone), otherwise `ROLLBACK_INCOMPLETE` saying exactly why.
+fn unprovable(order: &super::journal::ApplyOrder) -> Value {
+    let live = order.ordered.len() + order.unordered.len();
+    if live == 0 {
         return json!({
             "status": "NO_CHANGE",
             "reason": "no retained apply exists for this repository; there is nothing to roll back",
         });
-    };
+    }
+    json!({
+        "status": "ROLLBACK_INCOMPLETE",
+        "reason": format!(
+            "{live} retained applies exist, but which is newest cannot be proven: the apply-order \
+             file .weavatrix/refactor-journal.json is {}, and {} of them have no content ledger \
+             to date them (an older version made them). None was rolled back: rolling back the \
+             wrong one would undo an older change underneath a newer one. Their changes are \
+             still applied.",
+            if order.journal == super::journal::JournalState::Present {
+                "present but records none of them"
+            } else {
+                order.journal.describe()
+            },
+            order.unordered.len()
+        ),
+        "retainedApplies": live,
+        "undated": order.unordered,
+        "dated": order.ordered,
+    })
+}
+
+/// Rolls back one retained apply.
+fn roll_back(root: &Path, tree: &Worktree, receipt: &UndoReceipt) -> Value {
     match tree.rollback_undo(receipt.id()) {
         Ok(report) => rolled_back(root, &report),
         // A conflict is decided before anything changes; a refusal raised mid-restore (a path

@@ -216,15 +216,49 @@ fn strings(value: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether the apply-order file could be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalState {
+    Present,
+    Missing,
+    Corrupt,
+}
+
+impl JournalState {
+    /// The state in words, for an answer.
+    pub(super) const fn describe(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Missing => "missing",
+            Self::Corrupt => "unreadable",
+        }
+    }
+}
+
 fn load(root: &Path) -> Journal {
-    let Ok(text) = std::fs::read_to_string(journal_path(root)) else {
-        return Journal::empty();
+    load_state(root).0
+}
+
+fn load_state(root: &Path) -> (Journal, JournalState) {
+    let text = match std::fs::read_to_string(journal_path(root)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Journal::empty(), JournalState::Missing);
+        }
+        Err(_) => return (Journal::empty(), JournalState::Corrupt),
     };
     let Ok(value) = blazingly_json::from_str::<Value>(&text) else {
-        return Journal::empty();
+        return (Journal::empty(), JournalState::Corrupt);
     };
-    let undos = strings(&value, "undos");
-    let spent = strings(&value, "spent");
+    if !value.get("undos").is_some_and(Value::is_array) {
+        return (Journal::empty(), JournalState::Corrupt);
+    }
+    (parse(&value), JournalState::Present)
+}
+
+fn parse(value: &Value) -> Journal {
+    let undos = strings(value, "undos");
+    let spent = strings(value, "spent");
     let next = value.get("next").and_then(Value::as_u64).unwrap_or(0);
     let mut dirs = BTreeMap::new();
     if let Some(object) = value.get("dirs").and_then(Value::as_object) {
@@ -331,42 +365,119 @@ pub(super) fn mark_spent(root: &Path, undo_id: &str) {
     store(root, &journal);
 }
 
-/// The newest recorded apply that is still retained.
-///
-/// A journal that does not name any current receipt falls back to that receipt only when it is
-/// the only one. Several unrecorded receipts have no trustworthy order, so the caller reports
-/// that there is nothing it can roll back safely. A spent receipt is never chosen.
-pub(super) fn latest_undo(root: &Path, receipt_ids: &[String]) -> Option<String> {
-    let journal = load(root);
-    let live = receipt_ids
-        .iter()
-        .filter(|id| !journal.spent.contains(id))
-        .collect::<Vec<_>>();
-    if let Some(id) = journal
-        .undos
-        .iter()
-        .rev()
-        .find(|id| live.iter().any(|receipt| receipt == id))
-    {
-        return Some(id.clone());
-    }
-    if live.len() == 1 {
-        return live.first().map(|id| (*id).clone());
-    }
-    None
+/// The age order of the retained applies, as far as it can be proven.
+#[derive(Debug)]
+pub(super) struct ApplyOrder {
+    /// Retained receipts whose changes were already undone by content.
+    pub(super) spent: Vec<String>,
+    /// Retained applies whose place is proven, oldest first.
+    pub(super) ordered: Vec<String>,
+    /// Retained applies whose place is not: no content ledger dates them and the apply-order
+    /// file does not name them.
+    pub(super) unordered: Vec<String>,
+    /// Whether the apply-order file could be read.
+    pub(super) journal: JournalState,
 }
 
-/// The receipt to evict when the undo store is full: a spent one first, else the oldest
-/// recorded apply that is still retained. A receipt the journal does not name has no known age,
-/// so it is never chosen.
-pub(super) fn oldest_undo(root: &Path, receipt_ids: &[String]) -> Option<String> {
-    let journal = load(root);
-    journal
-        .spent
+impl ApplyOrder {
+    /// The apply to roll back: the newest whose place is proven. An apply of unknown age could
+    /// be newer than all of them, so none is chosen while one exists — unless the apply-order
+    /// file is readable, in which case the newest it records is (an apply it does not record
+    /// was made before it was kept).
+    pub(super) fn latest(&self) -> Option<&String> {
+        if self.unordered.is_empty() || self.journal == JournalState::Present {
+            self.ordered.last()
+        } else {
+            None
+        }
+    }
+
+    /// The receipts that may be evicted, first to last: spent ones, then the oldest proven.
+    pub(super) fn evictable(&self) -> Vec<String> {
+        let mut evictable = self.spent.clone();
+        if self.unordered.is_empty() || self.journal == JournalState::Present {
+            evictable.extend(self.ordered.iter().cloned());
+        }
+        evictable
+    }
+}
+
+/// Orders the retained receipts `receipt_ids`.
+///
+/// The content ledgers' sequence numbers decide when every retained apply has one; they survive
+/// a lost or damaged `refactor-journal.json`. Otherwise the journal's order decides for the
+/// applies it records. A single retained apply is its own order. Spent receipts take no place.
+pub(super) fn apply_order(root: &Path, receipt_ids: &[String]) -> ApplyOrder {
+    let (journal, state) = load_state(root);
+    let sequences = ledgers(root)
+        .into_iter()
+        .filter_map(|(id, manifest)| Some((id, manifest.get("sequence")?.as_u64()?)))
+        .collect::<BTreeMap<_, _>>();
+    let (spent, live): (Vec<String>, Vec<String>) = receipt_ids
         .iter()
-        .chain(journal.undos.iter())
-        .find(|id| receipt_ids.iter().any(|receipt| receipt == *id))
         .cloned()
+        .partition(|id| journal.spent.contains(id));
+    let (ordered, unordered) = if live.len() <= 1 {
+        (live, Vec::new())
+    } else if live.iter().all(|id| sequences.contains_key(id)) {
+        let mut ordered = live;
+        ordered.sort_by_key(|id| sequences.get(id).copied().unwrap_or(0));
+        (ordered, Vec::new())
+    } else if state == JournalState::Present {
+        let ordered = journal
+            .undos
+            .iter()
+            .filter(|id| live.contains(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let unordered = live
+            .into_iter()
+            .filter(|id| !ordered.contains(id))
+            .collect();
+        (ordered, unordered)
+    } else {
+        let (mut dated, undated): (Vec<String>, Vec<String>) =
+            live.into_iter().partition(|id| sequences.contains_key(id));
+        dated.sort_by_key(|id| sequences.get(id).copied().unwrap_or(0));
+        (dated, undated)
+    };
+    ApplyOrder {
+        spent,
+        ordered,
+        unordered,
+        journal: state,
+    }
+}
+
+/// Writes `refactor-journal.json` again from a proven order when it was lost or damaged: the
+/// order, and the directories each apply's ledger says it created. Returns whether it did.
+pub(super) fn rebuild(root: &Path, order: &ApplyOrder) -> bool {
+    if order.journal == JournalState::Present || !order.unordered.is_empty() {
+        return false;
+    }
+    let mut journal = Journal::empty();
+    journal.next = next_sequence(root);
+    journal.spent.clone_from(&order.spent);
+    for id in &order.ordered {
+        journal.undos.push(id.clone());
+        let dirs = ledger(root, id)
+            .map(|manifest| strings(&manifest, "createdDirectories"))
+            .unwrap_or_default();
+        if !dirs.is_empty() {
+            journal.dirs.insert(id.clone(), dirs);
+        }
+    }
+    store(root, &journal);
+    true
+}
+
+/// Removes the content ledgers of applies no longer retained.
+pub(super) fn drop_stale_ledgers(root: &Path, receipt_ids: &[String]) {
+    for (id, _) in ledgers(root) {
+        if !receipt_ids.contains(&id) {
+            drop_ledger(root, &id);
+        }
+    }
 }
 
 /// Removes directories this crate created, deepest first, and only while they are empty.
@@ -548,7 +659,65 @@ fn linked(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{acquire, forget_undo, latest_undo, note_apply, prune_empty};
+    use super::{
+        JournalState, acquire, apply_order, forget_undo, note_apply, prune_empty, rebuild,
+        store_ledger,
+    };
+
+    fn latest_undo(root: &std::path::Path, receipts: &[String]) -> Option<String> {
+        apply_order(root, receipts).latest().cloned()
+    }
+
+    fn ledger_with(root: &std::path::Path, id: &str, sequence: u64) {
+        store_ledger(
+            root,
+            id,
+            &blazingly_json::json!({"sequence": sequence, "createdDirectories": ["made"]}),
+            &[],
+        )
+        .expect("ledger");
+    }
+
+    #[test]
+    fn ledgers_order_the_applies_when_the_journal_is_lost_or_damaged() {
+        let root = root("ledger-order");
+        let (first, second, third) = ("c".repeat(32), "a".repeat(32), "b".repeat(32));
+        ledger_with(&root, &first, 0);
+        ledger_with(&root, &second, 1);
+        ledger_with(&root, &third, 2);
+        let receipts = vec![second.clone(), third.clone(), first.clone()];
+        let journal = root.join(".weavatrix/refactor-journal.json");
+        for damage in [None, Some("{not json")] {
+            let _ = std::fs::remove_file(&journal);
+            if let Some(text) = damage {
+                std::fs::write(&journal, text).expect("damaged journal");
+            }
+            let order = apply_order(&root, &receipts);
+            assert_ne!(order.journal, JournalState::Present);
+            assert_eq!(
+                order.ordered,
+                vec![first.clone(), second.clone(), third.clone()]
+            );
+            assert_eq!(order.latest(), Some(&third));
+            assert_eq!(order.evictable().first(), Some(&first));
+        }
+        assert!(rebuild(&root, &apply_order(&root, &receipts)));
+        let rebuilt = apply_order(&root, &receipts[..2]);
+        assert_eq!(rebuilt.journal, JournalState::Present);
+        assert_eq!(forget_undo(&root, &third), vec!["made".to_owned()]);
+    }
+
+    #[test]
+    fn an_undated_apply_without_a_journal_leaves_no_apply_provably_newest() {
+        let root = root("undated");
+        let (dated, undated) = ("d".repeat(32), "e".repeat(32));
+        ledger_with(&root, &dated, 3);
+        let order = apply_order(&root, &[dated.clone(), undated.clone()]);
+        assert_eq!(order.journal, JournalState::Missing);
+        assert_eq!(order.unordered, vec![undated]);
+        assert!(order.latest().is_none());
+        assert!(order.evictable().is_empty());
+    }
 
     fn root(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("wvxr-journal-{name}-{}", std::process::id()));
@@ -579,7 +748,7 @@ mod tests {
 
     #[test]
     fn a_ledger_lives_only_under_its_validated_undo_id_and_goes_with_it() {
-        use super::{ledger, ledger_blob, next_sequence, store_ledger};
+        use super::{ledger, ledger_blob, next_sequence};
         let root = root("ledger");
         let id = "a".repeat(32);
         let manifest = blazingly_json::json!({"sequence": 4});
