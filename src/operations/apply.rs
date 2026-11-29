@@ -16,9 +16,9 @@ use crate::token::TokenStore;
 use blazingly_json::{Value, json};
 use weavatrix_refactor_plan::{ApplyLimits, EditPlan, apply_edits_with_limits};
 use weavatrix_worktree::{
-    CreateFile, DeleteFile, RenameFile, TransactionPhase, UndoRetention, Worktree,
-    WorktreeDryRunReport, WorktreeError, WorktreeErrorCode, WorktreeLimits, WorktreeOperation,
-    WorktreePlan,
+    CreateFile, DeleteFile, OperationKind, RenameFile, TransactionPhase, UndoRetention, Worktree,
+    WorktreeApplyReport, WorktreeDryRunReport, WorktreeError, WorktreeErrorCode, WorktreeLimits,
+    WorktreeOperation, WorktreePlan,
 };
 
 /// The transaction takes a plan of operations; a text edit plan is the all-`Modify` case of one.
@@ -565,8 +565,9 @@ fn preview_answer(
     notes: (&PlanNotes, Value),
 ) -> Value {
     let (notes, carried) = notes;
-    if let Err(refusal) =
-        super::apply_paths::reserved(plan).and_then(|()| check_creates(root, plan))
+    if let Err(refusal) = super::apply_paths::reserved(plan)
+        .and_then(|()| check_creates(root, plan))
+        .and_then(|()| super::apply_paths::case_variants(root, plan, "PREVIEW_BLOCKED"))
     {
         return refusal;
     }
@@ -668,8 +669,9 @@ fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan, notes: &PlanNotes) 
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
-    if let Err(refusal) =
-        super::apply_paths::reserved(plan).and_then(|()| check_creates(root, plan))
+    if let Err(refusal) = super::apply_paths::reserved(plan)
+        .and_then(|()| check_creates(root, plan))
+        .and_then(|()| super::apply_paths::case_variants(root, plan, "STALE"))
     {
         return refusal;
     }
@@ -754,7 +756,56 @@ fn applied_answer(
             );
         }
     }
+    record_path_changes(&mut answer, report.apply());
     answer
+}
+
+/// Names what a transaction did to paths, read from the worktree's own report rather than the
+/// plan: `renamed` (`{from, to}`), `created` and `deleted`, and one `pathChanges` sentence.
+///
+/// A plan that only moves, creates or deletes files has no text edits to count; without these an
+/// `APPLIED` for it said "0 edits" and nothing about which file went where.
+pub(super) fn record_path_changes(answer: &mut Value, report: &WorktreeApplyReport) {
+    let mut renamed = Vec::new();
+    let mut created = Vec::new();
+    let mut deleted = Vec::new();
+    let mut sentence = Vec::new();
+    for change in report.files() {
+        match (
+            change.kind(),
+            change.source_path(),
+            change.destination_path(),
+        ) {
+            (OperationKind::Rename, Some(from), Some(to)) => {
+                renamed.push(json!({"from": from, "to": to}));
+                sentence.push(format!("renamed {from} -> {to}"));
+            }
+            (OperationKind::Create, _, Some(path)) => {
+                created.push(Value::from(path));
+                sentence.push(format!("created {path}"));
+            }
+            (OperationKind::Delete, Some(path), _) => {
+                deleted.push(Value::from(path));
+                sentence.push(format!("deleted {path}"));
+            }
+            _ => {}
+        }
+    }
+    let Some(object) = answer.as_object_mut() else {
+        return;
+    };
+    for (key, list) in [
+        ("renamed", renamed),
+        ("created", created),
+        ("deleted", deleted),
+    ] {
+        if !list.is_empty() {
+            object.insert(key.to_owned(), Value::Array(list));
+        }
+    }
+    if !sentence.is_empty() {
+        object.insert("pathChanges".to_owned(), sentence.join("; ").into());
+    }
 }
 
 /// Commits with a retained undo, evicting the oldest retained apply while the store is full.
@@ -1062,6 +1113,11 @@ fn reject_linked_ancestor(root: &Path, parent: &Path) -> Result<(), Value> {
     Ok(())
 }
 
+/// What to do after a rollback, naming only steps this server offers.
+pub(super) const ROLLED_BACK_NEXT: &str = "the files are back to their content before that \
+     apply. To retry the refactor, run the tool that produced the plan again for a fresh one and \
+     preview it with apply_edit_plan; rollback_last_apply again undoes the apply before this one.";
+
 /// `rollback_last_apply`: restores the most recent retained transaction.
 pub(super) fn rollback_last_apply(root: &std::path::Path, write_allowed: bool) -> Value {
     if !write_allowed {
@@ -1109,7 +1165,7 @@ pub(super) fn rollback_last_apply(root: &std::path::Path, write_allowed: bool) -
                 "status": "ROLLED_BACK",
                 "restored": report.restored_paths(),
                 "rollbackTransactionId": report.rollback_transaction_id(),
-                "next": "run verified_change phase=verify if the refactor is being retried.",
+                "next": ROLLED_BACK_NEXT,
             })
         }
         Err(error) => {
