@@ -6,7 +6,11 @@
 //! JavaScript or Python nothing complains until it runs. So the plan is `COMPLETE` only when
 //! every occurrence of the name in every indexed file is accounted for — the declaration, a
 //! proven call it rewrites, or a use the language itself rules out — and every file was read;
-//! a single listed occurrence keeps it `PARTIAL`.
+//! a single listed occurrence keeps it `PARTIAL`. A Rust doc test that names the function is
+//! such an occurrence (`cargo test --doc` compiles it). A default export never is accounted
+//! for: its importers call it under names of their own, which a search for its name cannot
+//! find, so it is listed as `DEFAULT_EXPORT` and the calls through each linked default import
+//! are listed with it.
 //!
 //! Each edit names what placed it: the declaration's parameter list is `EXTRACTED` (parsed); a
 //! call is `RESOLVED` only when a graph edge's resolver bound it (scope, an exact imported-name

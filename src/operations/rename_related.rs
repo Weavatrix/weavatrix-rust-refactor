@@ -170,10 +170,13 @@ pub(super) fn rename_related_symbols(
         rename_checks::settle(state, &mut renames);
     }
     let (uncertain, uncertain_count) = rename_checks::merged_uncertain(&renames);
+    let (text, text_count) = rename_checks::merged_text(&renames);
     let batch = Batch {
         plan: build_plan("rename_related_symbols", &renames),
         uncertain,
         uncertain_count,
+        text,
+        text_count,
         completeness: renames
             .iter()
             .fold(Completeness::Complete, |batch, rename| {
@@ -210,6 +213,9 @@ struct Batch {
     ordering: Vec<Value>,
     uncertain: Vec<Value>,
     uncertain_count: usize,
+    /// String and comment text spelling an old name: reported, not edited, never open.
+    text: Vec<Value>,
+    text_count: usize,
     /// `COMPLETE` only when every rename is: each site backed, each net clear.
     completeness: Completeness,
     total: usize,
@@ -251,6 +257,8 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
                 "ordering": batch.ordering.clone(),
                 "uncertainReferences": batch.uncertain.clone(),
                 "uncertainCount": batch.uncertain_count,
+                "textOccurrences": batch.text.clone(),
+                "textOccurrenceCount": batch.text_count,
                 "warnings": if batch.completeness.is_complete() {
                     Vec::new()
                 } else {

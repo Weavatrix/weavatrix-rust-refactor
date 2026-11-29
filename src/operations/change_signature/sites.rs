@@ -29,7 +29,9 @@ use super::params::{Declaration, Receiver as ReceiverParam};
 use super::scope::{self, Bindings, Context, Function, Kind, Resolution, innermost};
 use super::source::{Family, Source};
 use crate::lexical::RepoOccurrence;
-use crate::operations::name_net::{Explained, NameNet, Provenance, bare_name};
+use crate::operations::name_net::{
+    Explained, NameNet, Provenance, bare_name, doc_test_reference, is_doc_test,
+};
 use crate::operations::signature::List;
 use blazingly_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
@@ -172,11 +174,14 @@ enum Receiver {
     Unknown,
 }
 
-/// A second spelling of the declaration, introduced by `as` (or a renaming `require`).
+/// A second spelling of the declaration, introduced by `as` (or a renaming `require`), or the
+/// local name a file imports a default export under.
 struct Alias {
     file: String,
     name: String,
     offset: usize,
+    /// How the second spelling came about, for the reason its uses are listed with.
+    origin: String,
 }
 
 fn uncertain(file: &str, line: u32, kind: &str, reason: &str) -> Value {
@@ -225,7 +230,8 @@ pub(super) fn discover(state: &RepositoryState, decl: &Declaration) -> Discovery
     let imports = import_lines(state);
     let mut explained = Explained::new();
     explained.range(&decl.path, decl.ident.0, decl.list.close + 1);
-    let net = NameNet::scan(state, &decl.name, &explained);
+    let mut net = NameNet::scan(state, &decl.name, &explained);
+    net.promote_doc_tests(state);
     let raw_edges = raw_edges(state, decl);
 
     let mut paths = BTreeSet::new();
@@ -247,9 +253,16 @@ pub(super) fn discover(state: &RepositoryState, decl: &Declaration) -> Discovery
     };
     let mut aliases = Vec::new();
     for occurrence in &net.unexplained {
+        if is_doc_test(occurrence) {
+            found
+                .uncertain
+                .push(doc_test_reference(occurrence, &decl.name));
+            continue;
+        }
         facts.examine(occurrence, &sources, &mut found, &mut aliases);
     }
     let handled = facts.aliases(&sources, &mut found);
+    facts.default_imports(&mut found, &mut aliases);
     facts.follow(&aliases, &handled, &sources, &mut found);
     string_lookups(state, &net, &mut found);
     for file in &net.unreadable {
@@ -512,6 +525,7 @@ impl<'a> Facts<'a> {
                 }
                 aliases.push(Alias {
                     file: file.to_owned(),
+                    origin: format!("`{} as {name}`", self.decl.name),
                     name,
                     offset: source.code[alias].start,
                 });
@@ -1102,6 +1116,55 @@ impl<'a> Facts<'a> {
         true
     }
 
+    /// A default export's importers: each binds it under a name of its own choosing
+    /// (`import calc from './core.js'`, `const calc = require('./core')`), which a scan for the
+    /// declaration's own name never sees. The declaration is listed as `DEFAULT_EXPORT`, since
+    /// an import the graph did not link (`import()`, a re-export of `default`) may call it too,
+    /// and every local name a linked import gives it is followed like an alias.
+    fn default_imports(&self, found: &mut Discovery, aliases: &mut Vec<Alias>) {
+        let decl = self.decl;
+        if decl.family() != Family::Script
+            || !default_exported(&decl.source, &decl.path, &decl.name)
+        {
+            return;
+        }
+        found.uncertain.push(json!({
+            "file": decl.path,
+            "line": decl.line,
+            "context": "CODE",
+            "kind": "DEFAULT_EXPORT",
+            "reason": format!(
+                "`{}` is its module's default export: an importer calls it under a name of its \
+                 own choosing, which a search for `{}` does not find; calls through those names \
+                 are listed where an import is linked, and none is rewritten",
+                decl.name, decl.name
+            ),
+        }));
+        for (file, lines) in &self.imports {
+            let Some(source) = Source::open(self.state.root(), file) else {
+                continue;
+            };
+            for line in lines
+                .iter()
+                .filter(|line| line.target.as_deref() == Some(decl.path.as_str()))
+            {
+                // An import under the declaration's own name is examined with every other
+                // occurrence of that name.
+                for (name, offset) in default_bindings(&source, line.first, line.last)
+                    .into_iter()
+                    .filter(|(name, _)| *name != decl.name)
+                {
+                    aliases.push(Alias {
+                        file: file.clone(),
+                        origin: format!("the default export `{}` imported as `{name}`", decl.name),
+                        name,
+                        offset,
+                    });
+                }
+            }
+        }
+    }
+
     /// Calls through the graph's edges that do not spell the name: `import { f as g }`. Returns
     /// the positions it handled.
     fn aliases(
@@ -1118,7 +1181,9 @@ impl<'a> Facts<'a> {
                 let Some(index) = source.at(edge.start) else {
                     continue;
                 };
-                if !source.is_identifier(index) || source.text_of(index) == self.decl.name {
+                // An edge whose span starts at the receiver (`self.name(...)`) names the
+                // declaration's own spelling further on: the net examines it, it is no alias.
+                if !source.is_identifier(index) || reaches_name(source, index, &self.decl.name) {
                     continue;
                 }
                 handled.insert((file.clone(), edge.start));
@@ -1214,13 +1279,12 @@ impl<'a> Facts<'a> {
                 if source.family != self.decl.family() {
                     continue;
                 }
-                self.follow_in(alias, source, handled, found);
+                Self::follow_in(alias, source, handled, found);
             }
         }
     }
 
     fn follow_in(
-        &self,
         alias: &Alias,
         source: &Source,
         handled: &BTreeSet<(String, usize)>,
@@ -1247,9 +1311,9 @@ impl<'a> Facts<'a> {
                     occurrence.line,
                     "ALIAS_REFERENCE",
                     &format!(
-                        "`{}` is another name for the declaration (`{} as {}`); a call through \
-                         it is listed, never rewritten",
-                        alias.name, self.decl.name, alias.name
+                        "`{}` is another name for the declaration ({}); a call through it is \
+                         listed, never rewritten",
+                        alias.name, alias.origin
                     ),
                 ),
                 occurrence.context.as_str(),
@@ -1291,6 +1355,77 @@ fn exports_itself(source: &Source, name: &str) -> bool {
         }
     }
     exported
+}
+
+/// Whether a JavaScript or TypeScript module exports `name` as its default: `export default
+/// function name`, `export default name`, `export { name as default }`, or `CommonJS`
+/// `module.exports = name`.
+fn default_exported(source: &Source, path: &str, name: &str) -> bool {
+    if crate::operations::rename_scripts::default_export(path, &source.text, name) {
+        return true;
+    }
+    (0..source.code.len()).any(|at| {
+        source.is(at, "module")
+            && source.is(at + 1, ".")
+            && source.is(at + 2, "exports")
+            && source.is(at + 3, "=")
+            && source.is(at + 4, name)
+            && source.ends_statement(at + 5)
+    })
+}
+
+/// The local names import statements on lines `first..=last` give a module's default export,
+/// with their offsets: `import calc from`, `import calc, { other } from`, `import type calc
+/// from`, and `const calc = require(...)`.
+fn default_bindings(source: &Source, first: u32, last: u32) -> Vec<(String, usize)> {
+    let Some(from) = source.offset(first, 1) else {
+        return Vec::new();
+    };
+    let to = source.offset(last + 1, 1).unwrap_or(source.text.len());
+    let begin = source.code.partition_point(|token| token.start < from);
+    let mut found = Vec::new();
+    for at in (begin..source.code.len()).take_while(|at| source.code[*at].start < to) {
+        let local = if source.is(at, "import") {
+            let name = if source.is(at + 1, "type") && source.is_identifier(at + 2) {
+                at + 2
+            } else {
+                at + 1
+            };
+            (source.is_identifier(name)
+                && (source.is(name + 1, "from") || source.is(name + 1, ",")))
+            .then_some(name)
+        } else if source.is(at, "require")
+            && source.is(at + 1, "(")
+            && at >= 3
+            && source.is(at - 1, "=")
+            && source.is_identifier(at - 2)
+            && matches!(source.text_of(at - 3), "const" | "let" | "var")
+        {
+            Some(at - 2)
+        } else {
+            None
+        };
+        if let Some(local) = local {
+            found.push((source.text_of(local).to_owned(), source.code[local].start));
+        }
+    }
+    found
+}
+
+/// Whether the member chain starting at code token `index` (`self.a.name`, `x::name`) reaches
+/// an identifier spelled `name`, the token itself included.
+fn reaches_name(source: &Source, index: usize, name: &str) -> bool {
+    let mut at = index;
+    loop {
+        if source.text_of(at) == name {
+            return true;
+        }
+        if matches!(source.text_of(at + 1), "." | "?." | "::") && source.is_identifier(at + 2) {
+            at += 2;
+        } else {
+            return false;
+        }
+    }
 }
 
 /// Whether the Python module `module` (dotted, maybe relative) imported from `importing` is the

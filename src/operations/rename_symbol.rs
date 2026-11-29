@@ -11,23 +11,32 @@
 //!
 //! A graph edge is not enough on its own: a Rust bare name the scopes send elsewhere (a `let`, a
 //! block-level `use` of another module's item) is not renamed whatever edge lands on it, and a
-//! script call is renamed only in a file whose import or declaration of the name is renamed with
-//! it, so a file never ends up calling a name nothing binds.
+//! script call — or a component's (`.vue`, `.svelte`, a module `<script>`) — is renamed only in
+//! a file whose import or declaration of the name is renamed with it, so a file never ends up
+//! calling a name nothing binds. A member (`receiver.name`) binds by its receiver's type, which
+//! no edge proves: the Rust resolver binds `self.name()` to the file's one method of that name
+//! whatever `impl` the call is in, and the Python resolver looks a member up by name alone. So a
+//! member of a type is renamed only on `self` / `this` / `cls` inside one of that type's
+//! methods; every other member call is listed, never edited.
 //!
 //! Completeness follows the evidence. Every indexed file is read for the old name; a code
 //! occurrence no proof explains — a call inside a macro body nobody can parse, a method call
 //! the graph has no edge for, a consumer in a project root the graph could not link, a
-//! `require` destructuring — is an uncertain reference and keeps the plan `PARTIAL`. The plan is
-//! `COMPLETE` only when that net is clear and every planned site is backed by a graph edge or a
-//! parser.
+//! `require` destructuring, a Rust doc test, the declaring module's `.pyi` stub — is an
+//! uncertain reference and keeps the plan `PARTIAL`. The plan is `COMPLETE` only when that net
+//! is clear and every planned site is backed by a graph edge or a parser; a `COMPLETE` plan
+//! lists no uncertain reference. Strings and comments that merely spell the old name are no use
+//! of the symbol: they are reported in `textOccurrences`, never edited.
 //!
 //! Each edit names what placed it. `RESOLVED`: a graph edge whose resolver bound that reference
-//! (the referencing file's scope, an exact imported-name binding). `EXTRACTED`: the declaration,
-//! an import or re-export statement, an `__all__` entry, or a path or scope this crate reads
-//! from the syntax. `LEXICAL_EXACT`: only the spelling places it — an edge that matched the name
-//! "through an import of the defining module", an edge with no position of its own, a route
-//! literal found on its endpoint's line. Such a site is renamed but keeps the plan `PARTIAL`. No
-//! language server runs here, so no edit claims `EXACT_LSP`.
+//! (the referencing file's scope or an exact imported-name binding for a bare name, a self-method
+//! edge inside the owning `impl`). `EXTRACTED`: the declaration, an import or re-export
+//! statement, an `__all__` entry, a path or scope this crate reads from the syntax, or a member
+//! whose receiver is the owning type. `LEXICAL_EXACT`: only the spelling places it — an edge
+//! that matched the name "through an import of the defining module", a member reached through a
+//! module alias, an edge with no position of its own, a route literal found on its endpoint's
+//! line. Such a site is renamed but keeps the plan `PARTIAL`. No language server runs here, so
+//! no edit claims `EXACT_LSP`.
 //!
 //! A route or a label that is not an identifier is rewritten as text. Every other spelling of
 //! that text — code, a string, a comment — is listed and keeps the plan `PARTIAL`, and a route
@@ -37,7 +46,7 @@
 //! in any scope the rename binds it in, a binding around a renamed reference, or an existing use
 //! it would shadow is a `CONFLICT`.
 
-use super::name_net::{Completeness, Provenance};
+use super::name_net::{Completeness, Provenance, SELF_METHOD_DETAIL};
 use super::{rename_checks, rename_paths};
 use crate::coordinates::utf16_offset;
 use crate::evidence::{declaring_file, read_source};
@@ -89,10 +98,13 @@ fn widened(state: &RepositoryState, source: &str) -> Option<(String, u32, u32)> 
 struct Claim {
     column: Option<u32>,
     declaration: bool,
-    /// What the claim proves about the site: an edge the resolver bound is `Resolved`; an edge
-    /// that matched the name, or one widened to every occurrence on a body line, only
-    /// `LexicalExact`; the declaration's own span `Extracted`.
+    /// What the claim proves about a bare site: an edge the resolver bound is `Resolved`; an
+    /// edge that matched the name, or one widened to every occurrence on a body line, only
+    /// `LexicalExact`; the declaration's own span `Extracted`. A member site is judged again by
+    /// its receiver (see [`member_provenance`]).
     provenance: Provenance,
+    /// The edge is a Rust self-method edge, which binds only inside the owning type's `impl`.
+    self_method: bool,
 }
 
 /// Claims by file and 1-based line.
@@ -104,6 +116,7 @@ fn claims(state: &RepositoryState, id: &str) -> Claims {
         if !is_use(&edge.kind) || edge.target.as_str() != id {
             continue;
         }
+        let detail = edge.provenance.detail.as_deref();
         if let Some(span) = edge.provenance.span.as_ref() {
             claims
                 .entry(span.file.replace('\\', "/"))
@@ -113,7 +126,8 @@ fn claims(state: &RepositoryState, id: &str) -> Claims {
                 .push(Claim {
                     column: Some(span.start.column.max(1)),
                     declaration: false,
-                    provenance: Provenance::of_edge(edge.provenance.detail.as_deref()),
+                    provenance: Provenance::of_edge(detail),
+                    self_method: detail == Some(SELF_METHOD_DETAIL),
                 });
             continue;
         }
@@ -124,11 +138,36 @@ fn claims(state: &RepositoryState, id: &str) -> Claims {
                     column: None,
                     declaration: false,
                     provenance: Provenance::LexicalExact,
+                    self_method: false,
                 });
             }
         }
     }
     claims
+}
+
+/// What an edge's claim on a member site (`receiver.name`) proves, or `None` when the site is
+/// not this symbol's and must be left to the net.
+///
+/// A symbol a type owns (a method, a class constant) is reached through a member only on a
+/// receiver proven to be that type: `self` / `this` / `cls` inside one of its methods. Any other
+/// receiver — `self.handle.close()`, `risk.blocking()`, `self.clone()` inside another type's
+/// `impl` — is a name match whatever the edge says, and is listed, never edited. A module-level
+/// symbol is never `self.name`; through a module alias (`core.compute`) the edge is a name match.
+fn member_provenance(
+    receiver: rename_checks::Receiver,
+    owned: bool,
+    self_method: bool,
+) -> Option<Provenance> {
+    use rename_checks::Receiver;
+    match (receiver, owned) {
+        (Receiver::Owner, true) => Some(Provenance::of_member_edge(
+            self_method.then_some(SELF_METHOD_DETAIL),
+            true,
+        )),
+        (Receiver::Unproven, false) => Some(Provenance::of_member_edge(None, false)),
+        _ => None,
+    }
 }
 
 /// One identifier to rewrite: a line and the UTF-16 range holding the name on it.
@@ -210,9 +249,16 @@ pub(super) struct Rename {
     /// Uses no repository text can show — a route's callers — as `uncertainReferences`
     /// entries. Each keeps the plan `PARTIAL`.
     pub beyond: Vec<Value>,
+    /// Every site that keeps the plan `PARTIAL`, capped: an open occurrence, an unread file, a
+    /// renamed site only a text match places, a use no repository text shows.
     pub uncertain: Vec<Value>,
     /// How many uncertain references exist; `uncertain` lists at most a capped number.
     pub uncertain_count: usize,
+    /// String and comment text spelling the old name, capped. Reported for review; it is not
+    /// edited and, being no use of the symbol, does not keep the plan `PARTIAL`.
+    pub text: Vec<Value>,
+    /// How many such text occurrences exist.
+    pub text_count: usize,
     /// `COMPLETE` once [`rename_checks::settle`] finds every site backed and nothing open;
     /// `PARTIAL` until then.
     pub completeness: Completeness,
@@ -370,6 +416,8 @@ fn placed(
         beyond: Vec::new(),
         uncertain: Vec::new(),
         uncertain_count: 0,
+        text: Vec::new(),
+        text_count: 0,
         completeness: Completeness::Partial,
         explained: BTreeSet::new(),
         scope: None,
@@ -541,29 +589,21 @@ fn symbol_sites(
             column: Some(column.max(1)),
             declaration: true,
             provenance: Provenance::Extracted,
+            self_method: false,
         });
     let occurrences = code_occurrences(state, &old_name);
-    let (code, sources) = &occurrences;
-    let mut proven = Proven::default();
-    for (path, found) in code {
-        let (Some(lines), Some(source)) = (claims.get(path), sources.get(path)) else {
-            continue;
-        };
-        for (offset, role, provenance) in claimed(source, found, lines) {
-            // An edge can land on `name::x` (a module of the same name) or, for a method, on a
-            // bare word no method call is written as. Neither is this symbol, whatever the edge.
-            if role != Role::Declaration
-                && ((callable && rename_checks::path_segment(source, offset, old_name.len()))
-                    || (method && !rename_checks::qualified(source, offset)))
-            {
-                continue;
-            }
-            proven.add(path.clone(), offset, role, provenance);
-        }
-    }
+    let sources = &occurrences.1;
     let (owner, module_level) = sources.get(&file).map_or((None, true), |source| {
         rename_checks::owner_of(&file, source, &old_name, line)
     });
+    let claiming = Claiming {
+        id: &id,
+        name: &old_name,
+        method,
+        callable,
+        owned: method || !module_level,
+    };
+    let mut proven = prove_by_edges(state, &claiming, &occurrences, &claims);
     let binds = if method {
         Binds::default()
     } else {
@@ -586,6 +626,8 @@ fn symbol_sites(
         beyond: Vec::new(),
         uncertain: Vec::new(),
         uncertain_count: 0,
+        text: Vec::new(),
+        text_count: 0,
         completeness: Completeness::Partial,
         explained: binds.other,
         scope: Some(Scope {
@@ -612,6 +654,59 @@ fn symbol_sites(
         }));
     }
     Ok(found)
+}
+
+/// The symbol the graph's edges are claimed for.
+struct Claiming<'a> {
+    id: &'a str,
+    name: &'a str,
+    method: bool,
+    /// A function or method, whose name is never a path segment.
+    callable: bool,
+    /// Owned by a type or a function rather than a module, so a member (`x.name`) names it
+    /// only on a receiver proven to be the owner.
+    owned: bool,
+}
+
+/// The sites the declaration and the graph's edges claim, each judged by how it is written.
+///
+/// An edge can land on `name::x` (a module of the same name) or, for a method, on a bare word
+/// no method call is written as; neither is this symbol, whatever the edge. A member site is
+/// kept only as [`member_provenance`] allows.
+fn prove_by_edges(
+    state: &RepositoryState,
+    claiming: &Claiming<'_>,
+    occurrences: &Occurrences,
+    claims: &Claims,
+) -> Proven {
+    let (code, sources) = occurrences;
+    let mut members = rename_checks::Members::of(state, claiming.id);
+    let mut proven = Proven::default();
+    for (path, found) in code {
+        let (Some(lines), Some(source)) = (claims.get(path), sources.get(path)) else {
+            continue;
+        };
+        for (offset, role, provenance, self_method) in claimed(source, found, lines) {
+            if role != Role::Declaration
+                && ((claiming.callable
+                    && rename_checks::path_segment(source, offset, claiming.name.len()))
+                    || (claiming.method && !rename_checks::qualified(source, offset)))
+            {
+                continue;
+            }
+            let provenance = match members.receiver(path, source, offset) {
+                Some(receiver) if role == Role::Reference => {
+                    match member_provenance(receiver, claiming.owned, self_method) {
+                        Some(provenance) => provenance,
+                        None => continue,
+                    }
+                }
+                _ => provenance,
+            };
+            proven.add(path.clone(), offset, role, provenance);
+        }
+    }
+    proven
 }
 
 /// The symbol a scope proof is for.
@@ -815,7 +910,9 @@ fn prove_by_scope(
         .chain(&binds.globbed)
         .cloned()
         .collect();
-    for (path, offset) in rename_checks::unbound_references(file, &bound, sources, &proven.roles) {
+    for (path, offset) in
+        rename_checks::unbound_references(file, name, &bound, sources, &proven.roles)
+    {
         proven.drop_reference(&path, offset);
     }
     binds
@@ -854,8 +951,8 @@ fn claimed(
     source: &str,
     found: &[Occurrence],
     lines: &BTreeMap<u32, Vec<Claim>>,
-) -> Vec<(usize, Role, Provenance)> {
-    let mut picked: BTreeMap<usize, (Role, Provenance)> = BTreeMap::new();
+) -> Vec<(usize, Role, Provenance, bool)> {
+    let mut picked: BTreeMap<usize, (Role, Provenance, bool)> = BTreeMap::new();
     for (line, line_claims) in lines {
         for claim in line_claims {
             let role = if claim.declaration {
@@ -874,16 +971,22 @@ fn claimed(
                     .collect(),
             };
             for occurrence in chosen {
-                let entry = picked
-                    .entry(occurrence.start)
-                    .or_insert((role, claim.provenance));
-                *entry = (entry.0.strongest(role), entry.1.max(claim.provenance));
+                let entry = picked.entry(occurrence.start).or_insert((
+                    role,
+                    claim.provenance,
+                    claim.self_method,
+                ));
+                *entry = (
+                    entry.0.strongest(role),
+                    entry.1.max(claim.provenance),
+                    entry.2 || claim.self_method,
+                );
             }
         }
     }
     picked
         .into_iter()
-        .map(|(offset, (role, provenance))| (offset, role, provenance))
+        .map(|(offset, (role, provenance, self_method))| (offset, role, provenance, self_method))
         .collect()
 }
 
@@ -1007,6 +1110,8 @@ pub(super) fn rename_symbol(
         "plan": plan,
         "uncertainReferences": found.uncertain,
         "uncertainCount": found.uncertain_count,
+        "textOccurrences": found.text,
+        "textOccurrenceCount": found.text_count,
         "warnings": if found.completeness.is_complete() {
             Vec::new()
         } else {
@@ -1016,7 +1121,8 @@ pub(super) fn rename_symbol(
                  mode=\"apply\", and this confirm_token. Every uncertainReference is a site this \
                  plan does not prove: an occurrence of the old name it does not edit, or a \
                  renamed site only the spelling places; review them yourself before relying on \
-                 a PARTIAL rename.",
+                 a PARTIAL rename. textOccurrences are strings and comments that spell the old \
+                 name; they are not edited and do not make the plan PARTIAL.",
     });
     // The plan is previewed here rather than by a second call, and the confirmation rides in
     // this answer. The agent then applies with the token alone — it never has to echo back the

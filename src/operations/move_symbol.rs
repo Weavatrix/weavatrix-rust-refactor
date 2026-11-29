@@ -366,7 +366,9 @@ fn answer(
     } else {
         "WOULD_VIOLATE"
     };
-    let net = NameNet::scan(state, request.name, &planned.explained);
+    let mut net = NameNet::scan(state, request.name, &planned.explained);
+    // A doc test that names the symbol by its old path fails `cargo test --doc` after the move.
+    net.promote_doc_tests(state);
     let mut uncertain = planned.uncertain;
     uncertain.extend(net.open_references(request.name));
     // Every edit is placed by a parser (the declaration's extent, a parsed `use` tree or import

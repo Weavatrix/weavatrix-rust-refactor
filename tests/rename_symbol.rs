@@ -572,19 +572,21 @@ fn a_string_literal_on_a_proven_line_is_reported_not_renamed() {
         caller.contains("use crate::core::locate_target;") && caller.contains("locate_target(1)"),
         "the import and the call must still be renamed, got {caller:?}"
     );
-    let uncertain = planned
-        .get("uncertainReferences")
+    // String text is no use of the symbol: it is reported apart from the uncertain references,
+    // which hold only what keeps a plan PARTIAL.
+    let text = planned
+        .get("textOccurrences")
         .and_then(Value::as_array)
-        .expect("uncertain");
+        .expect("text occurrences");
     assert!(
-        uncertain.iter().any(|entry| {
+        text.iter().any(|entry| {
             entry.get("file").and_then(Value::as_str) == Some("src/caller.rs")
                 && entry
                     .get("excerpt")
                     .and_then(Value::as_str)
                     .is_some_and(|excerpt| excerpt.contains("HELP"))
         }),
-        "the string occurrence has to be reported rather than dropped: {uncertain:?}"
+        "the string occurrence has to be reported rather than dropped: {text:?}"
     );
 }
 

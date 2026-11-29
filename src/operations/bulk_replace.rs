@@ -621,6 +621,7 @@ impl Scan<'_> {
             "warnings": warnings,
             "next": "apply with apply_edit_plan (preview -> confirm)",
         });
+        self.with_uncertain_total(&mut answer);
         with_batch(&mut answer, found);
         answer
     }
@@ -666,6 +667,7 @@ impl Scan<'_> {
             "warnings": warnings,
             "next": next,
         });
+        self.with_uncertain_total(&mut answer);
         with_batch(&mut answer, found);
         if found.skipped_trivia > 0 {
             answer["skippedTrivia"] = json!(found.skipped_trivia);
@@ -674,6 +676,30 @@ impl Scan<'_> {
             answer["walkTruncated"] = json!(true);
         }
         answer
+    }
+
+    /// How many entries [`Self::uncertain_references`] holds before its caps, and whether a cap
+    /// left any out: a caller must be able to tell a listing of 40 from 40 of 50.
+    fn uncertain_total(&self) -> (usize, bool) {
+        let found = self.found;
+        let parts = [
+            found.uncertain_count,
+            self.unreadable().len(),
+            self.outside.matched.len(),
+            found.unlisted.len(),
+            usize::from(self.outside.truncated),
+        ];
+        (
+            parts.iter().sum(),
+            parts.iter().any(|part| *part > REPORT_CAP),
+        )
+    }
+
+    /// `uncertainCount` and `truncated` beside a plan's `uncertainReferences`.
+    fn with_uncertain_total(&self, answer: &mut Value) {
+        let (count, truncated) = self.uncertain_total();
+        answer["uncertainCount"] = json!(count);
+        answer["truncated"] = json!(truncated);
     }
 
     /// Every site or file a plan of everything leaves unedited without having proven it
@@ -701,6 +727,15 @@ impl Scan<'_> {
                            batch after the apply",
             })
         }));
+        if self.outside.truncated {
+            // The one open "site" with no file of its own: the files the walk never reached.
+            references.push(json!({
+                "file": self.prefix.unwrap_or("."),
+                "kind": "WALK_TRUNCATED",
+                "reason": "the walk of files outside the index stopped early; a match in a file \
+                           past that point was never seen",
+            }));
+        }
         Value::Array(references)
     }
 }
