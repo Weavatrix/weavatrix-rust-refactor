@@ -85,7 +85,7 @@ const STD_TYPES: [&str; 32] = [
 ];
 
 /// Macros every module sees the same way: the standard library's.
-const STD_MACROS: [&str; 33] = [
+pub(super) const STD_MACROS: [&str; 33] = [
     "assert",
     "assert_eq",
     "assert_ne",

@@ -31,13 +31,18 @@
 //! the repository's code yet ([`NameNet`]), so adding it shadows and collides with nothing. Each
 //! wrapper keeps the body's own surrounding whitespace, and the helper is written in the file's
 //! line endings.
+//!
+//! The plan is `COMPLETE` when `syn` parses every edited file and no shared body calls a method
+//! from a wrapper in another file than the helper. A body that does is resolved, in the helper,
+//! through the helper file's traits, which were matched with the wrapper's by the names it
+//! imports, so such a plan is `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`.
 
 mod lifetimes;
 mod placement;
 mod rust_module;
 
 use super::edits::{self, ByteEdit, with_line_endings_of};
-use super::name_net::{Explained, NameNet};
+use super::name_net::{Completeness, Explained, NameNet};
 use super::rust_type::render_type;
 use crate::declaration::locate;
 use crate::evidence::read_source;
@@ -72,6 +77,9 @@ struct Family {
     helper: String,
     edits: BTreeMap<String, Vec<ByteEdit>>,
     methods: Vec<usize>,
+    /// The body calls a method and a wrapper sits in another file than the helper: the traits
+    /// in scope there were matched with the helper's by name.
+    traits_by_name: bool,
 }
 
 /// How a field reaches the helper.
@@ -214,15 +222,38 @@ pub(super) fn share_method_body(state: &RepositoryState, arguments: &Value) -> V
         .iter()
         .map(|family| helper_row(&copies, family))
         .collect::<Vec<_>>();
+    let completeness = completeness(state, &families);
     json!({
         "status": "PLANNED",
-        "completeness": "PARTIAL",
+        "completeness": completeness.label(),
         "helpers": helpers,
         "kept": kept,
         "plan": plan,
-        "warnings": ["FIELD_READS_ONLY"],
+        "warnings": completeness.warnings(),
         "next": NEXT,
     })
+}
+
+/// The plan's completeness. Every helper already stands on its evidence: a body of field reads,
+/// each field's type resolved to the same item in every copy and passed without changing
+/// ownership, the same `cfg`, a helper name no code in the repository uses. Open points: an
+/// edited file `syn` does not parse, and a body that calls a method from a wrapper in another
+/// file than the helper, where the traits in scope were matched by name.
+fn completeness(state: &RepositoryState, families: &[Family]) -> Completeness {
+    let mut completeness = Completeness::new();
+    for (file, file_edits) in merged(families) {
+        match read_source(state.root(), &file)
+            .and_then(|source| edits::rewrite(&source, &file_edits))
+        {
+            Some(rewritten) => completeness.syntax(&file, &rewritten),
+            None => completeness.open(super::name_net::SYNTAX_CHECK_FAILED),
+        };
+    }
+    completeness.open_if(
+        families.iter().any(|family| family.traits_by_name),
+        "TRAIT_IMPORTS_MATCHED_BY_NAME",
+    );
+    completeness
 }
 
 fn selected(state: &RepositoryState, arguments: &Value) -> Result<Option<String>, Value> {
@@ -447,7 +478,9 @@ fn assemble(
     if uses.calls {
         placement::imports_stay_used(modules, &wrappers)?;
     }
-    build_family(modules.state, copies, members, &shape, reserved)
+    let mut family = build_family(modules.state, copies, members, &shape, reserved)?;
+    family.traits_by_name = uses.calls && !wrappers.is_empty();
+    Ok(family)
 }
 
 /// The files that only receive wrappers, with the byte ranges of the bodies replaced there.
@@ -1033,6 +1066,7 @@ fn build_family(
         helper,
         edits,
         methods: members.to_vec(),
+        traits_by_name: false,
     })
 }
 
@@ -1237,6 +1271,11 @@ fn accepting(
 }
 
 fn combined_parses(state: &RepositoryState, families: &[Family]) -> bool {
+    files_parse(state, &merged(families))
+}
+
+/// Every family's edits by file; helpers appended at the same end of file are concatenated.
+fn merged(families: &[Family]) -> BTreeMap<String, Vec<ByteEdit>> {
     let mut by_file = BTreeMap::<String, Vec<ByteEdit>>::new();
     for family in families {
         for (file, edits) in &family.edits {
@@ -1246,21 +1285,12 @@ fn combined_parses(state: &RepositoryState, families: &[Family]) -> bool {
             }
         }
     }
-    files_parse(state, &by_file)
+    by_file
 }
 
 fn plan_for(state: &RepositoryState, families: &[Family]) -> Result<Value, Value> {
-    let mut by_file = BTreeMap::<String, Vec<ByteEdit>>::new();
-    for family in families {
-        for (file, edits) in &family.edits {
-            let slot = by_file.entry(file.clone()).or_default();
-            for edit in edits {
-                add_edit(slot, edit);
-            }
-        }
-    }
     let mut builder = PlanBuilder::new("share_method_body");
-    for (file, edits) in by_file {
+    for (file, edits) in merged(families) {
         let Some(source) = read_source(state.root(), &file) else {
             return Err(super::stale_graph(&file));
         };

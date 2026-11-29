@@ -31,13 +31,16 @@
 //! included: for a struct, enum, class or trait the body is its shape), is checked against every
 //! indexed file with [`NameNet`]: the name, and for a type every member name the replacement
 //! drops. An occurrence no edit accounts for keeps the plan `PARTIAL` and is listed under
-//! `uncertainReferences`. A name the edit declares that the file already declares at the same
-//! level (`NAME_ALREADY_DECLARED`) keeps it `PARTIAL` too.
+//! `uncertainReferences`; so does a file that scan could not read (`UNREADABLE_FILES`). A name
+//! the edit declares that the file already declares at the same level (`NAME_ALREADY_DECLARED`)
+//! keeps it `PARTIAL` too, and so does a replaced declaration the parser never recorded, whose
+//! replacement could not be read back (`DECLARATION_NOT_REREAD`). The label is decided by
+//! [`Completeness`]: `COMPLETE` carries no warning.
 
 mod trivia;
 
 use super::edits::{position, with_line_endings_of};
-use super::name_net::{Explained, NameNet, bare_name};
+use super::name_net::{Completeness, Explained, NameNet, bare_name};
 use super::syntax_gate::{self, CheckKind, Syntax};
 use crate::coordinates::utf16_offset;
 use crate::declaration::{DeclarationRange, body_range, locate, range_from};
@@ -287,7 +290,13 @@ pub(super) fn edit_symbol(state: &RepositoryState, arguments: &Value) -> Value {
     }
     let net = signature_net(state, &anchor, &rewritten, &target);
     let duplicates = duplicate_names(&anchor, &rewritten, &target);
-    planned(&anchor, &target, gate, net.as_ref(), &duplicates)
+    let evidence = Evidence {
+        gate,
+        rewritten: &rewritten,
+        affected: net.as_ref(),
+        duplicates: &duplicates,
+    };
+    planned(&anchor, &target, &evidence)
 }
 
 fn arguments_of(arguments: &Value) -> Result<(Operation, &str, &str), Value> {
@@ -1188,52 +1197,64 @@ fn duplicate_names(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<Str
 // The answer
 // ---------------------------------------------------------------------------------------------
 
-fn planned(
-    anchor: &Anchor,
-    target: &Target,
+/// What the edited file and the repository proved about one planned edit.
+struct Evidence<'a> {
     gate: Gate,
-    affected: Option<&Affected>,
-    duplicates: &[String],
-) -> Value {
+    /// The whole file as the plan leaves it.
+    rewritten: &'a str,
+    affected: Option<&'a Affected>,
+    duplicates: &'a [String],
+}
+
+/// The plan's completeness: `COMPLETE` only when `syn` parsed the edited file, the declaration's
+/// end is proven where it matters, a changed signature or shape left no unexplained occurrence
+/// and no unread file, the edit declares no name twice, drops no attribute, and a replaced
+/// declaration was read back.
+fn completeness(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Completeness {
+    let mut completeness = Completeness::new();
+    completeness.syntax(&anchor.file, evidence.rewritten);
+    // An insertion before the declaration does not depend on where it ends.
+    let end_matters = target.scope != Scope::Before;
+    completeness.open_if(
+        end_matters && !anchor.declaration.end_proven,
+        "DECLARATION_END_UNPROVEN",
+    );
+    // A replacement whose declaration the parser never recorded skipped the check that the
+    // content still declares the symbol (a heading's new text is its new name, by design).
+    completeness.open_if(
+        target.scope.replaces_declaration() && anchor.kind.is_none(),
+        "DECLARATION_NOT_REREAD",
+    );
+    if let Some(affected) = evidence.affected {
+        completeness
+            .open_if(!affected.net.unexplained.is_empty(), "SIGNATURE_CHANGED")
+            .open_if(!affected.net.unreadable.is_empty(), "UNREADABLE_FILES")
+            .open_if(affected.truncated, "MEMBER_SCAN_TRUNCATED");
+    }
+    completeness
+        .open_if(!evidence.duplicates.is_empty(), "NAME_ALREADY_DECLARED")
+        .open_if(!target.removed.is_empty(), "ATTRIBUTES_REMOVED");
+    completeness
+}
+
+fn planned(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Value {
     let Some(plan) = plan_for(anchor, target) else {
         return super::stale_graph(&anchor.file);
     };
-    let truncated = affected.is_some_and(|affected| affected.truncated);
-    let affected = affected
+    let duplicates = evidence.duplicates;
+    let affected = evidence
+        .affected
         .filter(|affected| affected.truncated || !affected.net.code_is_clear())
         .map(|affected| &affected.net);
-    // An insertion before the declaration does not depend on where it ends.
-    let end_matters = target.scope != Scope::Before;
-    let mut warnings = Vec::new();
-    match gate {
-        Gate::Parsed => {}
-        Gate::Lexical => warnings.push("SYNTAX_CHECK_LEXICAL_ONLY"),
-        Gate::Unchecked => warnings.push("SYNTAX_CHECK_NOT_PERFORMED"),
-    }
-    if end_matters && !anchor.declaration.end_proven {
-        warnings.push("DECLARATION_END_UNPROVEN");
-    }
-    if affected.is_some() {
-        warnings.push("SIGNATURE_CHANGED");
-    }
-    if truncated {
-        warnings.push("MEMBER_SCAN_TRUNCATED");
-    }
-    if !duplicates.is_empty() {
-        warnings.push("NAME_ALREADY_DECLARED");
-    }
-    if !target.removed.is_empty() {
-        warnings.push("ATTRIBUTES_REMOVED");
-    }
-    let complete = warnings.is_empty();
+    let completeness = completeness(anchor, target, evidence);
     let mut answer = json!({
         "status": "PLANNED",
-        "completeness": if complete { "COMPLETE" } else { "PARTIAL" },
+        "completeness": completeness.label(),
         "symbol": anchor.label,
         "scope": target.scope.as_str(),
-        "syntaxCheck": gate.as_str(),
+        "syntaxCheck": evidence.gate.as_str(),
         "plan": plan,
-        "warnings": warnings,
+        "warnings": completeness.warnings(),
         "next": "apply with apply_edit_plan (preview -> confirm).",
     });
     if let Some(object) = answer.as_object_mut() {

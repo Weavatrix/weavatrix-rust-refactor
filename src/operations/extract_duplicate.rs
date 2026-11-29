@@ -22,12 +22,18 @@
 //! * no graph edge reaches it — unused copies stay for `remove_duplicates`.
 //!
 //! The kept copy is the first by place that the others can reach. Methods stay for
-//! `share_method_body`. Whether an import names a trait is read from its name (`UpperCamelCase`
-//! may, a well-known standard type does not), so the plan stays `PARTIAL`. The plan is not
-//! written here.
+//! `share_method_body`. A copy kept because the plan could not show its replacement keeps
+//! behaviour is marked `unproven`, and a call scoped to a function whose copies all stay with one
+//! of those answers `UNPROVEN`.
+//!
+//! The plan is `COMPLETE` when `syn` parses every edited file and no replaced body calls a
+//! method. A body that does is resolved through the traits each module imports, and whether an
+//! import names a trait is read from its name (`UpperCamelCase` may, a well-known standard type
+//! does not), so such a plan is `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`. The plan is
+//! not written here.
 
 use super::edits::{self, ByteEdit};
-use super::name_net::binding;
+use super::name_net::{Completeness, binding};
 use super::rust_scope::{self, Place, Scope, Words};
 use crate::declaration::locate;
 use crate::evidence::{Risk, read_source};
@@ -96,6 +102,8 @@ struct Family {
     /// Each replaced copy and the path its import names.
     removed: Vec<(usize, String)>,
     edits: BTreeMap<String, Vec<ByteEdit>>,
+    /// The body calls a method, which the traits in scope resolve: they were matched by name.
+    methods: bool,
 }
 
 /// Why a copy cannot be replaced; `unproven` when the plan could not show the replacement keeps
@@ -151,15 +159,38 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
             })
         })
         .collect::<Vec<_>>();
+    let completeness = completeness(state, &families);
     json!({
         "status": "PLANNED",
-        "completeness": "PARTIAL",
+        "completeness": completeness.label(),
         "deleted": deleted,
         "kept": kept,
         "plan": plan,
-        "warnings": ["TRAIT_IMPORTS_MATCHED_BY_NAME"],
+        "warnings": completeness.warnings(),
         "next": NEXT,
     })
+}
+
+/// The plan's completeness. Every replacement already stands on its evidence: the same crate and
+/// `cfg`, the kept copy reachable, every free name meaning the same item in both modules, and
+/// every way the old copy was reached still resolving through the import. Open points: an edited
+/// file `syn` does not parse, and a body that calls a method, which the traits in scope resolve
+/// and which were matched by name.
+fn completeness(state: &RepositoryState, families: &[Family]) -> Completeness {
+    let mut completeness = Completeness::new();
+    for (file, file_edits) in by_file(families) {
+        match read_source(state.root(), &file)
+            .and_then(|source| edits::rewrite(&source, &file_edits))
+        {
+            Some(rewritten) => completeness.syntax(&file, &rewritten),
+            None => completeness.open(super::name_net::SYNTAX_CHECK_FAILED),
+        };
+    }
+    completeness.open_if(
+        families.iter().any(|family| family.methods),
+        "TRAIT_IMPORTS_MATCHED_BY_NAME",
+    );
+    completeness
 }
 
 /// `NO_EDITS`, or `UNPROVEN` when the selected function's copies stayed because the plan
@@ -562,6 +593,7 @@ fn plan_partition(
         keeper,
         removed,
         edits,
+        methods: words.methods,
     })
 }
 

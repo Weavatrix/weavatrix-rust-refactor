@@ -20,10 +20,14 @@
 //! its package, a Go blank or dot import or a package whose name its path does not give, a
 //! Kotlin operator convention, a C++ `using enum` or operator, a glob), one visible outside the
 //! file (`pub use`, a private Rust import a child module can reach, a Python name another module
-//! imports from here, a C# `global using`, a using-declaration in a C++ header), one a comment
-//! keeps on purpose (`# noqa`), headers and namespace directives. Rust use items are read in
+//! imports from here, a C# `global using`, a using-declaration in a C++ header), one a macro
+//! defined in another file of the repository may expand to here, one a comment keeps on purpose
+//! (`# noqa`), headers and namespace directives. Rust use items are read in
 //! [`super::rust_imports`]; Kotlin, which this parser crate does not tokenize, is read from the
 //! line. Each file is lexed once ([`crate::lexical::Classified`]) however many names it imports.
+//!
+//! The plan is `COMPLETE` only for a file `syn` parses after the rewrite; any other language's
+//! plan is `PARTIAL` and warns `SYNTAX_CHECK_LEXICAL_ONLY` (or `SYNTAX_CHECK_NOT_PERFORMED`).
 
 use crate::coordinates::utf16_offset;
 use crate::evidence::read_source;
@@ -34,6 +38,7 @@ use weavatrix_rust::RepositoryState;
 
 use super::import_syntax;
 use super::import_usage::Usage;
+use super::name_net::Completeness;
 
 /// Files past this are not analysed; the answer would be slow and nobody hand-edits them.
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -731,6 +736,13 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
         });
     }
     let mut builder = PlanBuilder::new("organize_imports").file(path, &sha256_of(source));
+    // Rust use items and their trees are read by `syn`; every other reader walks tokens.
+    let provenance =
+        if super::syntax_gate::check_kind(path) == super::syntax_gate::CheckKind::Parsed {
+            "EXTRACTED"
+        } else {
+            "LEXICAL_EXACT"
+        };
     let mut removed = Vec::new();
     for rewrite in &outcome.rewrites {
         let (Some((start_line, start_char, end_line, end_char)), Some(before)) = (
@@ -746,25 +758,41 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
             end_char,
             before,
             rewrite.after.as_str(),
-            "LEXICAL_EXACT",
+            provenance,
         );
         removed.extend(rewrite.removed.iter().cloned());
     }
+    let completeness = completeness(path, source, outcome);
     json!({
         "status": "PLANNED",
-        "completeness": "PARTIAL",
+        "completeness": completeness.label(),
         "file": path,
         "removed": removed,
         "uncertain": outcome.uncertain,
         "skipped": outcome.skipped,
         "plan": builder.build(),
-        "warnings": ["OCCURRENCE_COUNTED_WITHIN_FILE"],
+        "warnings": completeness.warnings(),
         "next": "apply with apply_edit_plan (preview -> confirm). A removed binding has no code \
-                 occurrence in its scope, in a path through it or in the child modules that \
-                 can reach it, and each rewritten statement was read back; macro expansions \
-                 defined in other files are not seen, so build or test after applying. Sorting \
-                 is left to the formatter.",
+                 occurrence in the scope that can see it — its block, the child modules that can \
+                 reach a private Rust import, a repository macro this file invokes, the Python \
+                 modules that import from this one — and each rewritten statement was read \
+                 back. Bindings under uncertain and statements under skipped are left in place. \
+                 Sorting is left to the formatter.",
     })
+}
+
+/// The plan's completeness. Every removal already stands on its own evidence: no code occurrence
+/// in the binding's scope, every hold checked, every rewritten statement read back. What is left
+/// to prove is that the file still parses, which only `syn` proves (Rust); the lexical gate of
+/// every other language leaves the plan `PARTIAL`. A binding left in place is not an open point.
+fn completeness(path: &str, source: &str, outcome: &Outcome) -> Completeness {
+    let mut completeness = Completeness::new();
+    let rewrites = outcome.rewrites.iter().collect::<Vec<_>>();
+    match apply_all(source, &rewrites) {
+        Some(after) => completeness.syntax(path, &after),
+        None => completeness.open(super::name_net::SYNTAX_CHECK_FAILED),
+    };
+    completeness
 }
 
 #[cfg(test)]

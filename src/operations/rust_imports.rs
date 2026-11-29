@@ -20,6 +20,12 @@
 //! with `#[path]`, or declared inside a block, can be anywhere, so every Rust file is read then.
 //! A child whose file is not in the graph, or cannot be read, holds the import.
 //!
+//! A `macro_rules!` macro resolves the items it names where it is invoked, so an import whose
+//! name only a macro's body writes is still used wherever the macro expands. A macro defined in
+//! this file is read with the file. One defined in another file is read when this file invokes
+//! it: a binding its body names is reported, not removed, and so is every binding when a macro
+//! this file invokes has no definition in any file read while a Rust file could not be read.
+//!
 //! A string that spells a path through the binding — `#[serde(with = "hex")]`,
 //! `#[validate(custom(function = "check"))]`, `"hex::encode"` — is resolved by a macro through
 //! this import without the name occurring as code; such a binding is reported, not removed.
@@ -35,9 +41,11 @@ use super::organize_imports::{
     FILE_NOT_REREAD, Fuel, Outcome, Rewrite, blocked, line_at, own_lines, runs, same_names, settle,
     skipped_entry, splice, uncertain_entry,
 };
-use crate::lexical::{Classified, Context, Occurrence, code_only, on_fresh_thread};
+use crate::lexical::{
+    Classified, Context, Occurrence, code_only, on_fresh_thread, repository_occurrences,
+};
 use blazingly_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use syn::spanned::Spanned;
 use weavatrix_rust::{NodeKind, RepositoryState};
@@ -57,6 +65,12 @@ const RUST_CHILD_UNREAD: &str = "a child module of this file could not be read, 
      not in the graph, so a use through `super::` cannot be ruled out";
 const RUST_MACRO: &str = "the name is used outside this scope and the file defines a \
      `macro_rules!` macro, whose expansion here could use it";
+const RUST_FOREIGN_MACRO: &str = "a `macro_rules!` macro defined in another file of the \
+     repository names it in its body, and this file invokes that macro, whose expansion here \
+     resolves the name through this import";
+const RUST_FOREIGN_MACRO_UNREAD: &str = "this file invokes a macro whose definition was not \
+     found, and a Rust file of the repository could not be read, so a `macro_rules!` body there \
+     naming it cannot be ruled out";
 const RUST_INCLUDE: &str = "the file uses `include!`, whose included text is not read here";
 const RUST_PATH_STRING: &str = "the name is a segment of a path spelled in a string (an \
      attribute such as `#[serde(with = \"...\")]`, or a `::` path), which a macro can resolve \
@@ -525,6 +539,17 @@ struct Judge<'a> {
     macro_rules: bool,
     include: bool,
     children: Option<Children>,
+    /// The bodies of the repository's macros this file invokes, read when first needed.
+    foreign: Option<ForeignMacros>,
+}
+
+/// The `macro_rules!` bodies, defined in other files of the repository, of the macros a file
+/// invokes, as code with comments and strings blanked.
+struct ForeignMacros {
+    bodies: Vec<String>,
+    /// A macro the file invokes has no definition in any file read, and a Rust file of the
+    /// repository could not be read.
+    unread: bool,
 }
 
 impl<'a> Judge<'a> {
@@ -552,6 +577,7 @@ impl<'a> Judge<'a> {
             macro_rules,
             include,
             children: None,
+            foreign: None,
         }
     }
 
@@ -620,8 +646,22 @@ impl<'a> Judge<'a> {
             Some(RUST_PATH_STRING)
         } else {
             self.child_hold(item, name)
+                .or_else(|| self.foreign_macro_hold(name))
         };
         hold.map_or(Verdict::Remove, Verdict::Hold)
+    }
+
+    /// A hold when a macro this file invokes is defined by `macro_rules!` in another file and
+    /// writes the name in its body: `macro_rules!` resolves an item it names where it is
+    /// invoked, so the expansion here uses this import without the name appearing in the file.
+    fn foreign_macro_hold(&mut self, name: &str) -> Option<&'static str> {
+        let foreign = self
+            .foreign
+            .get_or_insert_with(|| foreign_macros(self.state, self.path, self.source));
+        if foreign.bodies.iter().any(|body| names_word(body, name)) {
+            return Some(RUST_FOREIGN_MACRO);
+        }
+        foreign.unread.then_some(RUST_FOREIGN_MACRO_UNREAD)
     }
 
     /// Whether `name` is used inside the item's scope, and whether anywhere else in the file.
@@ -715,6 +755,120 @@ enum Verdict {
 
 fn within(range: (usize, usize), occurrence: &Occurrence) -> bool {
     range.0 <= occurrence.start && occurrence.end <= range.1
+}
+
+/// The bodies of the `macro_rules!` macros defined in the repository's other files that `path`
+/// invokes. A file that invokes only standard macros reads nothing more.
+fn foreign_macros(state: &RepositoryState, path: &str, source: &str) -> ForeignMacros {
+    let mut invoked = invoked_macros(path, source);
+    invoked.retain(|name| !super::rust_scope::STD_MACROS.contains(&name.as_str()));
+    let mut foreign = ForeignMacros {
+        bodies: Vec::new(),
+        unread: false,
+    };
+    if invoked.is_empty() {
+        return foreign;
+    }
+    let own = path.replace('\\', "/");
+    let (found, unreadable) = repository_occurrences(state, "macro_rules");
+    let mut codes = BTreeMap::<String, Option<String>>::new();
+    let mut defined = BTreeSet::new();
+    for occurrence in found {
+        if !occurrence.occurrence.context.is_code() || occurrence.file == own {
+            continue;
+        }
+        let code = codes.entry(occurrence.file.clone()).or_insert_with(|| {
+            crate::evidence::read_source(state.root(), &occurrence.file)
+                .map(|text| code_only(&occurrence.file, &text))
+        });
+        let Some(code) = code.as_deref() else {
+            foreign.unread = true;
+            continue;
+        };
+        let Some((name, start, end)) = macro_definition(code, occurrence.occurrence.end) else {
+            continue;
+        };
+        if invoked.contains(&name)
+            && let Some(body) = code.get(start..end)
+        {
+            defined.insert(name);
+            foreign.bodies.push(body.to_owned());
+        }
+    }
+    let undefined = invoked.iter().any(|name| !defined.contains(name));
+    foreign.unread |= undefined && unreadable.iter().any(|file| has_extension(file, "rs"));
+    foreign
+}
+
+/// The names of the macros `source` invokes as `name!` in code; `macro_rules` itself is not
+/// one of them.
+fn invoked_macros(path: &str, source: &str) -> BTreeSet<String> {
+    let code = code_only(path, source);
+    let bytes = code.as_bytes();
+    let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut found = BTreeSet::new();
+    let mut at = 0_usize;
+    while at < bytes.len() {
+        if !identifier(bytes[at]) || (at > 0 && identifier(bytes[at - 1])) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && identifier(bytes[at]) {
+            at += 1;
+        }
+        let mut next = at;
+        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+            next += 1;
+        }
+        let bang = bytes.get(next) == Some(&b'!') && bytes.get(next + 1) != Some(&b'=');
+        let word = code.get(start..at).unwrap_or_default();
+        if bang && word != "macro_rules" && !word.starts_with(|c: char| c.is_ascii_digit()) {
+            found.insert(word.to_owned());
+        }
+    }
+    found
+}
+
+/// The name and body byte range of the `macro_rules!` definition whose keyword ends at `after`
+/// in `code` (comments and strings blanked): `macro_rules! name { ... }`, with `(...)` or `[...]`
+/// as well.
+fn macro_definition(code: &str, after: usize) -> Option<(String, usize, usize)> {
+    let rest = code.get(after..)?.trim_start();
+    let rest = rest.strip_prefix('!')?.trim_start();
+    let name_len = rest
+        .find(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .unwrap_or(rest.len());
+    let name = rest.get(..name_len).filter(|name| !name.is_empty())?;
+    let body = rest.get(name_len..)?.trim_start();
+    let open = code.len() - body.len();
+    let mut depth = 0_u32;
+    for (offset, character) in body.char_indices() {
+        match character {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((name.to_owned(), open, open + offset + 1));
+                }
+            }
+            _ if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `name` occurs in `text` as a whole word.
+fn names_word(text: &str, name: &str) -> bool {
+    let identifier = |character: char| character.is_alphanumeric() || character == '_';
+    text.match_indices(name).any(|(at, _)| {
+        let before = text.get(..at).and_then(|head| head.chars().next_back());
+        let after = text
+            .get(at + name.len()..)
+            .and_then(|tail| tail.chars().next());
+        !before.is_some_and(identifier) && !after.is_some_and(identifier)
+    })
 }
 
 /// The text between the quotes of a string literal (`"a"`, `r#"a"#`, `b"a"`); `None` for any

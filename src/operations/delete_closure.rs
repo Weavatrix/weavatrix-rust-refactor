@@ -9,10 +9,15 @@
 //! in `exclusive`, and only the selected route is planned; `connected` takes that handler and its
 //! direct callers too. A function deletion also removes the one route that passes it as a handler.
 //! Two such routes block `exclusive`. A repository is refused. A file nothing else uses is
-//! deleted as a file; exclusive mode refuses a file another file still imports. Connected mode
-//! deletes that file and the relative import statements that name it. A named import of a
+//! deleted as a file; exclusive mode refuses a file another file still imports, and answers
+//! `UNPROVEN` for one whose module name occurs in code or a string no edge explains. Connected
+//! mode deletes that file and the relative import statements that name it. A named import of a
 //! deleted symbol is removed in the same plan. A symbol with no source span is `NOT_A_SYMBOL`.
 //! The operation returns an edit plan. It does not write.
+//!
+//! The plan is `COMPLETE` only when `syn` parses every file it cuts, it leaves no use behind
+//! (`affected`) and reports no unexplained occurrence alongside it; each open point is a
+//! warning, and a file only the lexical gate checked warns `SYNTAX_CHECK_LEXICAL_ONLY`.
 //!
 //! Three checks stand between the walk and a plan:
 //!
@@ -1341,19 +1346,66 @@ fn planned(
         Vec::new()
     };
     affected.extend(findings.affected);
+    let completeness = completeness(cuts, sources, !affected.is_empty(), &findings.notes);
     json!({
         "status": "PLANNED",
         "scope": scope_name(call.scope),
-        "completeness": "PARTIAL",
+        "completeness": completeness.label(),
         "symbol": call.label,
         "deleted": member_rows(call.walk, closure),
         "kept": kept_rows(call.walk, kept),
         "affected": outsider_rows(call.walk, &affected),
         "unexplainedOccurrences": findings.notes,
         "plan": plan,
-        "warnings": ["GRAPH_PROVEN_USES_ONLY", "NAME_OCCURRENCES_CHECKED"],
+        "warnings": completeness.warnings(),
         "next": "apply with apply_edit_plan (preview -> confirm). Review kept, affected and unexplainedOccurrences before confirming.",
     })
+}
+
+/// The plan's completeness. Every deletion already stands on its evidence — a proven extent, no
+/// use edge from outside the closure, no unexplained use of its name — or the plan was refused or
+/// the member kept. What can still be open: a file whose result only the lexical gate checked
+/// (or that does not parse at all), uses the plan leaves behind (`affected`: callers of a
+/// `connected` referrer, file-level uses), and the occurrences reported alongside the plan
+/// (`unexplainedOccurrences`: a referrer's other uses, a comment or string naming a deleted
+/// symbol, a file nobody read). The framework binding a deleted declaration carried goes with
+/// it, as asked, and is not open.
+fn completeness(
+    cuts: &[Cut],
+    sources: &Sources,
+    affected: bool,
+    notes: &[Value],
+) -> super::name_net::Completeness {
+    let mut completeness = super::name_net::Completeness::new();
+    let files = cuts
+        .iter()
+        .map(|cut| cut.file.as_str())
+        .collect::<BTreeSet<_>>();
+    for file in files {
+        match sources
+            .text(file)
+            .and_then(|text| extent::without(text, file, cuts))
+        {
+            Some(after) => completeness.syntax(file, &after),
+            None => completeness.open(super::name_net::SYNTAX_CHECK_FAILED),
+        };
+    }
+    completeness.open_if(affected, "AFFECTED_USES_REMAIN");
+    let count = |note: &Value, key: &str| note.get(key).and_then(Value::as_u64).unwrap_or(0);
+    for note in notes {
+        let unread = note
+            .get("unreadableFiles")
+            .and_then(Value::as_array)
+            .is_some_and(|files| !files.is_empty());
+        completeness
+            .open_if(
+                count(note, "unexplainedCodeCount") > 0,
+                "UNEXPLAINED_OCCURRENCES",
+            )
+            .open_if(count(note, "uncertainTextCount") > 0, "UNCERTAIN_TEXT")
+            .open_if(unread, "UNREADABLE_FILES");
+    }
+    completeness
 }
 
 fn plan_of(cuts: &[Cut], sources: &Sources) -> Result<Value, Value> {
@@ -1535,6 +1587,21 @@ fn delete_contained_files(state: &RepositoryState, label: &str, scope: Scope) ->
         Ok(cuts) => extent::merged(cuts),
         Err(refusal) => return refusal,
     };
+    let (module, net) = module_net(state, label, &cuts);
+    if scope == Scope::Exclusive && module_in_use(&net) {
+        return json!({
+            "status": "UNPROVEN",
+            "scope": scope_name(scope),
+            "symbol": label,
+            "reason": format!(
+                "no graph edge from outside uses this file, but its module name `{module}` occurs \
+                 where the graph cannot see: {}. Nothing was planned.",
+                net.summary(&module)
+            ),
+            "unexplainedOccurrences": net.report(),
+            "outsiders": [],
+        });
+    }
     if let Some(refusal) = gate(scope, label, &cuts, &sources) {
         return refusal;
     }
@@ -1547,18 +1614,76 @@ fn delete_contained_files(state: &RepositoryState, label: &str, scope: Scope) ->
     } else {
         Vec::new()
     };
+    let notes = if net.is_clear() {
+        Vec::new()
+    } else {
+        let mut note = net.report();
+        if let Some(object) = note.as_object_mut() {
+            object.insert("symbol".to_owned(), module.clone().into());
+            object.insert("role".to_owned(), "module".into());
+        }
+        vec![note]
+    };
+    let completeness = completeness(&cuts, &sources, !affected.is_empty(), &notes);
     json!({
         "status": "PLANNED",
         "scope": scope_name(scope),
-        "completeness": "PARTIAL",
+        "completeness": completeness.label(),
         "symbol": label,
         "deleted": file_rows(graph, &inside),
         "kept": [],
         "affected": affected,
+        "unexplainedOccurrences": notes,
         "plan": builder.build(),
-        "warnings": ["GRAPH_PROVEN_USES_ONLY"],
-        "next": "apply with apply_edit_plan (preview -> confirm). Review kept and affected before confirming.",
+        "warnings": completeness.warnings(),
+        "next": "apply with apply_edit_plan (preview -> confirm). Review affected and unexplainedOccurrences before confirming.",
     })
+}
+
+/// The name other code reaches a file's module by, and its occurrences that neither the file
+/// itself nor the plan's import cuts explain.
+///
+/// Graph edges miss a Rust path inside a macro argument, a dynamic `import()` or `require()` of a
+/// computed path, a plugin list that names the module in a string, an `importlib` call. The name
+/// is the file's stem, or its directory's for a `mod.rs`, `index.*` or `__init__.py`; a stem
+/// that is no identifier (`my-module`) is searched by its longest identifier part.
+fn module_net(
+    state: &RepositoryState,
+    path: &str,
+    cuts: &[Cut],
+) -> (String, super::name_net::NameNet) {
+    let normalized = path.replace('\\', "/");
+    let mut parts = normalized.rsplit('/');
+    let file = parts.next().unwrap_or_default();
+    let stem = file.split_once('.').map_or(file, |(stem, _)| stem);
+    let stem = if matches!(stem, "mod" | "index" | "__init__") {
+        parts.next().unwrap_or(stem)
+    } else {
+        stem
+    };
+    let module = stem
+        .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .max_by_key(|part| part.len())
+        .unwrap_or(stem)
+        .to_owned();
+    let mut explained = super::name_net::Explained::new();
+    explained.range(&normalized, 0, usize::MAX);
+    for cut in cuts {
+        explained.range(&cut.file, cut.start, cut.end);
+    }
+    let net = super::name_net::NameNet::scan(state, &module, &explained);
+    (module, net)
+}
+
+/// Code, a string, or a file nobody read: the module may still be reached. A comment is not a
+/// use; it is reported with the plan.
+fn module_in_use(net: &super::name_net::NameNet) -> bool {
+    !net.unexplained.is_empty()
+        || !net.unreadable.is_empty()
+        || net
+            .text
+            .iter()
+            .any(|found| found.occurrence.context == crate::lexical::Context::StringText)
 }
 
 fn indexes_in_files(graph: &Graph, paths: &[String]) -> BTreeSet<NodeIndex> {
