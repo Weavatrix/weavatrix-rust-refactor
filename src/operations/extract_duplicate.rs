@@ -944,6 +944,42 @@ mod tests {
     }
 
     #[test]
+    fn copies_whose_qualifiers_differ_are_not_one_family() {
+        let body = "twice(x: u32) -> u32 {\n    x * 2\n}\n";
+        for (name, alpha, beta) in [
+            ("dup-const-plain", "const fn", "fn"),
+            ("dup-plain-const", "fn", "const fn"),
+            ("dup-unsafe-plain", "unsafe fn", "fn"),
+            ("dup-async-plain", "async fn", "fn"),
+            ("dup-extern-plain", "extern \"C\" fn", "fn"),
+        ] {
+            let user = |qualifiers: &str| {
+                if qualifiers.starts_with("async") {
+                    "pub async fn run() -> u32 {\n    twice(2).await\n}\n"
+                } else if qualifiers.starts_with("unsafe") {
+                    "pub fn run() -> u32 {\n    unsafe { twice(2) }\n}\n"
+                } else if qualifiers.starts_with("const") {
+                    "pub const RUN: u32 = twice(2);\n"
+                } else {
+                    "pub fn run() -> u32 {\n    twice(2)\n}\n"
+                }
+            };
+            let files = [
+                MANIFEST,
+                ("src/lib.rs", "pub mod alpha;\npub mod beta;\n"),
+                ("src/alpha.rs", &format!("{alpha} {body}\n{}", user(alpha))),
+                ("src/beta.rs", &format!("{beta} {body}\n{}", user(beta))),
+            ];
+            let answer = answer_for(name, &files, &json!({}));
+            assert_eq!(
+                answer.get("status").and_then(Value::as_str),
+                Some("NO_EDITS"),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_family_whose_copies_are_all_used_is_planned_as_imports_of_the_first() {
         let body = "pub(super) fn shout(s: &str) -> String {\n    s.to_uppercase()\n}\n";
         let caller =

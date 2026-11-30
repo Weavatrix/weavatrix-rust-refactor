@@ -24,7 +24,13 @@
 //! * the helper carries the `cfg` of the function and of its `impl`, and goes at the end of the
 //!   first copy's file that every other copy's module can reach, where every name in the window
 //!   must mean the same item, and every trait a method call may resolve through must be in scope
-//!   alike.
+//!   alike;
+//! * the helper is `const fn` when a copy sits in a `const fn`, which may call nothing else, and
+//!   `unsafe fn`, called inside `unsafe { .. }`, when every copy sits in an `unsafe fn`, whose
+//!   body may read a union field or call `get_unchecked` without a block; a copy in a
+//!   `#[target_feature]` function stays ([`helper_qualifiers`]). A window is a run of a function
+//!   body's own statements: a `const` or `static` initializer, a `const { .. }` block and an item
+//!   in a body are never part of one.
 //!
 //! A window kept for want of proof is marked `unproven`, and a call scoped to a function whose
 //! window stays with one of those answers `UNPROVEN`. The plan is `COMPLETE` when `syn` parses
@@ -33,6 +39,7 @@
 //! `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`.
 
 use super::edits::{self, ByteEdit};
+use super::helper_qualifiers::{self, Enclosing, Qualifiers};
 use super::name_net::OpenPoints;
 use super::rust_scope::{self, Place, Scope};
 use super::rust_type::render_type;
@@ -49,7 +56,7 @@ const NEXT: &str = "apply with apply_edit_plan (preview -> confirm).";
 /// How many kept rows an unscoped answer lists before it only counts them.
 const KEPT_LISTED: usize = 20;
 /// Reasons that put a window outside this tool's shape; every other reason is a proof gap.
-const OUT_OF_SHAPE: [&str; 7] = [
+const OUT_OF_SHAPE: [&str; 8] = [
     "the window is not straight-line",
     "the window leaves the function",
     "the window reads self",
@@ -57,6 +64,7 @@ const OUT_OF_SHAPE: [&str; 7] = [
     "cfg-split copies stay separate",
     "the span overlaps another copy",
     "the edit does not parse",
+    helper_qualifiers::TARGET_FEATURE,
 ];
 const UNTYPED: &str = "a binding has no written type";
 /// Types whose values are copied, never moved or mutated through a call.
@@ -124,6 +132,9 @@ struct Fun {
     cfg: String,
     source: String,
     signature: syn::Signature,
+    /// Whether it is `const` or `unsafe`, or enables a target feature: what its body may do
+    /// that a plain helper's may not.
+    enclosing: Enclosing,
     /// Type and const parameters of the function and its `impl`, and lifetimes as `'a`.
     generics: BTreeSet<String>,
     /// Names of the items the body declares; a helper outside the function cannot see them.
@@ -572,6 +583,7 @@ fn push_fun(
         cfg,
         source: source.to_owned(),
         signature: signature.clone(),
+        enclosing: Enclosing::of(signature, attrs),
         generics,
         body_items,
         body_uses,
@@ -762,6 +774,8 @@ fn prepare(
     if overlaps_itself(funs, &sites) {
         return Err("the span overlaps another copy".to_owned());
     }
+    let qualifiers =
+        Qualifiers::of(sites.iter().map(|site| funs[site.fun].enclosing)).map_err(str::to_owned)?;
     let mut facts = Vec::new();
     let mut early_drop = None;
     for site in &sites {
@@ -794,7 +808,7 @@ fn prepare(
         text,
         &ordered,
         &facts[0],
-        (&helper_file, prefix.as_deref()),
+        (&helper_file, prefix.as_deref(), qualifiers),
         taken,
     )
 }
@@ -1603,13 +1617,15 @@ const fn assigns(op: &syn::BinOp) -> bool {
     )
 }
 
+/// The edits of one window: each copy becomes a call, and the helper — in `helper_file`, named
+/// from the other files through `prefix`, with the `qualifiers` its sources need — is appended.
 fn build_window(
     state: &RepositoryState,
     funs: &[Fun],
     body: &str,
     ordered: &[Site],
     facts: &Facts,
-    (helper_file, prefix): (&str, Option<&str>),
+    (helper_file, prefix, qualifiers): (&str, Option<&str>, Qualifiers),
     taken: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Window, String> {
     let helper_file = helper_file.to_owned();
@@ -1638,14 +1654,25 @@ fn build_window(
         edits
             .entry(fun.file.clone())
             .or_default()
-            .push(ByteEdit::new(start, end, call_text(&callee, facts)));
+            .push(ByteEdit::new(
+                start,
+                end,
+                call_text(&callee, facts, qualifiers),
+            ));
     }
     let cfg = if funs[ordered[0].fun].cfg.is_empty() {
         String::new()
     } else {
         format!("{}\n", funs[ordered[0].fun].cfg)
     };
-    let mut appended = helper_text(&cfg, files.len() > 1, &helper, facts, body);
+    let visibility = if files.len() > 1 { "pub(crate) " } else { "" };
+    let mut appended = helper_text(
+        &cfg,
+        &format!("{visibility}{}", qualifiers.keywords()),
+        &helper,
+        facts,
+        body,
+    );
     if source.contains("\r\n") {
         appended = appended.replace('\n', "\r\n");
     }
@@ -1698,7 +1725,7 @@ fn fresh_name(
         .ok_or_else(|| format!("no free helper name near `{base}`"))
 }
 
-fn call_text(callee: &str, facts: &Facts) -> String {
+fn call_text(callee: &str, facts: &Facts, qualifiers: Qualifiers) -> String {
     let args = facts
         .params
         .iter()
@@ -1709,7 +1736,7 @@ fn call_text(callee: &str, facts: &Facts) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let call = format!("{callee}({args})");
+    let call = qualifiers.call(&format!("{callee}({args})"));
     let bound = |output: &Output| {
         if output.mutable {
             format!("mut {}", output.name)
@@ -1727,8 +1754,9 @@ fn call_text(callee: &str, facts: &Facts) -> String {
     }
 }
 
-fn helper_text(cfg: &str, public: bool, name: &str, facts: &Facts, body: &str) -> String {
-    let visibility = if public { "pub(crate) " } else { "" };
+/// The helper: its `cfg`, then `head` (visibility and qualifiers, each followed by a space),
+/// then `fn name(..)` with the window as its body.
+fn helper_text(cfg: &str, head: &str, name: &str, facts: &Facts, body: &str) -> String {
     let args = facts
         .params
         .iter()
@@ -1765,7 +1793,7 @@ fn helper_text(cfg: &str, public: bool, name: &str, facts: &Facts, body: &str) -
         }
     };
     format!(
-        "\n{cfg}{visibility}fn {name}({args}){ret} {{\n{}{tail}\n}}\n",
+        "\n{cfg}{head}fn {name}({args}){ret} {{\n{}{tail}\n}}\n",
         indent_body(body)
     )
 }
@@ -1868,8 +1896,198 @@ fn site_row(fun: &Fun, site: &Site, reason: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{Crossing, Kind, Pass, Use, extract_window, pass_for};
-    use crate::test_support::fixture_state;
+    use crate::test_support::{fixture_repository, fixture_state, remove_fixture_path};
     use blazingly_json::{Value, json};
+
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+    /// A four-line window over `x: u32` that defines `total`.
+    const WINDOW: &str = "    let base: u32 = x + 1;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n";
+
+    /// A function `head name(x: u32) -> u32` holding the window, then `total + tag`.
+    fn holder(head: &str, name: &str, tag: u32) -> String {
+        format!(
+            "{head} {name}(x: u32) -> u32 {{\n    let tag: u32 = {tag};\n{WINDOW}    total + tag\n}}\n"
+        )
+    }
+
+    /// The unscoped answer over `files` and a manifest.
+    fn answer_for(name: &str, files: &[(&str, &str)]) -> Value {
+        let mut all = vec![MANIFEST];
+        all.extend_from_slice(files);
+        let root = fixture_repository(name, &all);
+        let engine = weavatrix_rust::Weavatrix::open(&root).expect("open");
+        let answer = extract_window(engine.state(), &json!({}));
+        remove_fixture_path(&root);
+        answer
+    }
+
+    /// The text each edit of the plan writes, in order.
+    fn edits(answer: &Value) -> Vec<String> {
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("PLANNED"),
+            "{answer:?}"
+        );
+        let mut written = Vec::new();
+        for file in answer
+            .get("plan")
+            .and_then(|plan| plan.get("files"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for edit in file
+                .get("edits")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let after = edit.get("after").and_then(Value::as_str);
+                written.push(after.unwrap_or_default().to_owned());
+            }
+        }
+        written
+    }
+
+    fn written(answer: &Value) -> String {
+        edits(answer).join("\n")
+    }
+
+    #[test]
+    fn a_window_in_const_fns_becomes_a_const_helper_their_constants_can_call() {
+        let source = format!(
+            "{}\n{}\npub const A: u32 = pa(1);\npub const B: u32 = pb(1);\n",
+            holder("pub const fn", "pa", 1),
+            holder("pub const fn", "pb", 2)
+        );
+        let answer = answer_for(
+            "win-const-fn",
+            &[("src/lib.rs", "pub mod cf;\n"), ("src/cf.rs", &source)],
+        );
+        let text = written(&answer);
+        assert!(
+            text.contains("\nconst fn total_block(x: u32) -> u32 {"),
+            "{text}"
+        );
+        assert!(text.contains("let total = total_block(x);"), "{text}");
+    }
+
+    #[test]
+    fn a_window_in_a_const_method_beside_a_plain_one_is_a_const_helper_in_crlf() {
+        let indented = |text: String| {
+            text.lines()
+                .map(|line| ["    ", line, "\r\n"].concat())
+                .collect::<String>()
+        };
+        let source = format!(
+            "pub struct Calc;\r\n\r\nimpl Calc {{\r\n{}\r\n{}}}\r\n",
+            indented(holder("pub const fn", "pa", 1)),
+            indented(holder("pub fn", "pb", 2))
+        );
+        let answer = answer_for(
+            "win-const-method",
+            &[("src/lib.rs", "pub mod cm;\n"), ("src/cm.rs", &source)],
+        );
+        let text = written(&answer);
+        let helper = edits(&answer)
+            .into_iter()
+            .find(|edit| edit.contains("const fn total_block"))
+            .unwrap_or_default();
+        assert!(
+            helper.contains("\r\nconst fn total_block(x: u32) -> u32 {\r\n"),
+            "{text:?}"
+        );
+        assert!(!helper.replace("\r\n", "").contains('\n'), "{helper:?}");
+        assert_eq!(text.matches("total_block(x);").count(), 2, "{text:?}");
+    }
+
+    #[test]
+    fn a_window_in_const_fns_of_two_files_is_a_crate_visible_const_helper() {
+        let answer = answer_for(
+            "win-const-files",
+            &[
+                ("src/lib.rs", "pub mod p;\npub mod r;\n"),
+                ("src/p.rs", &holder("pub const fn", "first", 1)),
+                ("src/r.rs", &holder("pub const fn", "second", 2)),
+            ],
+        );
+        let text = written(&answer);
+        assert!(
+            text.contains("pub(crate) const fn total_block(x: u32) -> u32"),
+            "{text}"
+        );
+        assert!(text.contains("crate::p::total_block(x)"), "{text}");
+    }
+
+    #[test]
+    fn a_window_in_unsafe_fns_is_an_unsafe_helper_called_in_unsafe_blocks() {
+        let holder = |name: &str, tag: u32| {
+            format!(
+                "pub unsafe fn {name}(v: &[u32]) -> u32 {{\n    let tag: u32 = {tag};\n    let base: u32 = *v.get_unchecked(0) + 1;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n    total + tag\n}}\n"
+            )
+        };
+        let source = format!("{}\n{}", holder("pa", 1), holder("pb", 2));
+        let answer = answer_for(
+            "win-unsafe-fn",
+            &[("src/lib.rs", "pub mod us;\n"), ("src/us.rs", &source)],
+        );
+        let text = written(&answer);
+        assert!(
+            text.contains("\nunsafe fn total_block(v: &[u32]) -> u32 {"),
+            "{text}"
+        );
+        assert!(
+            text.contains("let total = unsafe { total_block(v) };"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_window_shared_with_a_safe_async_or_extern_fn_is_a_plain_helper() {
+        let source = format!(
+            "{}\n{}\n{}",
+            holder("pub unsafe fn", "pa", 1),
+            holder("pub async fn", "pb", 2),
+            holder("pub extern \"C\" fn", "pc", 3)
+        );
+        let answer = answer_for(
+            "win-plain-mix",
+            &[("src/lib.rs", "pub mod pm;\n"), ("src/pm.rs", &source)],
+        );
+        let text = written(&answer);
+        assert!(text.contains("\nfn total_block(x: u32) -> u32 {"), "{text}");
+        assert!(!text.contains("unsafe {"), "{text}");
+        assert_eq!(
+            text.matches("let total = total_block(x);").count(),
+            3,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_window_in_a_target_feature_fn_stays() {
+        let source = format!(
+            "#[target_feature(enable = \"avx2\")]\n{}\n{}",
+            holder("pub fn", "pa", 1),
+            holder("pub fn", "pb", 2)
+        );
+        let answer = answer_for(
+            "win-target-feature",
+            &[("src/lib.rs", "pub mod tf;\n"), ("src/tf.rs", &source)],
+        );
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("NO_EDITS"),
+            "{answer:?}"
+        );
+        assert!(
+            format!("{answer:?}").contains("target feature"),
+            "{answer:?}"
+        );
+    }
 
     /// How a binding of a type that is `Copy`, inert, or neither, crosses into the helper.
     fn pass(ty: &str, mutable: bool, uses: &[Use], later: bool, before: bool) -> Option<Pass> {

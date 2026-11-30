@@ -12,6 +12,7 @@
 //! normal one.
 
 use crate::operations::edits::module_path;
+use crate::operations::helper_qualifiers::Enclosing;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::spanned::Spanned;
 
@@ -65,6 +66,8 @@ pub(super) struct MethodContext {
     pub cfgs: Vec<String>,
     /// The generic parameters of its impl block and of the method: `T`, `'a`, `N`.
     pub generics: Vec<String>,
+    /// Whether the method is `const fn` or `unsafe fn`, or enables a target feature.
+    pub enclosing: Enclosing,
 }
 
 /// A type resolved to the item it names, with the `cfg` attributes passed on the way.
@@ -332,6 +335,7 @@ impl RustModule {
                     receiver: receiver_of(&method.sig),
                     cfgs: all,
                     generics,
+                    enclosing: Enclosing::of(&method.sig, &method.attrs),
                 });
         }
     }
