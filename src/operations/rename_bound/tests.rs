@@ -99,6 +99,12 @@ fn keys_members_labels_and_jsx_attributes_bind_nothing() {
 }
 
 #[test]
+fn a_label_and_the_break_or_continue_naming_it_are_not_reads() {
+    let source = "import { dbl } from './core.mjs'\nfunction f(xs) {\n    dbl: for (const x of xs) {\n        for (;;) { continue dbl }\n    }\n    foo()\n    dbl: while (1) { break dbl }\n    return [1].map(dbl)\n}\n";
+    assert_eq!(letters("use.mjs", source, "dbl", 0), "BOOOOR");
+}
+
+#[test]
 fn a_shorthand_property_keeps_its_key_only_in_a_public_shape() {
     let cjs = "function cjsCompute(x) {\n  return x + 1\n}\n\nmodule.exports = { cjsCompute }\n";
     assert_eq!(letters("src/core.cjs", cjs, "cjsCompute", 0), "BE");

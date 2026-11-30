@@ -686,6 +686,10 @@ impl<'t> Script<'t> {
         if text.head(at).ends_with('#') {
             return Shape::Inert;
         }
+        if matches!(text.word_before(at), "break" | "continue") && !text.line_break_before(at) {
+            // The label a `break` or `continue` names lives in no scope of values.
+            return Shape::Inert;
+        }
         if let Some(shape) = self.declared(at) {
             return shape;
         }
@@ -709,7 +713,9 @@ impl<'t> Script<'t> {
         if block
             && tail.starts_with(':')
             && !tail.starts_with("::")
-            && (head.is_empty() || head.ends_with([';', '{', '}']))
+            && (head.is_empty()
+                || head.ends_with([';', '{', '}'])
+                || (text.line_break_before(at) && !continues(text, at)))
         {
             return Shape::Inert;
         }

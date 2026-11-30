@@ -401,3 +401,22 @@ fn a_python_name_bound_again_in_a_case_pattern_refuses_the_rename() {
     assert_eq!(text(&preview, "status"), "BLOCKED", "{preview:?}");
     assert_eq!(read(&root, "pkg/use.py"), consumer);
 }
+
+#[test]
+fn a_label_and_its_break_and_continue_stay_while_the_function_is_renamed() {
+    let core = "export function dbl(v) {\n    return v * 2\n}\n\nexport function scan() {\n    dbl: for (const i of [1]) {\n        break dbl\n    }\n    outer:\n    for (const j of [1, 2]) {\n        for (;;) { continue outer }\n    }\n    return [1].map(dbl)\n}\n";
+    let (root, preview, _) = rename(
+        "js-labels",
+        &[PACKAGE, ("core.mjs", core)],
+        &[("dbl", "core.mjs", "twice")],
+        false,
+    );
+    complete(&preview);
+    let after = read(&root, "core.mjs");
+    assert!(
+        after.contains("dbl: for (const i of [1]) {\n        break dbl\n"),
+        "{after}"
+    );
+    assert!(after.contains("export function twice(v)"), "{after}");
+    assert!(after.contains("[1].map(twice)"), "{after}");
+}
