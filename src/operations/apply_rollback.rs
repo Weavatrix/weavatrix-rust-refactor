@@ -187,16 +187,26 @@ const UNBLOCK: &str = "Nothing was restored. To roll this apply back, give each 
 fn by_content(root: &Path, tree: &Worktree, receipt: &UndoReceipt, error: &WorktreeError) -> Value {
     let undo = receipt.id().as_str();
     let Some(ledger) = super::apply_ledger::read(root, undo) else {
+        let paths = super::apply_recovery::receipt_paths(root, undo)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        if super::apply_ledger::receipt_undone(root, undo) {
+            return already_undone(root, tree, receipt, "", &paths);
+        }
         return drift_refusal(
             undo,
             error,
             super::apply_ledger::receipt_drift(root, undo),
-            "this apply has no content ledger (an older version made it), so it can only be \
-             rolled back exactly",
+            "this apply has no usable content ledger (missing, damaged, or made by an older \
+             version), so it can only be rolled back exactly",
         );
     };
     let drifted = super::apply_ledger::drift(root, &ledger);
     if !drifted.is_empty() {
+        if super::apply_ledger::undone(root, &ledger) {
+            return already_undone(root, tree, receipt, ledger.operation(), &ledger.paths());
+        }
         return drift_refusal(undo, error, drifted, "the content ledger shows it");
     }
     let plan = match super::apply_ledger::restore_plan(root, &ledger) {
@@ -284,6 +294,56 @@ fn restored_by_content(
             "rollbackTransactionId".to_owned(),
             report.transaction_id().into(),
         );
+    }
+    if let Err(error) = discarded {
+        super::apply::push_warning(
+            &mut answer,
+            &format!(
+                "UNDO_RECEIPT_KEPT: the stale undo receipt {undo} could not be discarded \
+                 ({error}); it is marked spent, is never rolled back again, and is the first \
+                 evicted"
+            ),
+        );
+    }
+    answer
+}
+
+/// `ROLLED_BACK` for an apply whose paths all hold their content from before it already: an
+/// earlier rollback restored them and was stopped (a crash, a kill) before it dropped the
+/// receipt, or the files were put back by hand. Nothing is written; the receipt is discarded (or
+/// marked spent when the worktree will not discard it), the apply forgotten and the directories
+/// it created removed once empty, so the next rollback reaches the apply before it.
+fn already_undone(
+    root: &Path,
+    tree: &Worktree,
+    receipt: &UndoReceipt,
+    operation: &str,
+    paths: &[String],
+) -> Value {
+    let undo = receipt.id().as_str();
+    let discarded = tree.discard_undo(receipt.id());
+    let dirs = super::journal::forget_undo(root, undo);
+    if discarded.is_err() {
+        super::journal::mark_spent(root, undo);
+    }
+    super::journal::prune_empty(root, &dirs);
+    let mut answer = json!({
+        "status": "ROLLED_BACK",
+        "undoId": undo,
+        "restored": 0,
+        "restoredBy": "already",
+        "alreadyRestored": paths,
+        "reason": format!(
+            "every path apply {undo} changed already holds its content from before it — an \
+             earlier rollback_last_apply restored them and was stopped before it could drop the \
+             undo, or they were put back by hand. Nothing was written; its undo was dropped."
+        ),
+        "next": ROLLED_BACK_NEXT,
+    });
+    if !operation.is_empty()
+        && let Some(object) = answer.as_object_mut()
+    {
+        object.insert("operation".to_owned(), operation.into());
     }
     if let Err(error) = discarded {
         super::apply::push_warning(

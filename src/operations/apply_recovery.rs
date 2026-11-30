@@ -147,6 +147,35 @@ fn read_record(pending: &mut Pending, record: &Value) {
 /// (`None` when the apply left it absent), read best effort from the receipt weavatrix-worktree
 /// wrote. Empty when the receipt cannot be read.
 pub(super) fn receipt_paths(root: &Path, undo_id: &str) -> Vec<(String, Option<String>)> {
+    receipt_states(root, undo_id)
+        .into_iter()
+        .map(|state| (state.path, state.after))
+        .collect()
+}
+
+/// One path of a retained receipt: the sha256 it held before the apply and the one the apply
+/// left (`None` for absent).
+pub(super) struct ReceiptState {
+    pub(super) path: String,
+    pub(super) before: Option<String>,
+    pub(super) after: Option<String>,
+}
+
+/// The sha256 a receipt's slot evidence records, `None` for an absent slot.
+fn slot_hash(slot: &Value) -> Option<String> {
+    (slot.get("state").and_then(Value::as_str) == Some("present"))
+        .then(|| {
+            slot.get("evidence")
+                .and_then(|evidence| evidence.get("sha256"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten()
+}
+
+/// Every path a retained receipt covers with its state before and after the apply, read best
+/// effort from the receipt weavatrix-worktree wrote. Empty when the receipt cannot be read.
+pub(super) fn receipt_states(root: &Path, undo_id: &str) -> Vec<ReceiptState> {
     if undo_id.len() != 32 || !undo_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Vec::new();
     }
@@ -165,18 +194,11 @@ pub(super) fn receipt_paths(root: &Path, undo_id: &str) -> Vec<(String, Option<S
             paths
                 .iter()
                 .filter_map(|entry| {
-                    let path = entry.get("path").and_then(Value::as_str)?;
-                    let after = entry.get("after")?;
-                    let hash = (after.get("state").and_then(Value::as_str) == Some("present"))
-                        .then(|| {
-                            after
-                                .get("evidence")
-                                .and_then(|evidence| evidence.get("sha256"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .flatten();
-                    Some((path.to_owned(), hash))
+                    Some(ReceiptState {
+                        path: entry.get("path").and_then(Value::as_str)?.to_owned(),
+                        before: slot_hash(entry.get("before")?),
+                        after: slot_hash(entry.get("after")?),
+                    })
                 })
                 .collect()
         })

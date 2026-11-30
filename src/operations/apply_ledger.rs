@@ -350,6 +350,45 @@ pub(super) fn drift(root: &Path, ledger: &Ledger) -> Vec<Value> {
     found
 }
 
+/// Whether every path holds exactly what it held before the apply (absent where it was absent):
+/// the apply is already undone. An earlier rollback restored it and was stopped before it could
+/// drop the receipt, or the files were put back by hand.
+fn all_before(root: &Path, states: &[(&str, Option<&str>)]) -> bool {
+    !states.is_empty()
+        && states
+            .iter()
+            .all(|(path, before)| match (before, current(root, path)) {
+                (None, Current::Absent) => true,
+                (Some(before), Current::Present(now)) => *before == now,
+                _ => false,
+            })
+}
+
+/// [`all_before`] by the ledger.
+pub(super) fn undone(root: &Path, ledger: &Ledger) -> bool {
+    let states = ledger
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.as_str(),
+                entry.before.as_ref().map(|before| before.sha256.as_str()),
+            )
+        })
+        .collect::<Vec<_>>();
+    all_before(root, &states)
+}
+
+/// [`all_before`] by weavatrix-worktree's receipt, for an apply without a ledger.
+pub(super) fn receipt_undone(root: &Path, undo_id: &str) -> bool {
+    let receipt = super::apply_recovery::receipt_states(root, undo_id);
+    let states = receipt
+        .iter()
+        .map(|state| (state.path.as_str(), state.before.as_deref()))
+        .collect::<Vec<_>>();
+    all_before(root, &states)
+}
+
 /// Every path a receipt without a ledger covers that no longer holds its committed content,
 /// read from weavatrix-worktree's receipt. An identity-only change cannot be seen this way.
 pub(super) fn receipt_drift(root: &Path, undo_id: &str) -> Vec<Value> {

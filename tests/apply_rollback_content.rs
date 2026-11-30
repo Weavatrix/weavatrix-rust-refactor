@@ -338,5 +338,5 @@ fn a_receipt_without_a_ledger_still_names_every_drifted_path() {
         "{refused:?}"
     );
     let reason = refused.get("reason").and_then(Value::as_str).unwrap_or("");
-    assert!(reason.contains("no content ledger"), "{reason}");
+    assert!(reason.contains("no usable content ledger"), "{reason}");
 }
