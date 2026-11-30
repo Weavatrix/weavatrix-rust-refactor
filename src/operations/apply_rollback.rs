@@ -71,6 +71,11 @@ fn retained(root: &Path, tree: &Worktree) -> Result<(Vec<UndoReceipt>, Option<Va
     {
         return Err(completed_by_recovery(undo, &recovery.value));
     }
+    if let Some(recovery) = &recovery
+        && recovery.undid_apply
+    {
+        return Err(apply_undone_by_recovery(&recovery.value));
+    }
     let recovered = recovery.map(|recovery| recovery.value);
     match tree.undo_receipts() {
         Ok(receipts) => Ok((receipts, recovered)),
@@ -93,6 +98,18 @@ fn roll_back_latest(root: &Path, tree: &Worktree, receipts: &[UndoReceipt]) -> V
         .iter()
         .map(|receipt| receipt.id().as_str().to_owned())
         .collect::<Vec<_>>();
+    // An apply whose receipt is gone — consumed by a rollback stopped before it forgot the
+    // apply — leaves the order, and the directories made for it go once empty.
+    let mut known = super::journal::recorded_undos(root);
+    known.extend(super::journal::ledgers(root).into_iter().map(|(id, _)| id));
+    known.sort();
+    known.dedup();
+    for recorded in known {
+        if !ids.contains(&recorded) {
+            let dirs = super::journal::forget_undo(root, &recorded);
+            super::journal::prune_empty(root, &dirs);
+        }
+    }
     super::journal::drop_stale_ledgers(root, &ids);
     let order = super::journal::apply_order(root, &ids);
     let rebuilt = super::journal::rebuild(root, &order);
@@ -498,6 +515,32 @@ fn completed_by_recovery(undo: &str, recovered: &Value) -> Value {
         ),
         "recovered": recovered,
         "next": ROLLED_BACK_NEXT,
+    })
+}
+
+/// `ROLLED_BACK` when recovery restored the files an interrupted apply had changed: that apply
+/// — the last one, never completed — is undone, and no other apply is rolled back in the same
+/// call, as for an interrupted rollback.
+fn apply_undone_by_recovery(recovered: &Value) -> Value {
+    let transaction = recovered
+        .get("transactionId")
+        .and_then(Value::as_str)
+        .unwrap_or("of unknown id");
+    json!({
+        "status": "ROLLED_BACK",
+        "restored": recovered
+            .get("files")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        "restoredBy": "recovery",
+        "reason": format!(
+            "the last apply (transaction {transaction}) had been interrupted part-way; recovery \
+             restored every file it had changed, which undoes it. No other apply was rolled \
+             back."
+        ),
+        "recovered": recovered,
+        "next": "rollback_last_apply again undoes the completed apply before the interrupted \
+                 one, if one is retained.",
     })
 }
 

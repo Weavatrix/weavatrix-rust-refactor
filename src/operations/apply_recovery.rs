@@ -80,9 +80,22 @@ impl Pending {
     fn named(&self) -> String {
         match (self.kind, &self.operation, &self.undo_id) {
             (Kind::Rollback, _, Some(undo)) => format!("rollback of apply {undo}"),
+            (_, Some(operation), _) if self.restores_by_content() => {
+                format!("rollback by content ({operation})")
+            }
             (_, Some(operation), _) => format!("{operation} {}", self.kind.label()),
             _ => self.kind.label().to_owned(),
         }
+    }
+
+    /// Whether the interrupted transaction was `rollback_last_apply` restoring an apply by
+    /// content (a plain worktree transaction named after it), not an apply.
+    fn restores_by_content(&self) -> bool {
+        self.kind != Kind::Rollback
+            && self
+                .operation
+                .as_deref()
+                .is_some_and(|operation| operation.starts_with("rollback_last_apply"))
     }
 }
 
@@ -338,6 +351,9 @@ pub(super) struct Recovery {
     pub(super) value: Value,
     /// The apply whose interrupted rollback recovery completed: that rollback has now happened.
     pub(super) completed_rollback: Option<String>,
+    /// Whether recovery restored the files an interrupted apply had changed: that apply is
+    /// undone, which is what a `rollback_last_apply` asking for it wanted.
+    pub(super) undid_apply: bool,
 }
 
 /// Recovers the interrupted transaction, under this crate's exclusive repository lock (the
@@ -381,6 +397,10 @@ pub(super) fn recover(root: &Path, tree: &Worktree) -> Result<Option<Recovery>, 
                 .as_ref()
                 .is_some_and(|retained| !retained.contains(undo))
         });
+    let undid_apply = report.action() == RecoveryAction::RolledBack
+        && pending.as_ref().is_some_and(|pending| {
+            pending.kind != Kind::Rollback && !pending.restores_by_content()
+        });
     let mut files = pending
         .as_ref()
         .map(|pending| pending.files.clone())
@@ -405,6 +425,7 @@ pub(super) fn recover(root: &Path, tree: &Worktree) -> Result<Option<Recovery>, 
     Ok(Some(Recovery {
         value,
         completed_rollback,
+        undid_apply,
     }))
 }
 
@@ -435,6 +456,12 @@ fn summary(pending: Option<&Pending>, action: RecoveryAction) -> String {
         .map(|id| format!(" (transaction {id})"))
         .unwrap_or_default();
     let rollback = pending.is_some_and(|pending| pending.kind == Kind::Rollback);
+    if action == RecoveryAction::RolledBack && pending.is_some_and(Pending::restores_by_content) {
+        return format!(
+            "an interrupted {named}{transaction} had restored part of the files; they were put \
+             back to the content the apply left, so the rollback can run again whole"
+        );
+    }
     match (action, rollback) {
         (RecoveryAction::RolledBack, true) => format!(
             "an interrupted {named}{transaction} was completed: its files are back to their \
