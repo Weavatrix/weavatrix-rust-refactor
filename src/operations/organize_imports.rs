@@ -494,7 +494,7 @@ fn plan_statement(source: &str, statement: &Import, drop: &[bool], comment: &str
         .iter()
         .map(|binding| (binding.start, binding.end))
         .collect::<Vec<_>>();
-    let cuts = runs(&spans, drop)
+    let cuts = runs(source, &spans, drop, comment)
         .into_iter()
         .map(|(start, end)| (start, end, String::new()))
         .collect::<Vec<_>>();
@@ -514,8 +514,14 @@ fn plan_statement(source: &str, statement: &Import, drop: &[bool], comment: &str
 /// A run is taken whole rather than one member at a time, because the separator belongs to
 /// whichever neighbour survives — and two per-member ranges that each claimed a comma would
 /// overlap. A run followed by a survivor takes everything up to that survivor; a run that ends
-/// the list takes everything after the survivor before it. A list dropped whole has no range.
-pub(super) fn runs(spans: &[(usize, usize)], drop: &[bool]) -> Vec<(usize, usize)> {
+/// the list takes everything after the survivor before it ([`trailing_run`]). A list dropped
+/// whole has no range. `comment` opens a line comment of the language.
+pub(super) fn runs(
+    source: &str,
+    spans: &[(usize, usize)],
+    drop: &[bool],
+    comment: &str,
+) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut at = 0;
     while at < spans.len() {
@@ -530,11 +536,76 @@ pub(super) fn runs(spans: &[(usize, usize)], drop: &[bool]) -> Vec<(usize, usize
         if last + 1 < spans.len() {
             ranges.push((spans[at].0, spans[last + 1].0));
         } else if at > 0 {
-            ranges.push((spans[at - 1].1, spans[last].1));
+            ranges.push(trailing_run(
+                source,
+                spans[at - 1].1,
+                spans[at].0,
+                spans[last].1,
+                comment,
+            ));
         }
         at = last + 1;
     }
     ranges
+}
+
+/// The range a run of dropped members that ends its list takes: `survivor` is where the member
+/// before it ends, `first..last` the run.
+///
+/// On the survivor's line, everything after the survivor goes, its separator included. A run on
+/// lines of its own takes those lines whole — each member's trailing comment goes with it, and
+/// so do the blank and comment lines above it — and leaves the survivor its separator and its
+/// own comment: `a,  # kept` then `b,  # gone` keeps `a,  # kept`, where cutting from the
+/// survivor's end would leave `a,  # gone`. A closing bracket on the run's last line stays on
+/// that line. A survivor's line that continues with anything else (a `\` continuation) keeps the
+/// cut from the survivor's end.
+fn trailing_run(
+    source: &str,
+    survivor: usize,
+    first: usize,
+    last: usize,
+    comment: &str,
+) -> (usize, usize) {
+    let whole = (survivor, last);
+    let comment_or_nothing = |text: &str| {
+        let text = text.trim();
+        text.is_empty() || (!comment.is_empty() && text.starts_with(comment))
+    };
+    let Some(between) = source.get(survivor..first) else {
+        return whole;
+    };
+    let Some(newline) = between.find('\n') else {
+        return whole;
+    };
+    // The survivor's line holds at most its separator and a comment; the lines up to the run
+    // hold only comments, and the run's own line only indentation before it.
+    let separated = between.get(..newline).unwrap_or_default().trim_start();
+    let above = between.get(newline + 1..).unwrap_or_default();
+    let (lines, indent) = above.rsplit_once('\n').unwrap_or(("", above));
+    if !comment_or_nothing(separated.strip_prefix(',').unwrap_or(separated))
+        || !lines.lines().all(comment_or_nothing)
+        || !indent.trim().is_empty()
+    {
+        return whole;
+    }
+    let line_start = survivor + newline + 1;
+    let line_end = source
+        .get(last..)
+        .and_then(|rest| rest.find('\n'))
+        .map_or(source.len(), |offset| last + offset);
+    let rest = source.get(last..line_end).unwrap_or_default();
+    let after_separator = rest
+        .trim_start()
+        .strip_prefix(',')
+        .map_or(last, |tail| line_end - tail.len());
+    let end = if comment_or_nothing(source.get(after_separator..line_end).unwrap_or_default())
+        && line_end < source.len()
+    {
+        line_end + 1
+    } else {
+        after_separator
+    };
+    (line_start, end)
 }
 
 /// `source[start..end]` with each `(from, to, text)` cut replaced; `None` when a cut does not fit.
@@ -881,11 +952,72 @@ mod tests {
 
     #[test]
     fn runs_take_the_separator_of_the_surviving_neighbour() {
+        let source = "a, b, c";
         let spans = [(0, 1), (3, 4), (6, 7)];
-        assert_eq!(runs(&spans, &[true, false, false]), vec![(0, 3)]);
-        assert_eq!(runs(&spans, &[false, false, true]), vec![(4, 7)]);
-        assert_eq!(runs(&spans, &[false, true, true]), vec![(1, 7)]);
-        assert!(runs(&spans, &[true, true, true]).is_empty());
+        let cut = |drop: &[bool]| runs(source, &spans, drop, "//");
+        assert_eq!(cut(&[true, false, false]), vec![(0, 3)]);
+        assert_eq!(cut(&[false, false, true]), vec![(4, 7)]);
+        assert_eq!(cut(&[false, true, true]), vec![(1, 7)]);
+        assert!(cut(&[true, true, true]).is_empty());
+    }
+
+    #[test]
+    fn a_trailing_run_on_lines_of_its_own_leaves_the_survivor_its_comment() {
+        let cut = |source: &str, survivor: &str, dropped: &[&str], comment: &str| {
+            let mut spans = vec![];
+            for name in std::iter::once(&survivor).chain(dropped) {
+                let start = source.find(name).expect("member");
+                spans.push((start, start + name.len()));
+            }
+            let mut drop = vec![false];
+            drop.extend(dropped.iter().map(|_| true));
+            let cuts = runs(source, &spans, &drop, comment)
+                .into_iter()
+                .map(|(start, end)| (start, end, String::new()))
+                .collect::<Vec<_>>();
+            splice(source, 0, source.len(), &cuts).expect("fits")
+        };
+        assert_eq!(
+            cut(
+                "{\r\n    one, // kept\r\n    two,\r\n    // about the last\r\n    three, // gone\r\n}",
+                "one",
+                &["two", "three"],
+                "//"
+            ),
+            "{\r\n    one, // kept\r\n}"
+        );
+        assert_eq!(
+            cut("(join,  # kept\n    basename)", "join", &["basename"], "#"),
+            "(join,  # kept\n)"
+        );
+        assert_eq!(
+            cut(
+                "(join,  # kept\n\n    # about it\n    basename,  # gone\n)",
+                "join",
+                &["basename"],
+                "#"
+            ),
+            "(join,  # kept\n)"
+        );
+        assert_eq!(
+            cut("(join,  # kept\n    basename,)", "join", &["basename"], "#"),
+            "(join,  # kept\n)"
+        );
+        // A `\` continuation, a comma-first list and one line keep the cut from the survivor.
+        assert_eq!(
+            cut(
+                "import getcwd, \\\n    getpid  # x",
+                "getcwd",
+                &["getpid"],
+                "#"
+            ),
+            "import getcwd  # x"
+        );
+        assert_eq!(
+            cut("(join\n    , basename)", "join", &["basename"], "#"),
+            "(join)"
+        );
+        assert_eq!(cut("{a, b} // c", "a", &["b"], "//"), "{a} // c");
     }
 
     #[test]

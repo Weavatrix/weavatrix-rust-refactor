@@ -1328,7 +1328,7 @@ fn prune(
                 .collect::<Vec<_>>();
             let drop = keep.iter().map(|kept| !kept).collect::<Vec<_>>();
             cuts.extend(
-                runs(&spans, &drop)
+                runs(source, &spans, &drop, "//")
                     .into_iter()
                     .map(|(start, end)| (start, end, String::new())),
             );
