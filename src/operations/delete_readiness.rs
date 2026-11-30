@@ -9,7 +9,9 @@
 //! any indexed file — not in a macro argument, a format string, a callback position or a
 //! `getattr` string — and whose full extent, attributes to closing brace, was proven. Any of
 //! those the graph cannot explain makes the answer `UNPROVEN`. An exported symbol caps at
-//! `UNPROVEN`, because consumers outside this repository are invisible. The verdict stays
+//! `UNPROVEN`, because consumers outside this repository are invisible — and so does a public
+//! member of an exported JavaScript or TypeScript class, interface or object, which those
+//! consumers reach through its type (see [`super::exposure`]). The verdict stays
 //! `REVIEW_REQUIRED`: this operation never writes.
 //!
 //! "Inside its own extent" is decided by position, not by line: a call after the closing brace
@@ -19,6 +21,7 @@
 
 use crate::declaration::{DeclarationRange, locate, removal_span};
 use crate::evidence::{Risk, declaring_file, read_source};
+use crate::operations::exposure::{Publication, published_member};
 use crate::operations::name_net::{
     Dispatch, Explained, NameNet, bare_name, binding, certain_binding, dispatch, runtime_entry,
 };
@@ -78,6 +81,8 @@ struct Subject<'state> {
     /// An attribute or decorator this tool cannot read, which may bind it or only wrap it.
     wrapped: Option<String>,
     dispatched: Option<Dispatch>,
+    /// How a member reaches consumers outside the repository through its exported type.
+    published: Option<Publication>,
     net: NameNet,
 }
 
@@ -133,12 +138,21 @@ impl<'state> Subject<'state> {
             (Some(file), Some(source), Some(range)) => dispatch(file, source, name, range),
             _ => None,
         };
+        // The graph's column counts characters of the source; blanked text may count others.
+        let published = match (file.as_deref(), source.as_deref(), code.as_deref()) {
+            (Some(file), Some(source), Some(code)) => node.span.as_ref().and_then(|span| {
+                let start = offset_of(source, span.start.line, span.start.column)?;
+                published_member(state.graph(), index, node, file, code, start)
+            }),
+            _ => None,
+        };
         Self {
             node,
-            signals: Risk::assess(node, code.as_deref()),
+            signals: Risk::assess(node, code.as_deref()).published(published.is_some()),
             bound,
             wrapped,
             dispatched,
+            published,
             net: NameNet::scan(state, name, &explained),
             file,
             source,
@@ -230,10 +244,17 @@ impl<'state> Subject<'state> {
             ));
         }
         if exported {
+            let through = self
+                .published
+                .as_ref()
+                .map(|published| format!(" ({})", published.describe()))
+                .unwrap_or_default();
             return Some(Verdict::unproven(
                 "medium",
-                "exported: no use inside this repository, but consumers outside it are invisible"
-                    .to_owned(),
+                format!(
+                    "exported{through}: no use inside this repository, but consumers outside it \
+                     are invisible"
+                ),
             ));
         }
         if self.removal().is_none() {
