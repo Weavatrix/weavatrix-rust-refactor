@@ -1,7 +1,11 @@
 //! What moving a declaration to another file would do, and the edit plan that does it.
 //!
-//! The answer has two halves. The cycle projection simulates the moved symbol's edges in their
-//! new file — a projection from graph edges, not a rebuild. The plan is the mechanical half: cut
+//! The answer has two halves. The cycle projection says which file dependencies the move puts on
+//! a cycle. For Rust it simulates the moved symbol's graph edges in their new file, and a cycle
+//! is informational: modules of one crate may depend on each other. For an ES module it reads the
+//! static imports of the files as the plan leaves them, and a cycle bears on the verdict: one of
+//! whose modules reads another's binding while it loads is refused (see `script_cycles`). The
+//! plan is the mechanical half: cut
 //! the declaration with its attached docs and attributes (and a Rust type's `impl` blocks),
 //! insert it into `to_file` — creating the file, and the `mod` declaration Rust needs, when it
 //! does not exist — import what the moved code uses, and keep every reference to the old place
@@ -17,6 +21,9 @@
 //! The planned result of every touched file is run through the same syntax gate the applier
 //! uses; a plan whose result would not parse is refused here rather than at preview.
 
+#[cfg(test)]
+mod cycle_tests;
+mod load_time;
 mod rust;
 mod rust_globs;
 mod rust_items;
@@ -26,6 +33,7 @@ mod rust_private;
 mod rust_refs;
 mod rust_traits;
 mod script;
+mod script_cycles;
 mod target;
 mod text;
 
@@ -173,6 +181,60 @@ struct Planned {
     explained: Explained,
     /// Files other than the destination whose import of the symbol now names the new file.
     rewritten: BTreeSet<String>,
+    /// The cycles the planner projected itself, from the files as the plan leaves them; `None`
+    /// takes them from the graph's edges.
+    cycles: Option<Cycles>,
+}
+
+/// What a move does to the dependency cycles between files.
+struct Cycles {
+    /// Dependencies `(from, to)` that lie on a cycle after the move and did not before.
+    introduced: Vec<(String, String)>,
+    /// Dependencies that lay on a cycle before the move and no longer do.
+    removed: Vec<(String, String)>,
+    /// How many dependencies lie on a cycle, before and after.
+    before: usize,
+    after: usize,
+    /// Dependencies the move adds.
+    new_dependencies: Vec<(String, String)>,
+    /// One cycle the move creates or lengthens per group of files it ties together, as the
+    /// files around it, the first repeated at the end. Empty for a projection from the graph.
+    paths: Vec<Vec<String>>,
+}
+
+impl Cycles {
+    /// The projection from the graph: the moved symbol's edges redirected to its new file.
+    fn from_graph(state: &RepositoryState, id: &str, to: &str) -> Self {
+        let owners = owners(state);
+        let before = file_edges(state, &owners, None);
+        let after = file_edges(state, &owners, Some((id, to)));
+        let cycles_before = cycles(&before);
+        let cycles_after = cycles(&after);
+        Self {
+            introduced: cycles_after
+                .iter()
+                .filter(|cycle| !cycles_before.contains(cycle))
+                .cloned()
+                .collect(),
+            removed: cycles_before
+                .iter()
+                .filter(|cycle| !cycles_after.contains(cycle))
+                .cloned()
+                .collect(),
+            before: cycles_before.len(),
+            after: cycles_after.len(),
+            new_dependencies: after
+                .iter()
+                .filter(|edge| !before.contains(*edge))
+                .cloned()
+                .collect(),
+            paths: Vec::new(),
+        }
+    }
+
+    fn pairs(pairs: &[(String, String)]) -> Vec<Value> {
+        pairs.iter().map(|(a, b)| json!([a, b])).collect()
+    }
 }
 
 pub(super) fn move_symbol(state: &RepositoryState, arguments: &Value) -> Value {
@@ -327,30 +389,20 @@ fn answer(
     node: &weavatrix_rust::Node,
     request: &Request<'_>,
     family: Family,
-    planned: Planned,
+    mut planned: Planned,
 ) -> Value {
     let state = request.state;
     let id = node.id.as_str();
-    let owners = owners(state);
-    let before = file_edges(state, &owners, None);
-    let after = file_edges(state, &owners, Some((id, request.to)));
-    let cycles_before = cycles(&before);
-    let cycles_after = cycles(&after);
-    let introduced = cycles_after
+    let cycles = planned
+        .cycles
+        .take()
+        .unwrap_or_else(|| Cycles::from_graph(state, id, request.to));
+    let new_dependencies = cycles
+        .new_dependencies
         .iter()
-        .filter(|cycle| !cycles_before.contains(cycle))
-        .map(|(a, b)| json!([a, b]))
-        .collect::<Vec<_>>();
-    let removed = cycles_before
-        .iter()
-        .filter(|cycle| !cycles_after.contains(cycle))
-        .map(|(a, b)| json!([a, b]))
-        .collect::<Vec<_>>();
-    let new_dependencies = after
-        .iter()
-        .filter(|edge| !before.contains(*edge))
         .map(|(source, target)| json!({"from": source, "to": target}))
         .collect::<Vec<_>>();
+    let owners = owners(state);
     let importers = state
         .graph()
         .edges()
@@ -362,7 +414,7 @@ fn answer(
     // An intra-crate Rust module cycle is legal; an ES-module cycle can leave a binding
     // uninitialized at load time.
     let rust = family == Family::Rust;
-    let verdict = if introduced.is_empty() || rust {
+    let verdict = if cycles.introduced.is_empty() || rust {
         "FEASIBLE"
     } else {
         "WOULD_VIOLATE"
@@ -397,16 +449,22 @@ fn answer(
             "createsFile": request.destination.is_none(),
         },
         "cycles": {
-            "introduced": introduced,
-            "removed": removed,
-            "before": cycles_before.len(),
-            "after": cycles_after.len(),
+            "introduced": Cycles::pairs(&cycles.introduced),
+            "removed": Cycles::pairs(&cycles.removed),
+            "before": cycles.before,
+            "after": cycles.after,
+            "paths": cycles.paths,
             "bearing": if rust { "INFORMATIONAL" } else { "VERDICT" },
         },
         "architecture": {
             "evaluated": false,
-            "reason": "move_symbol evaluates no architecture rules; only file-level dependency \
-                       cycles are projected",
+            "reason": if rust {
+                "move_symbol evaluates no architecture rules; only file-level dependency \
+                 cycles are projected"
+            } else {
+                "move_symbol evaluates no architecture rules; only the import cycles of the \
+                 modules as the plan leaves them are projected"
+            },
         },
         "blastRadius": {
             "importers": importers.iter().collect::<Vec<_>>(),

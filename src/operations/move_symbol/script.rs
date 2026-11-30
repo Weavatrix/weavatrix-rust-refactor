@@ -115,6 +115,7 @@ pub(super) fn plan(request: &Request<'_>) -> Result<Planned, Value> {
     if let Some(doubt) = first_typed {
         planned.uncertain.push(doubt);
     }
+    planned.cycles = super::script_cycles::project(request, &retargets, &planned)?;
     Ok(planned)
 }
 
