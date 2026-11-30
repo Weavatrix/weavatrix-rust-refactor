@@ -334,3 +334,40 @@ fn an_answer_that_removes_nothing_lists_its_holds_under_held() {
     assert!(held(&answer, "fmt_write").is_some(), "{answer:?}");
     assert!(text(&answer, "reason").contains("see held"), "{answer:?}");
 }
+
+#[test]
+fn a_snake_case_alias_of_a_camel_case_item_is_held_for_what_it_renames() {
+    // `fmt_write` and `read_trait` are not CamelCase; the items they rename are. `Write` is.
+    let root = repository(
+        "alias",
+        &[
+            ("src/lib.rs", "pub mod b;\npub mod a;\n"),
+            ("src/b.rs", NUMBERS),
+            (
+                "src/a.rs",
+                "use std::fmt::Write as fmt_write;\nuse std::{io::Read as read_trait, fmt::Debug};\nuse crate::b::{one, two};\n\npub fn run() -> String {\n    let mut text = String::new();\n    let _ = text.write_str(\"x\");\n    let _ = one();\n    text\n}\n",
+            ),
+        ],
+    );
+    let answer = RefactorSession::read_only()
+        .call(
+            &open(&root),
+            "organize_imports",
+            &json!({"file": "src/a.rs"}),
+        )
+        .expect("declared tool");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(removed(&answer), ["two"], "{answer:?}");
+    for alias in ["fmt_write", "read_trait"] {
+        let reason = held(&answer, alias).map_or("", |entry| text(entry, "reason"));
+        assert!(
+            reason.starts_with("it renames a CamelCase item"),
+            "{alias}: {answer:?}"
+        );
+    }
+    let reason = held(&answer, "Debug").map_or("", |entry| text(entry, "reason"));
+    assert!(
+        reason.starts_with("a CamelCase import can be a trait"),
+        "{answer:?}"
+    );
+}

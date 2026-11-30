@@ -59,6 +59,8 @@ use weavatrix_rust::{NodeKind, RepositoryState};
 
 const RUST_TRAIT: &str = "a CamelCase import can be a trait used only through its methods, so \
      its name not appearing does not prove it is unused";
+const RUST_TRAIT_RENAMED: &str = "it renames a CamelCase item, which can be a trait used only \
+     through its methods, so the new name not appearing does not prove it is unused";
 const RUST_ANON: &str = "`as _` imports a trait for its methods without binding a name, so its \
      use cannot be counted";
 const RUST_PUB: &str = "a `pub` or `pub(...)` use is visible to other modules, whose uses are \
@@ -891,8 +893,10 @@ impl<'a> Judge<'a> {
             Some(RUST_PUB)
         } else if matches!(name, "self" | "super" | "crate" | "Self") {
             Some(RUST_SELF)
-        } else if possible_trait(name) || possible_trait(&leaf.original) {
+        } else if possible_trait(name) {
             Some(RUST_TRAIT)
+        } else if possible_trait(&leaf.original) {
+            Some(RUST_TRAIT_RENAMED)
         } else if self.include {
             Some(RUST_INCLUDE)
         } else if item.nested && outside && self.macro_rules {
