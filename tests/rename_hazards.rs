@@ -644,6 +644,72 @@ fn a_trait_method_is_never_renamed_on_one_side() {
     );
 }
 
+/// A trait method renamed whole — the trait's declaration and every implementation in one batch,
+/// as the one-sided refusal recommends — takes its `.area()` calls with it: every `fn area` such
+/// a call could reach is renamed in the batch. Each call is matched by the name (`LEXICAL_EXACT`).
+/// A call through a path the backend does not resolve, a standard method's name, or a batch
+/// that leaves one implementation out stays refused.
+#[test]
+fn a_trait_method_renamed_whole_takes_its_calls_with_it() {
+    let source = "pub trait Shape {\n    fn area(&self) -> f64;\n}\n\npub struct Circle;\n\nimpl Shape for Circle {\n    fn area(&self) -> f64 {\n        1.0\n    }\n}\n\npub struct Square;\n\nimpl Shape for Square {\n    fn area(&self) -> f64 {\n        4.0\n    }\n}\n";
+    let caller = "use crate::a::{Circle, Shape};\n\npub fn total(c: &Circle) -> f64 {\n    c.area() + crate::a::Square.area()\n}\n";
+    let files = [
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a.rs", source),
+        ("src/b.rs", caller),
+    ];
+    let whole = [
+        ("area", "src/a.rs", Some(2), "surface"),
+        ("area", "src/a.rs", Some(8), "surface"),
+        ("area", "src/a.rs", Some(16), "surface"),
+    ];
+    for batch in [&whole[..], &[whole[2], whole[0], whole[1]][..]] {
+        let (root, answer) = run("trait-whole-calls", &files, batch, true, true);
+        assert_eq!(status(&answer), "PREVIEW_OK", "{answer:?}");
+        assert_eq!(edited(&answer, "src/b.rs"), [4, 4], "{answer:?}");
+        assert_eq!(
+            read(&root, "src/a.rs"),
+            source.replace("fn area", "fn surface")
+        );
+        assert_eq!(
+            read(&root, "src/b.rs"),
+            caller.replace(".area()", ".surface()")
+        );
+    }
+    let partial = preview("trait-part-calls", &files, &whole[..2], true);
+    assert_eq!(status(&partial), "BLOCKED", "{partial:?}");
+    let pathed = preview(
+        "trait-path-calls",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", source),
+            (
+                "src/b.rs",
+                "use crate::a::{Circle, Shape};\n\npub fn total(c: &Circle) -> f64 {\n    c.area() + Shape::area(c)\n}\n",
+            ),
+        ],
+        &whole,
+        true,
+    );
+    assert_eq!(status(&pathed), "BLOCKED", "{pathed:?}");
+    let standard = preview(
+        "trait-standard-calls",
+        &[
+            ("src/lib.rs", "pub mod a;\n"),
+            (
+                "src/a.rs",
+                "pub trait Sized2 {\n    fn len(&self) -> usize;\n}\n\npub struct Bag;\n\nimpl Sized2 for Bag {\n    fn len(&self) -> usize {\n        0\n    }\n}\n\npub fn count(b: &Bag) -> usize {\n    b.len()\n}\n",
+            ),
+        ],
+        &[
+            ("len", "src/a.rs", Some(2), "size"),
+            ("len", "src/a.rs", Some(8), "size"),
+        ],
+        true,
+    );
+    assert_eq!(status(&standard), "BLOCKED", "{standard:?}");
+}
+
 /// An implementation of a trait from outside the repository can never be renamed: there is no
 /// declaration to rename with it.
 #[test]

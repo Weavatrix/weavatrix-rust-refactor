@@ -113,6 +113,54 @@ fn chains(renames: &[Rename]) -> Vec<Value> {
     found
 }
 
+/// The refusal of the whole batch for one sub-rename that cannot be planned, carrying its cause.
+fn blocked(request: &Request, count: usize, cause: &Value) -> Value {
+    json!({
+        "status": "BLOCKED",
+        "reason": format!(
+            "{} could not be renamed, so none of the {count} renames were planned",
+            request.symbol
+        ),
+        "failed": {"symbol": request.symbol, "newName": request.new_name},
+        "cause": cause.clone(),
+    })
+}
+
+/// A Rust trait method the batch renames whole — the trait's declaration and every
+/// implementation, to one new name — has its `.name(..)` calls attributed once the whole batch
+/// is known: every `fn` such a call could reach in the repository is renamed with it. The first
+/// rename of each such trait method is planned again with its calls; the others keep theirs
+/// out, so no call is edited twice.
+fn attribute_trait_calls(
+    state: &RepositoryState,
+    requested: &[Request],
+    renames: &mut [Rename],
+) -> Result<(), Value> {
+    let groups = renames
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rename)| {
+            super::rename_calls::trait_group(state, rename, renames).map(|group| (index, group))
+        })
+        .collect::<Vec<_>>();
+    let mut done = BTreeSet::new();
+    for (index, group) in groups {
+        let (Some(request), Some(rename)) = (requested.get(index), renames.get(index)) else {
+            continue;
+        };
+        if !done.insert((rename.old_name.clone(), rename.new_name.clone())) {
+            continue;
+        }
+        let found =
+            super::rename_symbol::sites_in(state, &request.symbol, &request.new_name, Some(&group))
+                .map_err(|refusal| blocked(request, requested.len(), &refusal))?;
+        if let Some(slot) = renames.get_mut(index) {
+            *slot = found;
+        }
+    }
+    Ok(())
+}
+
 /// `rename_related_symbols`: one plan, one token, all or nothing.
 pub(super) fn rename_related_symbols(
     state: &RepositoryState,
@@ -131,19 +179,11 @@ pub(super) fn rename_related_symbols(
     for request in &requested {
         match sites(state, &request.symbol, &request.new_name) {
             Ok(found) => renames.push(found),
-            Err(refusal) => {
-                return json!({
-                    "status": "BLOCKED",
-                    "reason": format!(
-                        "{} could not be renamed, so none of the {} renames were planned",
-                        request.symbol,
-                        requested.len()
-                    ),
-                    "failed": {"symbol": request.symbol, "newName": request.new_name},
-                    "cause": refusal,
-                });
-            }
+            Err(refusal) => return blocked(request, requested.len(), &refusal),
         }
+    }
+    if let Err(refusal) = attribute_trait_calls(state, &requested, &mut renames) {
+        return refusal;
     }
 
     // Contradictions inside the batch, then clashes with what the tree already declares,
@@ -174,16 +214,7 @@ pub(super) fn rename_related_symbols(
             if let Some(cause) = super::rename_calls::left_calls(state, rename, &renames)
                 .or_else(|| rename_checks::left_unrenamed(rename, &renames))
             {
-                return json!({
-                    "status": "BLOCKED",
-                    "reason": format!(
-                        "{} could not be renamed, so none of the {} renames were planned",
-                        request.symbol,
-                        requested.len()
-                    ),
-                    "failed": {"symbol": request.symbol, "newName": request.new_name},
-                    "cause": cause,
-                });
+                return blocked(request, requested.len(), &cause);
             }
         }
     }

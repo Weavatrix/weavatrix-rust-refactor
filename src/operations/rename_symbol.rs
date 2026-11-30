@@ -581,6 +581,17 @@ pub(super) fn sites(
     symbol: &str,
     new_name: &str,
 ) -> Result<Rename, Value> {
+    sites_in(state, symbol, new_name, None)
+}
+
+/// [`sites`] for a rename in a batch that renames its Rust trait method whole (`group`): the
+/// method's `.name(..)` calls are then attributed as an inherent method's are.
+pub(super) fn sites_in(
+    state: &RepositoryState,
+    symbol: &str,
+    new_name: &str,
+    group: Option<&super::rename_calls::TraitGroup>,
+) -> Result<Rename, Value> {
     let Some(index) = resolve_symbol(state.graph(), symbol) else {
         return Err(rename_checks::unresolved(state.graph(), symbol));
     };
@@ -628,7 +639,7 @@ pub(super) fn sites(
         line: span.start.line,
         column: span.start.column,
     };
-    symbol_sites(state, target, old_name, new_name)
+    symbol_sites(state, target, old_name, new_name, group)
 }
 
 /// The refusal for a Rust module: its name is its file's name (`x.rs`, `x/mod.rs`) and the first
@@ -668,6 +679,7 @@ fn symbol_sites(
     target: Target,
     old_name: String,
     new_name: &str,
+    group: Option<&super::rename_calls::TraitGroup>,
 ) -> Result<Rename, Value> {
     let Target {
         id,
@@ -709,6 +721,7 @@ fn symbol_sites(
             id: &id,
             file: &file,
             name: &old_name,
+            group,
         };
         let calls = super::rename_calls::prove(state, &target, &occurrences, &mut proven);
         call_proof = calls.unproven;
