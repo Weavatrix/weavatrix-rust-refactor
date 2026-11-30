@@ -649,11 +649,17 @@ impl Scan<'_> {
         if found.uncertain_count > 0 {
             warnings.push("UNCERTAIN_MATCHES");
         }
+        // A file outside the index that could not be read is among the unreadable files; only
+        // one that matched is a not-indexed match, and a walk that stopped early is its own
+        // doubt.
         if !self.unreadable().is_empty() {
             warnings.push("UNREADABLE_FILES");
         }
-        if !self.outside.is_clear() {
+        if !self.outside.matched.is_empty() {
             warnings.push("NOT_INDEXED_MATCHES");
+        }
+        if self.outside.truncated {
+            warnings.push("WALK_TRUNCATED");
         }
         if self.rematches {
             warnings.push("REPLACEMENT_MATCHES_PATTERN");

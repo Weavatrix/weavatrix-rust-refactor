@@ -63,6 +63,15 @@ pub(crate) fn fixture_repository(name: &str, files: &[(&str, &str)]) -> PathBuf 
     root
 }
 
+/// Writes `bytes`, which need not be UTF-8, to `path` under a fixture `root`.
+pub(crate) fn fixture_bytes(root: &std::path::Path, path: &str, bytes: &[u8]) {
+    let target = root.join(path);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).expect("fixture parent");
+    }
+    fs::write(target, bytes).expect("fixture file");
+}
+
 /// Removes a fixture file or directory, ignoring one that is already gone.
 pub(crate) fn remove_fixture_path(path: &std::path::Path) {
     if path.is_dir() {

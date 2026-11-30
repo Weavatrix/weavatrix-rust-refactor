@@ -11,7 +11,7 @@
 //!   `PARTIAL`.
 
 use crate::operations::RefactorSession;
-use crate::test_support::{fixture_repository, remove_fixture_path};
+use crate::test_support::{fixture_bytes, fixture_repository, remove_fixture_path};
 use blazingly_json::{Value, json};
 use std::path::{Path, PathBuf};
 use weavatrix_rust::Weavatrix;
@@ -667,4 +667,46 @@ fn a_python_format_field_is_listed_beside_the_keyword_that_fills_it() {
         assert!(field.is_some(), "{everything:?}");
         remove_fixture_path(&root);
     }
+}
+
+fn warnings(value: &Value) -> Vec<&str> {
+    value
+        .get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+#[test]
+fn an_unreadable_file_outside_the_index_is_no_not_indexed_match() {
+    let source = "pub fn widget() -> u32 {\n    1\n}\n\npub fn run() -> u32 {\n    widget()\n}\n";
+    let root = fixture_repository(
+        "bulk-outside-unreadable",
+        &[("Cargo.toml", MANIFEST), ("src/lib.rs", source)],
+    );
+    fixture_bytes(&root, "docs/latin1.md", b"# caf\xE9\n\nwidget\n");
+    let arguments = replace("\\bwidget\\b", "gadget", "");
+    let planned = plan_everything(&root, &arguments);
+    assert_eq!(text(&planned, "status"), "PLANNED", "{planned:?}");
+    assert_eq!(text(&planned, "completeness"), "PARTIAL", "{planned:?}");
+    let warned = warnings(&planned);
+    assert!(warned.contains(&"UNREADABLE_FILES"), "{planned:?}");
+    assert!(
+        !warned.contains(&"NOT_INDEXED_MATCHES"),
+        "no file outside the index matched: {planned:?}"
+    );
+    remove_fixture_path(&root);
+    // A manifest outside the index that does match is one.
+    let manifest = format!("{MANIFEST}description = \"a widget\"\n");
+    let root = fixture_repository(
+        "bulk-outside-matched",
+        &[("Cargo.toml", manifest.as_str()), ("src/lib.rs", source)],
+    );
+    let planned = plan_everything(&root, &arguments);
+    let warned = warnings(&planned);
+    assert!(warned.contains(&"NOT_INDEXED_MATCHES"), "{planned:?}");
+    assert!(!warned.contains(&"UNREADABLE_FILES"), "{planned:?}");
+    remove_fixture_path(&root);
 }
