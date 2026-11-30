@@ -458,6 +458,32 @@ fn rename_of_a_rust_method_lists_unproven_receiver_calls_and_labels_their_edits_
 
 #[test]
 fn rename_through_a_python_module_alias_is_a_name_match_and_keeps_the_plan_partial() {
+    // `import pkg.core as c` binds the declaring module to `c`; while `c` is only ever read as
+    // `c.x`, its `c.compute` is the symbol, read from the syntax. Passed as a value too, `c` may
+    // be anything where the member is read, so the edge is a name match again.
+    let proven = repository(
+        "rename-module-alias-proven",
+        &[
+            ("pkg/__init__.py", ""),
+            ("pkg/core.py", "def compute(alpha):\n    return alpha * 2\n"),
+            (
+                "pkg/use.py",
+                "import pkg.core as c\n\nprint(c.compute(1))\n",
+            ),
+        ],
+    );
+    let id = id_in(&proven, "pkg/core.py", "compute");
+    let answer = call(
+        &proven,
+        "rename_symbol",
+        &json!({"symbol": id, "new_name": "calculate"}),
+    );
+    assert_eq!(text(&answer, "completeness"), "COMPLETE", "{answer:?}");
+    assert_eq!(
+        provenance_at(&answer, "pkg/use.py", 3),
+        ["EXTRACTED"],
+        "{answer:?}"
+    );
     let root = repository(
         "rename-module-alias",
         &[
@@ -465,7 +491,7 @@ fn rename_through_a_python_module_alias_is_a_name_match_and_keeps_the_plan_parti
             ("pkg/core.py", "def compute(alpha):\n    return alpha * 2\n"),
             (
                 "pkg/use.py",
-                "import pkg.core as c\n\nprint(c.compute(1))\n",
+                "import pkg.core as c\n\nprint(c.compute(1))\nprint(c)\n",
             ),
         ],
     );
@@ -515,20 +541,37 @@ fn rename_with_a_commonjs_consumer_lists_every_unproven_occurrence() {
         "rename_symbol",
         &json!({"symbol": id, "new_name": "calculate"}),
     );
-    // Since p0b/rename the shorthand `module.exports = { compute }` refuses the rename: renaming
-    // the declaration would leave the property reading a name that no longer exists. The
-    // refusal still lists every unproven occurrence, and plans nothing.
-    assert_eq!(text(&answer, "status"), "BLOCKED", "{answer:?}");
-    assert!(answer.get("plan").is_none(), "{answer:?}");
-    let open = uncertain(&answer);
+    // The shorthand `module.exports = { compute }` is the module's public shape: the plan keeps
+    // its key and renames its value (`compute: calculate`), so the CommonJS consumer, which no
+    // import statement proves, still reads the key it destructures. It is listed, never edited.
+    assert_eq!(text(&answer, "status"), "PLANNED", "{answer:?}");
+    let open = assert_partial(&answer);
     assert!(lists(&open, "src/caller.js", 1), "{open:?}");
     assert!(lists(&open, "src/caller.js", 3), "{open:?}");
-    assert!(lists(&open, "src/core.js", 4), "{open:?}");
+    assert!(!lists(&open, "src/core.js", 4), "{open:?}");
+    let expanded = answer
+        .get("plan")
+        .and_then(|plan| plan.get("files"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|file| text(file, "path") == "src/core.js")
+        .flat_map(|file| {
+            file.get("edits")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .any(|edit| {
+            edit.get("startLine").and_then(Value::as_u64) == Some(4)
+                && text(&edit, "after") == "compute: calculate"
+                && text(&edit, "provenance") == "EXTRACTED"
+        });
+    assert!(expanded, "{answer:?}");
     assert!(
-        answer
-            .get("shorthandProperties")
-            .and_then(Value::as_array)
-            .is_some_and(|found| lists(found, "src/core.js", 4)),
+        edits(&answer)
+            .iter()
+            .all(|edit| edit.path != "src/caller.js"),
         "{answer:?}"
     );
 }

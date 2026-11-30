@@ -31,6 +31,7 @@ pub(crate) mod name_net;
 mod organize_imports;
 mod python_imports;
 mod remove_duplicates;
+mod rename_bound;
 mod rename_calls;
 mod rename_checks;
 mod rename_locals;

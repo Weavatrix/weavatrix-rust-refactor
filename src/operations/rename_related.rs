@@ -172,7 +172,7 @@ pub(super) fn rename_related_symbols(
         // it, so a batch never renames a declaration out from under its own call sites.
         for (rename, request) in renames.iter().zip(&requested) {
             if let Some(cause) = super::rename_calls::left_calls(state, rename, &renames)
-                .or_else(|| rename_checks::left_dangling(rename))
+                .or_else(|| rename_checks::left_unrenamed(rename, &renames))
             {
                 return json!({
                     "status": "BLOCKED",

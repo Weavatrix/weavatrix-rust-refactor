@@ -777,11 +777,13 @@ fn a_function_key_s_string_is_code_and_a_wire_name_is_text() {
     assert!(clean(&wire), "{wire:?}");
 }
 
-/// `module.exports = { name }` and `export default { name }` are references to the binding that
-/// the plan cannot rename alone; the rename is refused rather than left to throw at load.
+/// `module.exports = { name }` and `export default { name }` are both a reference to the binding
+/// and the key importers read. The plan renames the reference and keeps the key
+/// (`name: newName`); a shorthand in an object no module exports is refused, since nothing
+/// proves whether its key is read by name.
 #[test]
-fn a_shorthand_property_of_the_symbol_is_refused() {
-    let commonjs = rename(
+fn a_shorthand_property_keeps_its_key_in_a_public_shape_and_is_refused_elsewhere() {
+    let (root, commonjs) = run(
         "cjs-shorthand",
         &[
             ("package.json", "{\"name\":\"x\"}\n"),
@@ -794,11 +796,19 @@ fn a_shorthand_property_of_the_symbol_is_refused() {
                 "const { cjsCompute } = require('./core.cjs')\n\nmodule.exports.r = cjsCompute(1)\n",
             ),
         ],
-        ("cjsCompute", "src/core.cjs", None, "cjsCompute2"),
+        &[("cjsCompute", "src/core.cjs", None, "cjsCompute2")],
+        false,
+        true,
     );
+    assert_eq!(status(&commonjs), "PLANNED", "{commonjs:?}");
     assert!(
-        commonjs.get("confirmToken").is_none() || edited(&commonjs, "src/core.cjs").contains(&5),
+        read(&root, "src/core.cjs").contains("module.exports = { cjsCompute: cjsCompute2 }"),
         "{commonjs:?}"
+    );
+    assert_eq!(
+        read(&root, "src/use.cjs"),
+        "const { cjsCompute } = require('./core.cjs')\n\nmodule.exports.r = cjsCompute(1)\n",
+        "the consumer reads the kept key and is not edited"
     );
     let module = rename(
         "esm-default-shorthand",
@@ -806,12 +816,35 @@ fn a_shorthand_property_of_the_symbol_is_refused() {
             PACKAGE,
             (
                 "src/core.mjs",
-                "function esmCompute(x) {\n  return x + 1\n}\n\nexport default { esmCompute }\n",
+                "function esmCompute(x) {\n  return x + 1\n}\n\nexport default { esmCompute }\nexport const table = {\n  esmCompute,\n}\n",
             ),
         ],
         ("esmCompute", "src/core.mjs", None, "esmCompute2"),
     );
-    assert_eq!(status(&module), "BLOCKED", "{module:?}");
+    assert!(clean(&module), "{module:?}");
+    assert_eq!(edited(&module, "src/core.mjs"), [1, 5, 7], "{module:?}");
+    let local = rename(
+        "local-shorthand",
+        &[
+            PACKAGE,
+            (
+                "src/core.mjs",
+                "export function localCompute(x) {\n  return x + 1\n}\n\nconst table = { localCompute }\nexport const run = () => table.localCompute(1)\n",
+            ),
+        ],
+        ("localCompute", "src/core.mjs", None, "localCompute2"),
+    );
+    assert_eq!(status(&local), "BLOCKED", "{local:?}");
+    assert!(local.get("plan").is_none(), "{local:?}");
+    assert!(
+        local
+            .get("shorthandProperties")
+            .and_then(Value::as_array)
+            .is_some_and(|found| found
+                .iter()
+                .any(|entry| entry.get("line").and_then(Value::as_u64) == Some(5))),
+        "{local:?}"
+    );
 }
 
 /// A `NAME_COLLISION` conflict names its line, as `NAME_TAKEN` does.
