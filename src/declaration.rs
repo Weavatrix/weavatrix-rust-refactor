@@ -43,7 +43,8 @@ pub struct DeclarationRange {
     /// An attribute or a Rust doc comment stays attached across a blank line, because the
     /// language attaches it to the next item regardless; a plain comment does not. A Python
     /// decorator or comment is attached only at the declaration's own indentation. A Rust inner
-    /// attribute or doc (`#![...]`, `//!`) and a shebang are never attached.
+    /// attribute or doc (`#![...]`, `//!`), a shebang and a Python encoding line
+    /// (`# -*- coding: utf-8 -*-`, which decides how the whole file is read) are never attached.
     pub leading: usize,
     /// First byte of the declaration, including modifiers like `pub`, `export`, `public static`
     /// or `async`, but not decorators or comments.
@@ -1415,6 +1416,24 @@ fn attached_leading(source: &str, tokens: &[Token], language: Language, start: u
     leading
 }
 
+/// Whether `comment` is a Python encoding declaration (PEP 263): `# -*- coding: utf-8 -*-`,
+/// `# vim: set fileencoding=latin-1 :`. It counts only on the first two lines of a file.
+pub(crate) fn encoding_declaration(comment: &str) -> bool {
+    comment.trim_start().starts_with('#')
+        && comment.match_indices("coding").any(|(at, _)| {
+            comment[at + "coding".len()..]
+                .strip_prefix([':', '='])
+                .is_some_and(|value| {
+                    value
+                        .trim_start_matches([' ', '\t'])
+                        .starts_with(|character: char| {
+                            character.is_ascii_alphanumeric()
+                                || matches!(character, '-' | '_' | '.')
+                        })
+                })
+        })
+}
+
 /// The indentation width of the line `offset` is on, up to `offset`.
 fn indent_before(source: &str, offset: usize) -> usize {
     let line_start = source[..offset].rfind('\n').map_or(0, |index| index + 1);
@@ -1445,6 +1464,10 @@ fn recognise_item(
                 return None;
             }
             if text.starts_with("#!") {
+                return None;
+            }
+            // A Python encoding declaration (PEP 263) decides how the whole file is read.
+            if language == Language::Python && token.line <= 2 && encoding_declaration(text) {
                 return None;
             }
             let doc = language == Language::Rust

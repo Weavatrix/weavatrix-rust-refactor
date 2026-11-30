@@ -23,6 +23,7 @@ mod delete_imports;
 mod delete_readiness;
 mod edit_symbol;
 mod edits;
+mod exposure;
 mod extract_duplicate;
 mod extract_window;
 mod import_syntax;

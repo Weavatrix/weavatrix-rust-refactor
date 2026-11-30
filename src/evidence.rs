@@ -130,6 +130,22 @@ impl Risk {
         ])
     }
 
+    /// The same assessment for a symbol published through what holds it — a public member of
+    /// an exported type — which consumers outside this repository reach as they reach anything
+    /// exported.
+    #[must_use]
+    pub fn published(mut self, published: bool) -> Self {
+        if published {
+            for signal in &mut self.0 {
+                if signal.signal == "EXTERNAL_CONSUMERS" {
+                    signal.status = "NOT_POSSIBLE_FROM_REPOSITORY_GRAPH";
+                    signal.blocking = true;
+                }
+            }
+        }
+        self
+    }
+
     /// Signal names that stop this from being a proof.
     #[must_use]
     pub fn blocking(&self) -> Vec<&'static str> {
