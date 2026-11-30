@@ -188,15 +188,22 @@ fn share_method_body_in_one_file_has_nothing_to_list() {
 
 #[test]
 fn extract_duplicate_lists_the_replaced_copy() {
+    // Each module imports a `lower_case` name from outside the standard library, which is taken
+    // for no trait by its case alone: only then are the traits matched by name (a module with no
+    // such import is compared exactly and the plan is COMPLETE; see tests/completeness_audit.rs).
     let copy = |run: &str, value: u32| {
         format!(
-            "fn cap(x: u32) -> u32 {{\n    x.min(10)\n}}\n\npub fn {run}() -> u32 {{\n    cap({value})\n}}\n"
+            "#[allow(unused_imports)]\nuse crate::util::tag;\n\nfn cap(x: u32) -> u32 {{\n    x.min(10)\n}}\n\npub fn {run}() -> u32 {{\n    cap({value})\n}}\n"
         )
     };
     let root = repository(
         "duplicate",
         &[
-            ("src/lib.rs", "pub mod alpha;\npub mod beta;\n"),
+            (
+                "src/lib.rs",
+                "pub mod alpha;\npub mod beta;\npub mod util;\n",
+            ),
+            ("src/util.rs", "pub fn tag() -> u32 {\n    0\n}\n"),
             ("src/alpha.rs", &copy("alpha_run", 1)),
             ("src/beta.rs", &copy("beta_run", 2)),
         ],
@@ -211,15 +218,18 @@ fn extract_duplicate_lists_the_replaced_copy() {
 
 #[test]
 fn extract_window_lists_the_file_whose_window_calls_the_helper() {
+    // As for `extract_duplicate`: the traits are matched by name only where a module imports a
+    // `lower_case` name from outside the standard library.
     let function = |name: &str, tail: &str| {
         format!(
-            "pub fn {name}(a: u32, b: u32) -> u32 {{\n    let x: u32 = a + b;\n    let y: u32 = x.pow(2);\n    let z: u32 = y + 3;\n    let w: u32 = z * 4;\n    w + {tail}\n}}\n"
+            "#[allow(unused_imports)]\nuse crate::util::tag;\n\npub fn {name}(a: u32, b: u32) -> u32 {{\n    let x: u32 = a + b;\n    let y: u32 = x.pow(2);\n    let z: u32 = y + 3;\n    let w: u32 = z * 4;\n    w + {tail}\n}}\n"
         )
     };
     let root = repository(
         "window",
         &[
-            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod util;\n"),
+            ("src/util.rs", "pub fn tag() -> u32 {\n    0\n}\n"),
             ("src/a.rs", &function("first", "1")),
             ("src/b.rs", &function("second", "2")),
         ],
