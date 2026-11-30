@@ -602,3 +602,69 @@ fn a_python_doctest_without_the_name_in_its_output_is_complete() {
     assert_eq!(number(&planned, "total"), 3, "{planned:?}");
     remove_fixture_path(&root);
 }
+
+const PYTHON_FORMAT: &str = r#"def nwidget(n):
+    return n + 1
+
+
+a = "{nwidget(1)}"
+b = rb"{nwidget(2)}"
+c = "{nwidget}".format(nwidget=3)
+d = f"{{nwidget(4)}}"
+e = nwidget(5)
+# f"{nwidget(6)}"
+g = ('{nwidget.real!r:>{width}}'
+     .format_map({'nwidget': 1, 'width': 4}))
+h = "{nwidget}"
+print(a, b, c, d, e, g, h)
+"#;
+
+#[test]
+fn a_python_format_field_is_listed_beside_the_keyword_that_fills_it() {
+    // `"{nwidget}".format(nwidget=3)`: renaming the keyword and not the field raised KeyError
+    // under a COMPLETE plan. Whether the field follows the keyword cannot be told from the
+    // string (`format_map` takes a dict whose keys are strings), so it is listed.
+    for (name, source) in [
+        ("bulk-format-py", PYTHON_FORMAT.to_owned()),
+        ("bulk-format-py-crlf", PYTHON_FORMAT.replace('\n', "\r\n")),
+    ] {
+        let root = repository(name, &[("scripts/fx_neg.py", source.as_str())]);
+        let arguments = replace("\\bnwidget\\b", "ngadget", "scripts/");
+        let found = call(&root, &arguments);
+        assert_eq!(
+            lines(&found),
+            [
+                "scripts/fx_neg.py:1 CODE",
+                "scripts/fx_neg.py:7 CODE",
+                "scripts/fx_neg.py:9 CODE",
+            ],
+            "{name}: {found:?}"
+        );
+        // Lines 5, 6, 8, 10, 12 and 13: strings no `format` call fills, and the comment.
+        assert_eq!(number(&found, "skippedTrivia"), 6, "{name}: {found:?}");
+        let planned = plan_everything(&root, &arguments);
+        assert_eq!(text(&planned, "completeness"), "PARTIAL", "{planned:?}");
+        assert_eq!(
+            uncertain(&planned),
+            [
+                "scripts/fx_neg.py:11 MAYBE_INTERPOLATION",
+                "scripts/fx_neg.py:7 MAYBE_INTERPOLATION",
+            ],
+            "{planned:?}"
+        );
+        // include_trivia lists the field for an explicit choice.
+        let everything = call(&root, &with(&arguments, "include_trivia", json!(true)));
+        let field = everything
+            .get("occurrences")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|occurrence| {
+                number(occurrence, "line") == 7
+                    && text(occurrence, "context") == "MAYBE_INTERPOLATION"
+            })
+            .map(|occurrence| text(occurrence, "id").to_owned());
+        assert!(field.is_some(), "{everything:?}");
+        remove_fixture_path(&root);
+    }
+}

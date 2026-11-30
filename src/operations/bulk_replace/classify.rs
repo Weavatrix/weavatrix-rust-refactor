@@ -22,9 +22,12 @@
 //! * Rust and Python doc tests: a match in a doc comment's code block or a doctest example is
 //!   read again as the code it is ([`super::doc_sites`]): [`Site::DocTest`] when it is code
 //!   there, [`Site::DocTestUnproven`] when the scan cannot tell.
+//! * Python: the name in a `{name}` field of a string that `.format(...)` or `.format_map(...)`
+//!   is called on is [`Site::FormatField`] ([`super::python_format`]): the call's keyword may
+//!   be renamed with it or not, and a field left behind raises `KeyError`.
 
 use super::doc_sites::DocSites;
-use super::rust_format;
+use super::{python_format, rust_format};
 use crate::lexical::{Context, context_ranges, on_fresh_thread, reading};
 use std::path::Path;
 use std::str::FromStr;
@@ -78,6 +81,9 @@ pub(super) enum Site {
     /// In a doc test, where the scan cannot tell code from text: a doctest's expected output, a
     /// block it cannot lex, a match across the comment markers.
     DocTestUnproven,
+    /// The name of a `{name}` field of a Python string that `.format(...)` fills: the keyword
+    /// argument or mapping key it names may or may not be renamed with it.
+    FormatField,
 }
 
 impl Site {
@@ -87,7 +93,7 @@ impl Site {
             Self::Interpolation => "INTERPOLATION",
             Self::Text(context) => context.as_str(),
             Self::Mixed => "MIXED",
-            Self::MaybeCapture => "MAYBE_INTERPOLATION",
+            Self::MaybeCapture | Self::FormatField => "MAYBE_INTERPOLATION",
             Self::Unlexed => "UNLEXED",
             Self::DocTest | Self::DocTestUnproven => "DOC_TEST",
         }
@@ -99,6 +105,7 @@ enum Corrected {
     Rust,
     Script,
     Markup,
+    Python,
 }
 
 fn corrected(path: &str) -> Option<Corrected> {
@@ -109,6 +116,7 @@ fn corrected(path: &str) -> Option<Corrected> {
     match Language::from_extension(extension)? {
         Language::JavaScript | Language::TypeScript => Some(Corrected::Script),
         Language::Html => Some(Corrected::Markup),
+        Language::Python => Some(Corrected::Python),
         _ => None,
     }
 }
@@ -118,6 +126,8 @@ pub(super) struct Classifier {
     ranges: Vec<(usize, usize, Context)>,
     /// Interpolation ranges that may or may not be format captures, by start.
     maybe: Vec<(usize, usize)>,
+    /// The names in Python `{name}` fields a `str.format` call fills, sorted.
+    format_fields: Vec<(usize, usize)>,
     /// From this offset on, where strings and comments are is unproven.
     unlexed_from: Option<usize>,
     /// The file's doc tests, whose text is code.
@@ -134,18 +144,25 @@ impl Classifier {
     /// A file classified by its lexer and the corrections here, its doc tests left as the text
     /// they look like: how a doc test's own code is read.
     pub(super) fn plain(path: &str, source: &str) -> Self {
-        let (ranges, maybe, unlexed_from) = match corrected(path) {
+        let corrected = corrected(path);
+        let (ranges, maybe, unlexed_from) = match corrected {
             Some(Corrected::Rust) => rust(path, source),
             Some(Corrected::Script) => {
                 let (ranges, unlexed_from) = relexed(path, source);
                 (ranges, Vec::new(), unlexed_from)
             }
             Some(Corrected::Markup) => markup(path, source),
-            None => (context_ranges(path, source), Vec::new(), None),
+            Some(Corrected::Python) | None => (context_ranges(path, source), Vec::new(), None),
+        };
+        let format_fields = if matches!(corrected, Some(Corrected::Python)) {
+            python_format::fields(source, &ranges)
+        } else {
+            Vec::new()
         };
         Self {
             ranges,
             maybe,
+            format_fields,
             unlexed_from,
             doc_tests: DocSites::default(),
         }
@@ -158,13 +175,24 @@ impl Classifier {
     }
 
     /// What the match `start..end` covers. Whitespace between two classified ranges is neither
-    /// code nor text, and text in a doc test is read as the code it may be.
+    /// code nor text; text in a doc test is read as the code it may be, and a Python format
+    /// field's name as the argument it may name.
     pub(super) fn site(&self, source: &str, start: usize, end: usize) -> Site {
         let site = self.lexical_site(source, start, end);
-        if matches!(site, Site::Text(_))
-            && let Some(in_doc_test) = self.doc_tests.site(source, start, end)
-        {
+        if !matches!(site, Site::Text(_)) {
+            return site;
+        }
+        if let Some(in_doc_test) = self.doc_tests.site(source, start, end) {
             return in_doc_test;
+        }
+        let first = self.format_fields.partition_point(|field| field.1 <= start);
+        if site == Site::Text(Context::StringText)
+            && self
+                .format_fields
+                .get(first)
+                .is_some_and(|field| field.0 < end)
+        {
+            return Site::FormatField;
         }
         site
     }

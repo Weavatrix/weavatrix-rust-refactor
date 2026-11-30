@@ -26,8 +26,9 @@
 //!   `BLOCKED` until the pattern stops matching its replacement;
 //! * a match that covers code and also a string or comment (`let s = "a"; // b` for
 //!   `let s = .*`), a `{name}` in a Rust string handed to a macro that may or may not format
-//!   it, a match in a file the lexer could not read with confidence, and a match in a doc test
-//!   that is not plainly its code — none is edited, and none is dropped silently;
+//!   it, the name in a `{name}` field of a Python string that `.format(...)` fills, a match in
+//!   a file the lexer could not read with confidence, and a match in a doc test that is not
+//!   plainly its code — none is edited, and none is dropped silently;
 //! * an indexed file that could not be read, and a file outside the index (`Cargo.toml`, a
 //!   lock file, a source the indexer could not read) that matches.
 //!
@@ -45,6 +46,7 @@
 mod classify;
 mod doc_sites;
 mod outside;
+mod python_format;
 mod rust_format;
 mod sites;
 
