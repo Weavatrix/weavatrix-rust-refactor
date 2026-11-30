@@ -75,8 +75,8 @@ fn plan(root: &Path, file: &str, name: &str, to: &str) -> (Value, RepositoryStat
     (answer, state)
 }
 
-/// Previews and applies a plan; the apply answer.
-fn apply(state: &RepositoryState, answer: &Value) -> Value {
+/// Previews and applies a plan; the preview and apply answers.
+fn apply(state: &RepositoryState, answer: &Value) -> (Value, Value) {
     let plan = answer.get("plan").cloned().expect("a plan");
     let session = RefactorSession::new(true);
     let preview = session
@@ -92,7 +92,7 @@ fn apply(state: &RepositoryState, answer: &Value) -> Value {
         )
         .expect("apply");
     assert_eq!(text(&applied, "status"), "APPLIED", "{applied:?}");
-    applied
+    (preview, applied)
 }
 
 /// `node <entry>` in the fixture: its output, or `None` when node is not installed.
@@ -273,26 +273,84 @@ fn a_cycle_lengthened_through_a_reexport_barrel_is_blocked() {
     );
 }
 
-#[test]
-fn a_cycle_no_module_reads_at_load_time_is_planned_and_still_runs() {
-    let repository = fixture(
-        "lazy",
-        &[
-            (
-                "src/a.mjs",
-                "import { SCALE } from './b.mjs';\n\nexport const BASE = 1;\n\nexport function f() {\n  return BASE + SCALE;\n}\n\nexport function g() {\n  return f() * 2;\n}\n",
-            ),
-            VALUE_CYCLE[1],
-            (
-                "src/main.mjs",
-                "import { other } from './b.mjs';\nimport { g } from './a.mjs';\nconsole.log(other(), g());\n",
-            ),
-        ],
+/// Asserts that the verdict, the completeness label and `next` say the same thing: a cycle the
+/// verdict names is `PARTIAL`, listed, warned about and named by `next`; without one, the label
+/// follows the uncertain references alone.
+fn assert_agrees(answer: &Value) {
+    let verdict = text(answer, "verdict");
+    let completeness = text(answer, "completeness");
+    let next = text(answer, "next");
+    let uncertain = answer
+        .get("uncertainReferences")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let warnings = format!("{:?}", answer.get("warnings"));
+    assert!(
+        matches!(verdict, "WOULD_VIOLATE" | "FEASIBLE"),
+        "{answer:?}"
     );
+    assert_eq!(
+        answer
+            .get("plan")
+            .and_then(|plan| plan.get("completeness"))
+            .and_then(Value::as_str),
+        Some(completeness),
+        "the plan carries the answer's label"
+    );
+    if verdict == "WOULD_VIOLATE" {
+        assert_eq!(completeness, "PARTIAL", "{answer:?}");
+        assert!(
+            next.starts_with("the plan is PARTIAL") && next.contains("import cycle"),
+            "{next}"
+        );
+        assert!(
+            uncertain
+                .iter()
+                .any(|entry| text(entry, "kind") == "IMPORT_CYCLE"),
+            "{uncertain:?}"
+        );
+        assert!(warnings.contains("IMPORT_CYCLE: "), "{warnings}");
+    } else {
+        assert_eq!(
+            completeness == "COMPLETE",
+            uncertain.is_empty(),
+            "{answer:?}"
+        );
+        assert!(!next.contains("import cycle"), "{next}");
+        assert_eq!(
+            next.contains("accounted for"),
+            completeness == "COMPLETE",
+            "{next}"
+        );
+        assert!(!warnings.contains("IMPORT_CYCLE"), "{warnings}");
+    }
+}
+
+const LAZY_CYCLE: [(&str, &str); 3] = [
+    (
+        "src/a.mjs",
+        "import { SCALE } from './b.mjs';\n\nexport const BASE = 1;\n\nexport function f() {\n  return BASE + SCALE;\n}\n\nexport function g() {\n  return f() * 2;\n}\n",
+    ),
+    VALUE_CYCLE[1],
+    (
+        "src/main.mjs",
+        "import { other } from './b.mjs';\nimport { g } from './a.mjs';\nconsole.log(other(), g());\n",
+    ),
+];
+
+#[test]
+fn a_cycle_no_module_reads_at_load_time_is_partial_names_the_cycle_and_still_runs() {
+    let repository = fixture("lazy", &LAZY_CYCLE);
     let root = &repository.root;
     let (answer, state) = plan(root, "src/a.mjs", "f", "src/b.mjs");
     assert_eq!(text(&answer, "status"), "EVALUATED", "{answer:?}");
     assert_eq!(text(&answer, "verdict"), "WOULD_VIOLATE", "{answer:?}");
+    assert_agrees(&answer);
+    assert!(
+        text(&answer, "next").contains("src/a.mjs -> src/b.mjs -> src/a.mjs"),
+        "{answer:?}"
+    );
     let cycles = answer.get("cycles").cloned().unwrap_or_default();
     assert_eq!(
         cycles.get("paths"),
@@ -309,9 +367,98 @@ fn a_cycle_no_module_reads_at_load_time_is_planned_and_still_runs() {
             && format!("{dependencies:?}").contains("src/a.mjs"),
         "the new back edge is a new dependency: {dependencies:?}"
     );
-    apply(&state, &answer);
+    // The plan carries the label and the warning to the applier, which repeats them.
+    let (preview, applied) = apply(&state, &answer);
+    for step in [&preview, &applied] {
+        assert_eq!(text(step, "completeness"), "PARTIAL", "{step:?}");
+        assert!(
+            format!("{:?}", step.get("warnings")).contains("IMPORT_CYCLE: src/a.mjs"),
+            "{step:?}"
+        );
+    }
     if let Some(run) = node(root, "src/main.mjs") {
         assert_eq!(run, Ok("0 22".to_owned()));
+    }
+}
+
+#[test]
+fn the_crlf_variant_of_a_lazy_cycle_is_partial_too() {
+    let files = crlf(&LAZY_CYCLE);
+    let borrowed = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_str()))
+        .collect::<Vec<_>>();
+    let repository = fixture("lazy-crlf", &borrowed);
+    let root = &repository.root;
+    let (answer, state) = plan(root, "src/a.mjs", "f", "src/b.mjs");
+    assert_eq!(text(&answer, "verdict"), "WOULD_VIOLATE", "{answer:?}");
+    assert_agrees(&answer);
+    apply(&state, &answer);
+    assert!(!read(root, "src/b.mjs").replace("\r\n", "").contains('\n'));
+    if let Some(run) = node(root, "src/main.mjs") {
+        assert_eq!(run, Ok("0 22".to_owned()));
+    }
+}
+
+#[test]
+fn a_typescript_nodenext_cycle_of_functions_is_partial() {
+    let repository = fixture(
+        "ts-nodenext",
+        &[
+            (
+                "src/a.ts",
+                "import { other } from './b.js';\n\nexport function g(): number {\n  return 1;\n}\n\nexport function f(): number {\n  return g() + other();\n}\n\nexport function h(): number {\n  return f();\n}\n",
+            ),
+            (
+                "src/b.ts",
+                "export function other(): number {\n  return 0;\n}\n",
+            ),
+            (
+                "src/main.ts",
+                "import { h } from './a.js';\nconsole.log(h());\n",
+            ),
+        ],
+    );
+    let (answer, _) = plan(&repository.root, "src/a.ts", "f", "src/b.ts");
+    assert_eq!(text(&answer, "verdict"), "WOULD_VIOLATE", "{answer:?}");
+    assert_agrees(&answer);
+    assert!(
+        text(&answer, "next").contains("src/a.ts -> src/b.ts -> src/a.ts"),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_lazy_cycle_through_an_aliased_reexport_is_partial_and_runs() {
+    // a.mjs reads the barrel's alias only in an arrow nested in a function body: deferred, so
+    // the cycle a -> index -> b -> a the move creates is planned, named, and runs.
+    let repository = fixture(
+        "barrel-lazy",
+        &[
+            (
+                "src/a.mjs",
+                "import { S } from './index.mjs';\n\nexport const BASE = 1;\n\nexport function g() {\n  return BASE + 1;\n}\n\nexport function scaled() {\n  const twice = () => S * 2;\n  return twice();\n}\n",
+            ),
+            ("src/index.mjs", "export { SCALE as S } from './b.mjs';\n"),
+            ("src/b.mjs", "export const SCALE = 10;\n"),
+            (
+                "src/main.mjs",
+                "import { SCALE } from './b.mjs';\nimport { g, scaled } from './a.mjs';\nconsole.log(SCALE, g(), scaled());\n",
+            ),
+        ],
+    );
+    let root = &repository.root;
+    if let Some(run) = node(root, "src/main.mjs") {
+        assert_eq!(run, Ok("10 2 20".to_owned()));
+    }
+    let (answer, state) = plan(root, "src/a.mjs", "g", "src/b.mjs");
+    assert_eq!(text(&answer, "verdict"), "WOULD_VIOLATE", "{answer:?}");
+    assert_agrees(&answer);
+    let paths = format!("{:?}", answer.get("cycles").and_then(|c| c.get("paths")));
+    assert!(paths.contains("src/index.mjs"), "{paths}");
+    apply(&state, &answer);
+    if let Some(run) = node(root, "src/main.mjs") {
+        assert_eq!(run, Ok("10 2 20".to_owned()));
     }
 }
 
@@ -343,6 +490,7 @@ fn a_dynamic_import_back_edge_is_no_cycle() {
             .map(Vec::len),
         Some(0)
     );
+    assert_agrees(&answer);
     apply(&state, &answer);
     if let Some(run) = node(root, "src/main.mjs") {
         assert_eq!(run, Ok("2 0".to_owned()));
@@ -373,4 +521,5 @@ fn a_type_only_back_edge_is_no_cycle() {
     // SCALE into b.ts creates no runtime cycle.
     assert_eq!(text(&answer, "status"), "EVALUATED", "{answer:?}");
     assert_eq!(text(&answer, "verdict"), "FEASIBLE", "{answer:?}");
+    assert_agrees(&answer);
 }
