@@ -293,6 +293,20 @@ impl Leaf {
         };
         (bound != "_").then_some(bound)
     }
+
+    /// How an answer names this leaf: the name it binds, or the path it imports for a glob or
+    /// `as _` (`std::fmt::Write as _`), which bind nothing.
+    pub(super) fn described(&self) -> String {
+        if let Some(bound) = self.binding() {
+            return bound.to_owned();
+        }
+        let path = self.path_with_name().join("::");
+        match (self.name.as_str(), &self.alias) {
+            ("*", _) => format!("{path}::*"),
+            (_, Some(alias)) => format!("{path} as {alias}"),
+            _ => path,
+        }
+    }
 }
 
 /// One `use` item, anywhere in the file's module tree outside function bodies.

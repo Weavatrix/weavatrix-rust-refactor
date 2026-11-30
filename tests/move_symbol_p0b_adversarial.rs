@@ -394,6 +394,31 @@ fn fmt_write_is_carried_under_an_alias_beside_the_destinations_io_write() {
 }
 
 #[test]
+fn an_anonymous_trait_import_dropped_from_the_old_file_is_named_in_the_adjustment() {
+    // `use ... as _` binds no name, so the adjustment names the path it imported.
+    let text = |a: &str| {
+        let root = repository(
+            "trait-anon-adjustment",
+            &[
+                ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+                ("src/a.rs", a),
+                ("src/b.rs", B_PLAIN),
+            ],
+        );
+        let (answer, _) = plan(&root, "src/a.rs", "render", "src/b.rs");
+        format!("{:?}", answer.get("adjustments"))
+    };
+    let source = "use std::fmt::Write as _;\n\n#[must_use]\npub fn render(n: u32) -> String {\n    let mut out = String::new();\n    let _ = write!(out, \"{n}\");\n    out\n}\n";
+    for adjustments in [text(source), text(&source.replace('\n', "\r\n"))] {
+        assert!(
+            adjustments.contains("removed the import of std::fmt::Write as _ from src/a.rs"),
+            "{adjustments}"
+        );
+        assert!(!adjustments.contains("import of  from"), "{adjustments}");
+    }
+}
+
+#[test]
 fn a_grouped_trait_import_is_narrowed_in_the_old_file() {
     let root = repository(
         "trait-group",

@@ -680,7 +680,7 @@ fn tidy_source(
             "removed the import of {} from {}: only the moved code used it",
             drops
                 .iter()
-                .filter_map(Leaf::binding)
+                .map(Leaf::described)
                 .collect::<Vec<_>>()
                 .join(", "),
             request.from
