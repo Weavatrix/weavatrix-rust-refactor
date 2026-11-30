@@ -36,7 +36,7 @@
 
 mod python;
 mod script;
-mod text;
+pub(super) mod text;
 
 use super::rename_scripts::Import;
 use std::collections::BTreeSet;

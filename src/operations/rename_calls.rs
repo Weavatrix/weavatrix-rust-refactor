@@ -13,7 +13,11 @@
 //! In a script, a member whose receiver is provably outside the repository — a global the file
 //! never rebinds, a module or binding imported from a package (see [`receivers`]) — is never the
 //! method: it is neither renamed nor held against the rename, and a graph edge that resolved it
-//! to the method is dropped.
+//! to the method is dropped. A JavaScript or TypeScript `this.name(..)` inside the owning class's
+//! own non-static methods and field initializers (through arrows and blocks, never a `function`,
+//! an object-literal method or another class) has the owner as its receiver: it is the method,
+//! `EXTRACTED`, whatever else carries the name, unless another declaration — a subclass's
+//! override — could answer to it or the runtime calls the name implicitly.
 //!
 //! When a method's call sites stay unproven, renaming its declaration alone leaves every caller
 //! calling a name that no longer exists. That plan is never offered: the rename is `BLOCKED`
@@ -199,6 +203,17 @@ impl Context<'_> {
         for (path, offset) in &outside {
             planned.drop_reference(path, *offset);
         }
+        // `this.name` in the owning class's own instance members is the method whatever else
+        // carries the name, unless the runtime calls it implicitly or another declaration (a
+        // subclass's override) could answer to it.
+        if kind == "script"
+            && !standard::implicit(self.method.file, name)
+            && !self.declared_elsewhere(kind)
+        {
+            for (path, offset) in self.owner_this() {
+                planned.add(path, offset, Role::Reference, Provenance::Extracted);
+            }
+        }
         let standard = if kind == "python" {
             standard::python(name)
         } else {
@@ -230,6 +245,49 @@ impl Context<'_> {
             other: outside,
             unproven: why,
         }
+    }
+
+    /// The `this.name` members, in the declaring file, whose `this` is an instance of the class
+    /// that owns the method: inside one of its non-static methods or field initializers, through
+    /// arrow functions and blocks but no `function`, object-literal method or other class, each
+    /// of which binds `this` anew. The receiver is the owner, so each is `EXTRACTED`.
+    fn owner_this(&self) -> BTreeSet<(String, usize)> {
+        let path = self.method.file;
+        let mut found = BTreeSet::new();
+        let (Some(source), Some(code), Some(occurrences)) = (
+            self.sources.get(path),
+            self.texts.get(path),
+            self.code.get(path),
+        ) else {
+            return found;
+        };
+        let Some(body) = class_body(path, source, code, self.method.name, self.declared) else {
+            return found;
+        };
+        let text = super::rename_bound::text::Text::new(code);
+        for occurrence in occurrences {
+            let start = occurrence.start;
+            if start == self.declared || start <= body.0 || body.1 <= start {
+                continue;
+            }
+            let head = code[..start].trim_end();
+            let Some(receiver) = head
+                .strip_suffix("?.")
+                .or_else(|| head.strip_suffix('.').filter(|rest| !rest.ends_with('.')))
+            else {
+                continue;
+            };
+            let receiver = receiver.trim_end();
+            let this = receiver.strip_suffix("this").is_some_and(|before| {
+                !before.ends_with(|character: char| {
+                    character.is_alphanumeric() || matches!(character, '_' | '$' | '.')
+                })
+            });
+            if this && instance_context(&text, body.0, receiver.len() - 4) {
+                found.insert((path.to_owned(), start));
+            }
+        }
+        found
     }
 
     /// The members of the method's name whose receiver is provably outside the repository.
@@ -626,6 +684,109 @@ fn renamed_declarations(rename: &Rename, batch: &[Rename]) -> BTreeSet<(String, 
             Some((scope.declaring.clone(), declared.0))
         })
         .collect()
+}
+
+/// The braces of the body of the JavaScript or TypeScript class that declares the method
+/// `name` at `declared`, as `(open, close)` offsets.
+fn class_body(
+    path: &str,
+    source: &str,
+    code: &str,
+    name: &str,
+    declared: usize,
+) -> Option<(usize, usize)> {
+    let facts = weavatrix_parse::extract_path(path, source)?;
+    let owner = facts
+        .declarations
+        .iter()
+        .find(|declaration| {
+            declaration.name == name
+                && (declaration.span.start..=declaration.span.end).contains(&declared)
+        })?
+        .owner
+        .clone()?;
+    let class = facts.declarations.iter().find(|declaration| {
+        declaration.name == owner
+            && declaration.kind == weavatrix_parse::DeclarationKind::Class
+            && declaration.extent.start <= declared
+            && declared < declaration.extent.end
+    })?;
+    let text = super::rename_bound::text::Text::new(code);
+    text.pairs()
+        .iter()
+        .copied()
+        .filter(|(open, close)| {
+            text.byte(*open) == b'{'
+                && class.extent.start <= *open
+                && *close < class.extent.end
+                && *open < declared
+                && declared < *close
+        })
+        .max_by_key(|(open, close)| close - open)
+}
+
+/// Whether `this` at `at` is an instance of the class whose body opens at `body`: every brace
+/// between them is an arrow function's body or a block, up to a non-static method's body or a
+/// non-static field initializer of that class.
+fn instance_context(text: &super::rename_bound::text::Text<'_>, body: usize, at: usize) -> bool {
+    const BLOCKS: [&str; 6] = ["if", "for", "while", "switch", "catch", "with"];
+    let mut cursor = at;
+    for _ in 0..256 {
+        let Some((open, _)) = text.innermost(cursor) else {
+            return false;
+        };
+        if open == body {
+            return !static_member(text, body, cursor);
+        }
+        let head = text.head(open);
+        if text.byte(open) != b'{' || head.ends_with("=>") {
+            cursor = open;
+            continue;
+        }
+        let directly_in_class = text.innermost(open).map(|(outer, _)| outer) == Some(body);
+        if directly_in_class {
+            // A method's body (whatever its parameters or return type) or a static block.
+            return !static_member(text, body, open);
+        }
+        // A block, an object literal or an arrow's body keeps `this`; a `function`, a method of
+        // an object literal or of another class, or anything not read with certainty, does not.
+        let block_head = head.ends_with(')')
+            && text
+                .open_of(head.len() - 1)
+                .is_some_and(|paren| BLOCKS.contains(&text.word_before(paren)));
+        let transparent = block_head
+            || head.ends_with(['{', '}', ';', '=', '(', ',', '[', '?', ':'])
+            || matches!(
+                text.word_before(open),
+                "else" | "try" | "finally" | "do" | "return"
+            );
+        if !transparent {
+            return false;
+        }
+        cursor = open;
+    }
+    false
+}
+
+/// Whether the class member holding `at`, directly in the class body opening at `body`, is
+/// `static`: its header, from the previous member's end, carries the word.
+fn static_member(text: &super::rename_bound::text::Text<'_>, body: usize, at: usize) -> bool {
+    let mut index = at;
+    while index > body + 1 {
+        index -= 1;
+        match text.byte(index) {
+            b')' | b']' => {
+                if let Some(open) = text.open_of(index) {
+                    index = open;
+                }
+            }
+            b'}' | b';' | b'{' => break,
+            _ => {}
+        }
+    }
+    text.code[index..at]
+        .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .any(|word| word == "static")
 }
 
 /// What encloses a `fn`: a trait's declaration, a trait's implementation, or anything else.

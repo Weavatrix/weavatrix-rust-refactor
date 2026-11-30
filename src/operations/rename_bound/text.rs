@@ -2,7 +2,7 @@
 //! one occurrence at a time.
 
 /// One file's code and every bracket pair in it.
-pub(super) struct Text<'a> {
+pub(crate) struct Text<'a> {
     pub code: &'a str,
     /// Every matched bracket pair as `(open, close)`, sorted by `open`. A bracket left open runs to
     /// the end of the code.
@@ -10,12 +10,12 @@ pub(super) struct Text<'a> {
 }
 
 /// Whether `character` may continue a script identifier.
-pub(super) fn word_character(character: char) -> bool {
+pub(crate) fn word_character(character: char) -> bool {
     character.is_alphanumeric() || character == '_' || character == '$'
 }
 
 impl<'a> Text<'a> {
-    pub(super) fn new(code: &'a str) -> Self {
+    pub(crate) fn new(code: &'a str) -> Self {
         let bytes = code.as_bytes();
         let mut stack: Vec<(u8, usize)> = Vec::new();
         let mut pairs = Vec::new();
@@ -43,17 +43,17 @@ impl<'a> Text<'a> {
     }
 
     /// Every bracket pair, sorted by its opening offset.
-    pub(super) fn pairs(&self) -> &[(usize, usize)] {
+    pub(crate) fn pairs(&self) -> &[(usize, usize)] {
         &self.pairs
     }
 
     /// The byte at `at`, or `0` past the end.
-    pub(super) fn byte(&self, at: usize) -> u8 {
+    pub(crate) fn byte(&self, at: usize) -> u8 {
         self.code.as_bytes().get(at).copied().unwrap_or(0)
     }
 
     /// The innermost bracket pair around `at`.
-    pub(super) fn innermost(&self, at: usize) -> Option<(usize, usize)> {
+    pub(crate) fn innermost(&self, at: usize) -> Option<(usize, usize)> {
         self.pairs
             .iter()
             .copied()
@@ -62,7 +62,7 @@ impl<'a> Text<'a> {
     }
 
     /// The offset of the bracket closing the one opening at `open`.
-    pub(super) fn close_of(&self, open: usize) -> Option<usize> {
+    pub(crate) fn close_of(&self, open: usize) -> Option<usize> {
         self.pairs
             .binary_search_by_key(&open, |(start, _)| *start)
             .ok()
@@ -71,7 +71,7 @@ impl<'a> Text<'a> {
     }
 
     /// The offset of the bracket opening the one closing at `close`.
-    pub(super) fn open_of(&self, close: usize) -> Option<usize> {
+    pub(crate) fn open_of(&self, close: usize) -> Option<usize> {
         self.pairs
             .iter()
             .find(|(_, end)| *end == close)
@@ -79,22 +79,22 @@ impl<'a> Text<'a> {
     }
 
     /// The code before `at`, trailing whitespace trimmed.
-    pub(super) fn head(&self, at: usize) -> &'a str {
+    pub(crate) fn head(&self, at: usize) -> &'a str {
         self.code[..at.min(self.code.len())].trim_end()
     }
 
     /// The code from `at` on, leading whitespace trimmed.
-    pub(super) fn tail(&self, at: usize) -> &'a str {
+    pub(crate) fn tail(&self, at: usize) -> &'a str {
         self.code[at.min(self.code.len())..].trim_start()
     }
 
     /// Where the code after `at` resumes past whitespace.
-    pub(super) fn next_code(&self, at: usize) -> usize {
+    pub(crate) fn next_code(&self, at: usize) -> usize {
         self.code.len() - self.tail(at).len()
     }
 
     /// The identifier the trimmed code before `at` ends with; empty after punctuation.
-    pub(super) fn word_before(&self, at: usize) -> &'a str {
+    pub(crate) fn word_before(&self, at: usize) -> &'a str {
         let head = self.head(at);
         let start = head
             .char_indices()
@@ -106,7 +106,7 @@ impl<'a> Text<'a> {
     }
 
     /// The identifier the code after `at` starts with, past whitespace; empty before punctuation.
-    pub(super) fn word_after(&self, at: usize) -> &'a str {
+    pub(crate) fn word_after(&self, at: usize) -> &'a str {
         let tail = self.tail(at);
         let end = tail
             .char_indices()
@@ -116,13 +116,13 @@ impl<'a> Text<'a> {
     }
 
     /// Whether a line break separates `at` from the code before it.
-    pub(super) fn line_break_before(&self, at: usize) -> bool {
+    pub(crate) fn line_break_before(&self, at: usize) -> bool {
         let at = at.min(self.code.len());
         self.code[self.head(at).len()..at].contains('\n')
     }
 
     /// The offset where the physical line holding `at` starts.
-    pub(super) fn line_start(&self, at: usize) -> usize {
+    pub(crate) fn line_start(&self, at: usize) -> usize {
         self.code[..at.min(self.code.len())]
             .rfind('\n')
             .map_or(0, |index| index + 1)
@@ -130,7 +130,7 @@ impl<'a> Text<'a> {
 
     /// The offset of the line break ending the physical line holding `at` (the code's length on
     /// the last line).
-    pub(super) fn line_end(&self, at: usize) -> usize {
+    pub(crate) fn line_end(&self, at: usize) -> usize {
         let at = at.min(self.code.len());
         self.code[at..]
             .find('\n')
@@ -138,13 +138,13 @@ impl<'a> Text<'a> {
     }
 
     /// Whether `at` sits inside any bracket pair.
-    pub(super) fn bracketed(&self, at: usize) -> bool {
+    pub(crate) fn bracketed(&self, at: usize) -> bool {
         self.innermost(at).is_some()
     }
 
     /// The first offset at or after `from` and before `limit` where `wanted` holds of a byte that
     /// no bracket pair opened at or after `from` encloses; bracket pairs are jumped over.
-    pub(super) fn scan_flat(
+    pub(crate) fn scan_flat(
         &self,
         from: usize,
         limit: usize,
