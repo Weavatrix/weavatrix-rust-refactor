@@ -160,6 +160,44 @@ fn planted_tool_state_is_never_indexed_or_listed() {
     );
 }
 
+/// `move_file` walks the whole tree for text that names the moved path, past what the indexer
+/// reads. A copy of that text under `.weavatrix` — in a note or an undo receipt — is never
+/// reported, while the same text in `docs/` is.
+#[test]
+fn a_move_never_reports_text_inside_tool_state() {
+    let root = repository("move-walk");
+    let mention = "Run node scripts/pack.mjs before a release.\n";
+    for (path, text) in [
+        ("scripts/pack.mjs", "export const pack = 1;\n"),
+        ("docs/release.md", mention),
+        (".weavatrix/notes.md", mention),
+        (
+            ".weavatrix/worktree/undo-0123456789abcdef0123456789abcdef.json",
+            "{\"path\": \"scripts/pack.mjs\"}\n",
+        ),
+        ("child/.weavatrix/release.md", mention),
+    ] {
+        let target = root.join(path);
+        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
+        fs::write(target, text).expect("fixture");
+    }
+    touch_lock(&root);
+    let answer = call(
+        &root,
+        "move_file",
+        &json!({"from": "scripts/pack.mjs", "to": "tools/pack.mjs"}),
+    );
+    let text = blazingly_json::to_string(&answer).unwrap_or_default();
+    assert!(
+        text.contains("docs/release.md"),
+        "the walk reads docs/: {answer:?}"
+    );
+    assert!(
+        !mentions_tool_state(&answer),
+        "move_file reported tool state: {answer:?}"
+    );
+}
+
 #[test]
 fn no_plan_edits_moves_or_creates_tool_state() {
     let root = repository("refused");
