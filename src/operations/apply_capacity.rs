@@ -81,6 +81,8 @@ pub(super) struct Outlook {
     pub(super) evicts: Vec<(String, String)>,
     /// Why the plan cannot keep an undo at all, when it cannot.
     pub(super) blocked: Option<String>,
+    /// The safe step out, when the block is a history whose order cannot be proven.
+    manual_step: Option<&'static str>,
 }
 
 impl Outlook {
@@ -133,11 +135,15 @@ impl Outlook {
     /// The refusal for a plan that cannot keep an undo, under `status`.
     pub(super) fn refusal(&self, status: &str) -> Option<Value> {
         let reason = self.blocked.as_ref()?;
-        Some(json!({
+        let mut refusal = json!({
             "status": status,
             "reason": reason,
             "undoCapacity": self.numbers(),
-        }))
+        });
+        if let (Some(step), Some(object)) = (self.manual_step, refusal.as_object_mut()) {
+            object.insert("manualStep".to_owned(), step.into());
+        }
+        Some(refusal)
     }
 }
 
@@ -165,6 +171,7 @@ pub(super) fn outlook(
         plan_bytes,
         evicts: Vec::new(),
         blocked: None,
+        manual_step: None,
     };
     if max_receipts == 0 || plan_bytes > max_bytes {
         outlook.blocked = Some(format!(
@@ -211,11 +218,14 @@ pub(super) fn outlook(
         outlook.evicts.push((id, operation));
     }
     if !fits(count, bytes) {
+        outlook.manual_step = Some(super::apply_rollback::FRESH_UNDO_HISTORY);
         outlook.blocked = Some(format!(
             "the undo store is full ({} of {max_receipts} applies, {} of {max_bytes} bytes) and \
              this plan needs about {plan_bytes} more bytes; the retained applies that could make \
-             room have no proven age, so none is evicted (evicting a newer one would break \
-             rollback order). Nothing was evicted or written.",
+             room have no proven age (neither .weavatrix/refactor-journal.json nor a content \
+             ledger dates them), so none is evicted (evicting a newer one would break rollback \
+             order). Nothing was evicted or written. rollback_last_apply says which applies are \
+             retained and why none can be chosen.",
             usage.receipts(),
             usage.bytes()
         ));

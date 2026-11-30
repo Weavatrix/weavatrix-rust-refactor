@@ -215,4 +215,25 @@ fn a_store_that_cannot_make_room_is_refused_before_anything_is_evicted() {
         fs::read_to_string(root.join("src/side.rs")).expect("side"),
         "pub const S: u32 = 0;\n"
     );
+
+    // The refusal names the one safe way out, and following it unblocks the repository: the
+    // applied changes stay, only their undo history goes.
+    let step = text(&blocked, "/manualStep");
+    assert!(step.contains("move .weavatrix/worktree out"), "{blocked:?}");
+    assert_eq!(text(&refused, "/manualStep"), step);
+    let kept = std::env::temp_dir().join(format!(
+        "wvxr-capacity-{}-undatable-kept",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&kept);
+    fs::rename(root.join(".weavatrix/worktree"), &kept).expect("moved out");
+    let applied = session.apply(&bump(&root, "src/side.rs"));
+    assert_eq!(status(&applied), "APPLIED", "{applied:?}");
+    assert!(
+        fs::read_to_string(root.join("src/count.rs"))
+            .expect("count")
+            .contains("= 32;"),
+        "the earlier applies stay applied"
+    );
+    assert_eq!(receipts(&root), 1);
 }

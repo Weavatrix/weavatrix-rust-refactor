@@ -130,9 +130,9 @@ fn unprovable(order: &super::journal::ApplyOrder) -> Value {
         "reason": format!(
             "{live} retained applies exist, but which is newest cannot be proven: the apply-order \
              file .weavatrix/refactor-journal.json is {}, and {} of them have no content ledger \
-             to date them (an older version made them). None was rolled back: rolling back the \
-             wrong one would undo an older change underneath a newer one. Their changes are \
-             still applied.",
+             to date them (an older version made them, or .weavatrix/refactor-ledger was lost). \
+             None was rolled back: rolling back the wrong one would undo an older change \
+             underneath a newer one. Their changes are still applied.",
             if order.journal == super::journal::JournalState::Present {
                 "present but records none of them"
             } else {
@@ -143,8 +143,16 @@ fn unprovable(order: &super::journal::ApplyOrder) -> Value {
         "retainedApplies": live,
         "undated": order.unordered,
         "dated": order.ordered,
+        "manualStep": FRESH_UNDO_HISTORY,
     })
 }
+
+/// The one safe step when the retained applies cannot be ordered: their changes stay, only
+/// their undo goes. Shared with the capacity refusal, which meets the same history.
+pub(super) const FRESH_UNDO_HISTORY: &str = "compare the files with version control to decide \
+     which changes to keep and undo any by hand. To start a fresh undo history, move \
+     .weavatrix/worktree out of the repository (keep the copy) while no tool is running: every \
+     change stays applied, only its undo goes with the copy.";
 
 /// Rolls back one retained apply.
 fn roll_back(root: &Path, tree: &Worktree, receipt: &UndoReceipt) -> Value {

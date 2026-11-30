@@ -178,4 +178,11 @@ fn applies_no_ledger_or_journal_can_order_are_reported_not_hidden() {
     );
     assert!(read(&root, "src/token.rs").contains("6 * 60"));
     assert!(read(&root, "src/third.rs").contains("30"));
+    assert!(
+        refused
+            .get("manualStep")
+            .and_then(Value::as_str)
+            .is_some_and(|step| step.contains("move .weavatrix/worktree out")),
+        "{refused:?}"
+    );
 }
