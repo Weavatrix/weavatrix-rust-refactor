@@ -607,6 +607,23 @@ fn a_shebang_is_never_attached() {
 }
 
 #[test]
+fn a_python_encoding_line_is_never_attached() {
+    let coding = "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\ndef one():\n    pass\n";
+    let range = located(coding, "src/app.py", "one", 3);
+    assert_eq!(range.leading, range.start);
+    let vim = "# vim: set fileencoding=latin-1 :\r\ndef one():\r\n    pass\r\n";
+    let range = located(vim, "src/app.py", "one", 2);
+    assert_eq!(range.leading, range.start);
+    let late = "x = 1\n\n\n# coding: latin-1\ndef one():\n    pass\n";
+    let range = located(late, "src/app.py", "one", 5);
+    assert_eq!(
+        leading_text(late, &range),
+        "# coding: latin-1\ndef one():\n    pass\n",
+        "past line 2 it is only a comment"
+    );
+}
+
+#[test]
 fn typescript_java_and_csharp_annotations_are_attached() {
     let typescript = "/** d */\n@Component({\n  a: 1,\n})\nexport class One {}\n";
     let range = located(typescript, "src/a.ts", "One", 5);

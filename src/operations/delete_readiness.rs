@@ -22,6 +22,8 @@
 //! declaration shares a line with other code, the deletion says so (`wholeLines: false`) and
 //! gives the character columns to cut between.
 
+mod header;
+
 use crate::declaration::{DeclarationRange, locate, removal_span};
 use crate::evidence::{Risk, declaring_file, read_source};
 use crate::lexical::Context;
@@ -31,6 +33,7 @@ use crate::operations::name_net::{
 };
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
+use header::{Kept, Why};
 use std::collections::BTreeMap;
 use weavatrix_graph::{Edge, Node, NodeIndex};
 use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
@@ -303,14 +306,63 @@ impl<'state> Subject<'state> {
         None
     }
 
+    /// The bytes a deletion removes. A plain comment above that may not be the declaration's
+    /// own stays; a section header kept that way is closed up onto the next declaration.
     fn removal(&self) -> Option<(usize, usize)> {
         let source = self.source.as_deref()?;
-        removal_span(source, self.declaration.as_ref()?)
+        let range = self.declaration.as_ref()?;
+        let Some(kept) = self.kept_comment() else {
+            return removal_span(source, range);
+        };
+        let (start, end) = removal_span(
+            source,
+            &DeclarationRange {
+                leading: kept.below,
+                ..*range
+            },
+        )?;
+        let end = match kept.why {
+            Why::MayHeadNext => header::close_gap(source, end),
+            Why::OpensFile => end,
+        };
+        Some((start, end))
+    }
+
+    /// The plain comment above the declaration that the deletion leaves in place.
+    fn kept_comment(&self) -> Option<Kept> {
+        header::kept_comment(
+            self.file.as_deref()?,
+            self.source.as_deref()?,
+            self.declaration.as_ref()?,
+            bare_name(&self.node.label),
+        )
+    }
+
+    /// The comment [`Self::kept_comment`] left, by line, for the reviewer.
+    fn kept_comment_report(&self, source: &str) -> Option<Value> {
+        let kept = self.kept_comment()?;
+        let why = match kept.why {
+            Why::OpensFile => {
+                "it opens the file, so it may be the file's header (a licence, a module note)"
+            }
+            Why::MayHeadNext => {
+                "the next declaration has no comment of its own, so it may head that one too"
+            }
+        };
+        Some(json!({
+            "startLine": line_of(source, kept.start),
+            "endLine": line_of(source, kept.below.saturating_sub(1)),
+            "note": format!(
+                "a plain comment directly above was left in place: {why}. Delete these lines as \
+                 well if they describe only the deleted declaration"
+            ),
+        }))
     }
 
     /// The lines a deletion removes: attached attributes, decorators and docs through the
-    /// proven end of the body. Falls back to the graph's span, flagged, when the end cannot be
-    /// proven.
+    /// proven end of the body. A plain comment above that may be the file's header or head the
+    /// next declaration too is left in place and reported as `commentAbove`. Falls back to the
+    /// graph's span, flagged, when the end cannot be proven.
     fn deletion_span(&self) -> Value {
         if let Some((source, (start, end))) = self.source.as_deref().zip(self.removal()) {
             let last = if end > start && source[..end].ends_with('\n') {
@@ -345,6 +397,9 @@ impl<'state> Subject<'state> {
                          columns, end exclusive), never the whole lines",
                     ),
                 );
+            }
+            if let Some(kept) = self.kept_comment_report(source) {
+                object.insert("commentAbove".to_owned(), kept);
             }
             if let Some(filler) = self
                 .file
