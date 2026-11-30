@@ -264,3 +264,20 @@ fn a_class_nested_in_a_function_is_not_published_by_the_function_export() {
          {answer:?}"
     );
 }
+
+#[test]
+fn an_object_an_identity_call_hands_back_is_the_exported_object() {
+    let root = repository(
+        "ts-identity",
+        &[
+            PACKAGE,
+            (
+                "src/frozen.ts",
+                "export const cfFrozen = Object.freeze({\n  cfFrozenM() {\n    return 1\n  },\n})\n\nexport const cfConfig = defineConfig({\n  cfDefineM() {\n    return 2\n  },\n})\n\nconst cfLocalFrozen = Object.freeze({\n  cfLocalFrozenM() {\n    return 3\n  },\n})\n",
+            ),
+        ],
+    );
+    assert_published(&root, "src/frozen.ts#cfFrozenM", "cfFrozen");
+    assert_published(&root, "src/frozen.ts#cfDefineM", "cfConfig");
+    assert_private(&root, "src/frozen.ts#cfLocalFrozenM");
+}

@@ -187,11 +187,40 @@ enum Shape<'code> {
 
 fn owner_of(code: &str, at: usize, depth: usize) -> Option<Owner<'_>> {
     let open = open_brace(code, at)?;
-    match classify(&top_tokens(header_before(code, open)))? {
+    let header = header_before(code, open);
+    let tokens = top_tokens(header);
+    let shape = classify(&tokens).or_else(|| identity_call(header, &tokens))?;
+    match shape {
         Shape::Owner(owner) => Some(owner),
         Shape::Nested if depth < MAX_NESTING => owner_of(code, open, depth + 1),
         Shape::Nested => None,
     }
+}
+
+/// The object literal handed straight to a call that returns it as it is
+/// (`Object.freeze({`, `defineConfig({`): the binding the call initialises holds that object.
+fn identity_call<'code>(header: &str, tokens: &[&'code str]) -> Option<Shape<'code>> {
+    if !header.trim_end().ends_with('(') {
+        return None;
+    }
+    // The callee: a name, then any number of `.name` before it.
+    let mut callee = tokens.len().checked_sub(1)?;
+    if !is_name(tokens[callee]) {
+        return None;
+    }
+    while callee >= 2 && tokens[callee - 1] == "." && is_name(tokens[callee - 2]) {
+        callee -= 2;
+    }
+    let chain = &tokens[callee..];
+    let identity = matches!(
+        chain,
+        [
+            "Object",
+            ".",
+            "freeze" | "seal" | "preventExtensions" | "assign"
+        ]
+    ) || matches!(chain, [.., last] if last.starts_with("define"));
+    identity.then(|| classify(&tokens[..callee])).flatten()
 }
 
 /// The innermost `{` still open at `at`.
@@ -217,10 +246,11 @@ fn header_before(code: &str, open: usize) -> &str {
     for (index, character) in code[..open].char_indices().rev() {
         match character {
             ')' | ']' => round += 1,
-            '(' | '[' => round -= 1,
-            '>' if round <= 0 && !code[..index].ends_with(['=', '-']) => angle += 1,
-            '<' if round <= 0 && angle > 0 => angle -= 1,
-            ';' | '{' | '}' if round <= 0 && angle == 0 => return &code[index + 1..open],
+            // An `(` with no `)` behind it opens the call the block is an argument of.
+            '(' | '[' => round = (round - 1).max(0),
+            '>' if round == 0 && !code[..index].ends_with(['=', '-']) => angle += 1,
+            '<' if round == 0 && angle > 0 => angle -= 1,
+            ';' | '{' | '}' if round == 0 && angle == 0 => return &code[index + 1..open],
             _ => {}
         }
     }
@@ -553,12 +583,17 @@ fn continued(next: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Shape, classify, header_before, open_brace, published_by, top_tokens, visibility};
+    use super::{
+        Shape, classify, header_before, identity_call, open_brace, published_by, top_tokens,
+        visibility,
+    };
 
     fn owner_at(code: &str, marker: &str) -> Option<(&'static str, Option<String>, bool)> {
         let at = code.find(marker)?;
         let open = open_brace(code, at)?;
-        match classify(&top_tokens(header_before(code, open)))? {
+        let header = header_before(code, open);
+        let tokens = top_tokens(header);
+        match classify(&tokens).or_else(|| identity_call(header, &tokens))? {
             Shape::Owner(owner) => Some((
                 owner.kind,
                 owner.name.map(str::to_owned),
@@ -628,7 +663,31 @@ mod tests {
             ),
             ("export function f() {\n  function zz() {}\n}\n", None),
             ("function f() {\n  this.x = {\n    zz() {},\n  }\n}\n", None),
-            ("export default defineThing({\n  zz() {},\n})\n", None),
+            (
+                "export default defineThing({\n  zz() {},\n})\n",
+                Some(("object", None, true)),
+            ),
+            (
+                "export const o = Object.freeze({\n  zz() {},\n})\n",
+                Some(("object", Some("o"), true)),
+            ),
+            (
+                "const o = Object.freeze({\n  zz() {},\n})\n",
+                Some(("object", Some("o"), false)),
+            ),
+            (
+                "function f() {\n  register({\n    zz() {},\n  })\n}\n",
+                None,
+            ),
+            ("export const o = register({\n  zz() {},\n})\n", None),
+            (
+                "register({ a() {} })\nexport const o = {\n  zz() {},\n}\n",
+                Some(("object", Some("o"), true)),
+            ),
+            (
+                "register({ a() {} })\nexport class A {\n  zz() {}\n}\n",
+                Some(("class", Some("A"), true)),
+            ),
             ("if (a > b) {\n  function zz() {}\n}\n", None),
         ];
         for (code, expected) in cases {
