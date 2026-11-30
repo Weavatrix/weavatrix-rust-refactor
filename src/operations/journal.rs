@@ -44,6 +44,10 @@ struct Journal {
     /// Applies whose changes were already undone by content while weavatrix-worktree's receipt
     /// for them could not be discarded: never rolled back again, evicted first.
     spent: Vec<String>,
+    /// Receipts weavatrix-worktree refused to discard when they were to be evicted — their
+    /// retained backups no longer match the receipt (a copied or restored repository, a damaged
+    /// backup). They are never counted on to make room again.
+    stuck: Vec<String>,
     /// The sequence number the next apply's content ledger gets.
     next: u64,
 }
@@ -54,6 +58,7 @@ impl Journal {
             undos: Vec::new(),
             dirs: BTreeMap::new(),
             spent: Vec::new(),
+            stuck: Vec::new(),
             next: 0,
         }
     }
@@ -80,6 +85,33 @@ fn valid_blob(name: &str) -> bool {
 
 fn ledger_dir(root: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| control_dir(root).join(LEDGER_DIR).join(id))
+}
+
+/// Whether another program holds the repository file `relative` open in a way that keeps it from
+/// being replaced (Windows: a handle that does not share delete access). Opened for nothing but
+/// that question — delete and attribute access, sharing everything — and closed at once; nothing
+/// is read or written. A path that cannot be opened for another reason is not called held.
+#[cfg(windows)]
+pub(super) fn held_elsewhere(root: &Path, relative: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const DELETE: u32 = 0x0001_0000;
+    const READ_ATTRIBUTES: u32 = 0x0080;
+    const SHARE_ALL: u32 = 0x7;
+    match OpenOptions::new()
+        .access_mode(DELETE | READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .open(root.join(relative))
+    {
+        Ok(_) => false,
+        // Sharing and lock violations.
+        Err(error) => matches!(error.raw_os_error(), Some(32 | 33)),
+    }
+}
+
+/// Elsewhere a file another program holds open can still be replaced.
+#[cfg(not(windows))]
+pub(super) const fn held_elsewhere(_: &Path, _: &str) -> bool {
+    false
 }
 
 /// Writes `bytes` to `path` and flushes them to the disk before returning, so a later rename
@@ -334,6 +366,7 @@ fn load_state(root: &Path) -> (Journal, JournalState) {
 fn parse(value: &Value) -> Journal {
     let undos = strings(value, "undos");
     let spent = strings(value, "spent");
+    let stuck = strings(value, "stuck");
     let next = value.get("next").and_then(Value::as_u64).unwrap_or(0);
     let mut dirs = BTreeMap::new();
     if let Some(object) = value.get("dirs").and_then(Value::as_object) {
@@ -355,6 +388,7 @@ fn parse(value: &Value) -> Journal {
         undos,
         dirs,
         spent,
+        stuck,
         next,
     }
 }
@@ -379,6 +413,12 @@ fn store(root: &Path, journal: &Journal) {
         "spent".to_owned(),
         Value::Array(journal.spent.iter().cloned().map(Value::String).collect()),
     );
+    if !journal.stuck.is_empty() {
+        object.insert(
+            "stuck".to_owned(),
+            Value::Array(journal.stuck.iter().cloned().map(Value::String).collect()),
+        );
+    }
     object.insert("next".to_owned(), json!(journal.next));
     let Ok(text) = blazingly_json::to_string(&Value::Object(object)) else {
         return;
@@ -419,6 +459,7 @@ pub(super) fn forget_undo(root: &Path, undo_id: &str) -> Vec<String> {
     let mut journal = load(root);
     journal.undos.retain(|id| id != undo_id);
     journal.spent.retain(|id| id != undo_id);
+    journal.stuck.retain(|id| id != undo_id);
     let mut dirs = journal.dirs.remove(undo_id).unwrap_or_default();
     if let Some(manifest) = ledger(root, undo_id) {
         dirs.extend(strings(&manifest, "createdDirectories"));
@@ -440,11 +481,24 @@ pub(super) fn mark_spent(root: &Path, undo_id: &str) {
     store(root, &journal);
 }
 
+/// Records that weavatrix-worktree refused to discard a receipt that was to be evicted: it is
+/// not counted on to make room again.
+pub(super) fn mark_stuck(root: &Path, undo_id: &str) {
+    let mut journal = load(root);
+    if !journal.stuck.iter().any(|id| id == undo_id) {
+        journal.stuck.push(undo_id.to_owned());
+    }
+    store(root, &journal);
+}
+
 /// The age order of the retained applies, as far as it can be proven.
 #[derive(Debug)]
 pub(super) struct ApplyOrder {
     /// Retained receipts whose changes were already undone by content.
     pub(super) spent: Vec<String>,
+    /// Retained receipts weavatrix-worktree refused to discard before: evicting them is tried,
+    /// but never counted on.
+    pub(super) stuck: Vec<String>,
     /// Retained applies whose place is proven, oldest first.
     pub(super) ordered: Vec<String>,
     /// Retained applies whose place is not: no content ledger dates them and the apply-order
@@ -475,6 +529,16 @@ impl ApplyOrder {
             evictable.extend(self.ordered.iter().cloned());
         }
         evictable
+    }
+
+    /// The receipts whose eviction can be counted on to make room, oldest first: the live ones
+    /// whose age is proven and that weavatrix-worktree has not refused to discard. A spent
+    /// receipt is spent because its discard was refused once already.
+    pub(super) fn freeable(&self) -> Vec<String> {
+        self.evictable()
+            .into_iter()
+            .filter(|id| !self.spent.contains(id) && !self.stuck.contains(id))
+            .collect()
     }
 }
 
@@ -518,8 +582,14 @@ pub(super) fn apply_order(root: &Path, receipt_ids: &[String]) -> ApplyOrder {
         dated.sort_by_key(|id| sequences.get(id).copied().unwrap_or(0));
         (dated, undated)
     };
+    let stuck = receipt_ids
+        .iter()
+        .filter(|id| journal.stuck.contains(id))
+        .cloned()
+        .collect();
     ApplyOrder {
         spent,
+        stuck,
         ordered,
         unordered,
         journal: state,

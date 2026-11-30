@@ -13,7 +13,8 @@ use std::path::Path;
 
 use blazingly_json::{Value, json};
 use weavatrix_worktree::{
-    UndoRetention, Worktree, WorktreeError, WorktreeLimits, WorktreeOperation, WorktreePlan,
+    UndoReceipt, UndoRetention, Worktree, WorktreeError, WorktreeLimits, WorktreeOperation,
+    WorktreePlan,
 };
 
 /// What one receipt adds beyond the backups it keeps — its own JSON — per receipt and per path.
@@ -196,7 +197,8 @@ pub(super) fn outlook(
         count < max_receipts && bytes.saturating_add(plan_bytes) <= max_bytes
     };
     let (mut count, mut bytes) = (usage.receipts(), usage.bytes());
-    for id in super::journal::apply_order(root, &ids).evictable() {
+    let order = super::journal::apply_order(root, &ids);
+    for id in order.freeable() {
         if fits(count, bytes) {
             break;
         }
@@ -221,16 +223,182 @@ pub(super) fn outlook(
         outlook.manual_step = Some(super::apply_rollback::FRESH_UNDO_HISTORY);
         outlook.blocked = Some(format!(
             "the undo store is full ({} of {max_receipts} applies, {} of {max_bytes} bytes) and \
-             this plan needs about {plan_bytes} more bytes; the retained applies that could make \
-             room have no proven age (neither .weavatrix/refactor-journal.json nor a content \
-             ledger dates them), so none is evicted (evicting a newer one would break rollback \
-             order). Nothing was evicted or written. rollback_last_apply says which applies are \
-             retained and why none can be chosen.",
+             this plan needs about {plan_bytes} more bytes, but no retained apply can be evicted \
+             to make room: {}. Nothing was evicted or written.",
             usage.receipts(),
-            usage.bytes()
+            usage.bytes(),
+            unevictable(&order)
         ));
     }
     Ok(outlook)
+}
+
+/// Why the retained applies that could make room cannot be evicted, in words.
+fn unevictable(order: &super::journal::ApplyOrder) -> String {
+    let mut reasons = Vec::new();
+    if !order.unordered.is_empty() {
+        reasons.push(format!(
+            "{} have no proven age (neither .weavatrix/refactor-journal.json nor a content \
+             ledger dates them), and evicting a newer one would break rollback order — \
+             rollback_last_apply says which",
+            order.unordered.len()
+        ));
+    }
+    let refused = order.spent.len() + order.stuck.len();
+    if refused > 0 {
+        reasons.push(format!(
+            "weavatrix-worktree refused to discard {refused} because their retained backups no \
+             longer match their receipts (a copied or restored repository, or a damaged backup)"
+        ));
+    }
+    if reasons.is_empty() {
+        reasons.push("none is retained".to_owned());
+    }
+    reasons.join("; ")
+}
+
+/// Every repository path a plan replaces, moves away or deletes: the files a commit must be able
+/// to replace.
+fn replaced(plan: &WorktreePlan) -> Vec<&str> {
+    plan.operations
+        .iter()
+        .filter_map(|operation| match operation {
+            WorktreeOperation::Modify(file) => Some(file.path.as_str()),
+            WorktreeOperation::Delete(file) => Some(file.path.as_str()),
+            WorktreeOperation::Rename(file) => Some(file.from.as_str()),
+            WorktreeOperation::Create(_) => None,
+        })
+        .collect()
+}
+
+/// The refusal when another program holds a file the plan replaces open so that it cannot be
+/// replaced (Windows): the commit would fail after older applies' undo had been discarded to
+/// make room for it. Checked before anything is evicted.
+fn held_refusal(root: &Path, plan: &WorktreePlan) -> Option<Value> {
+    let held = replaced(plan)
+        .into_iter()
+        .filter(|path| super::journal::held_elsewhere(root, path))
+        .collect::<Vec<_>>();
+    if held.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "status": "STALE",
+        "reason": format!(
+            "{} is open in another program that keeps it from being replaced (an editor, a \
+             build, a file watcher, a virus scanner). The undo store is full, and making room \
+             would discard the undo of older applies for a commit that cannot replace that \
+             file, so nothing was evicted and nothing was written. Close that program, then \
+             preview the plan again.",
+            held.join(", ")
+        ),
+        "files": held,
+    }))
+}
+
+/// The retained receipts and their order, read now.
+fn order_now(
+    root: &Path,
+    tree: &Worktree,
+) -> Option<(Vec<UndoReceipt>, super::journal::ApplyOrder)> {
+    let receipts = tree.undo_receipts().ok()?;
+    let ids = receipts
+        .iter()
+        .map(|receipt| receipt.id().as_str().to_owned())
+        .collect::<Vec<_>>();
+    let order = super::journal::apply_order(root, &ids);
+    Some((receipts, order))
+}
+
+/// Discards one retained undo and forgets it — its ledger with it — returning `{undoId,
+/// operation}`. When the worktree refuses to discard it (its retained backups no longer match
+/// the receipt), it is remembered as stuck, never counted on to make room again, and `None` is
+/// returned.
+fn evict(root: &Path, tree: &Worktree, receipts: &[UndoReceipt], undo: &str) -> Option<Value> {
+    let receipt = receipts
+        .iter()
+        .find(|receipt| receipt.id().as_str() == undo)?;
+    let operation = super::journal::ledger(root, undo)
+        .and_then(|manifest| manifest.get("operation").cloned())
+        .unwrap_or(Value::Null);
+    if tree.discard_undo(receipt.id()).is_err() {
+        super::journal::mark_stuck(root, undo);
+        return None;
+    }
+    super::journal::forget_undo(root, undo);
+    Some(json!({"undoId": undo, "operation": operation}))
+}
+
+/// The first round of making room for `plan` in a full undo store, before anything a user could
+/// still undo is discarded: a file the plan replaces held open elsewhere refuses it; receipts
+/// whose changes were already undone go (silently: no undo is lost); then the outlook decides —
+/// a plan that cannot fit is refused, otherwise the applies it names are evicted, oldest first,
+/// into `evicted`. Every receipt tried goes into `tried`.
+///
+/// # Errors
+///
+/// The refusal, with nothing a user could undo evicted.
+pub(super) fn make_room(
+    root: &Path,
+    tree: &Worktree,
+    plan: &WorktreePlan,
+    evicted: &mut Vec<Value>,
+    tried: &mut BTreeSet<String>,
+) -> Result<(), Value> {
+    if let Some(refusal) = held_refusal(root, plan) {
+        return Err(refusal);
+    }
+    if let Some((receipts, order)) = order_now(root, tree) {
+        for id in &order.spent {
+            tried.insert(id.clone());
+            let _ = evict(root, tree, &receipts, id);
+        }
+    }
+    let Ok(outlook) = outlook(root, tree, plan_bytes(root, plan)) else {
+        return Ok(());
+    };
+    if let Some(refusal) = outlook.refusal("INVALID_PLAN") {
+        return Err(refusal);
+    }
+    let receipts = tree.undo_receipts().unwrap_or_default();
+    for (id, _) in &outlook.evicts {
+        tried.insert(id.clone());
+        evicted.extend(evict(root, tree, &receipts, id));
+    }
+    Ok(())
+}
+
+/// Evicts the oldest evictable receipt not tried yet, skipping any the worktree refuses to
+/// discard; `None` when none is left.
+pub(super) fn evict_next(
+    root: &Path,
+    tree: &Worktree,
+    tried: &mut BTreeSet<String>,
+) -> Option<Value> {
+    let (receipts, order) = order_now(root, tree)?;
+    order
+        .evictable()
+        .into_iter()
+        .filter(|id| !order.spent.contains(id))
+        .filter(|id| tried.insert(id.clone()))
+        .find_map(|id| evict(root, tree, &receipts, &id))
+}
+
+/// The refusal when the store stayed full after every evictable receipt was tried: the
+/// outlook's numbers and its reason when it now sees the plan cannot fit, and always the one
+/// way out.
+pub(super) fn no_room(root: &Path, tree: &Worktree, plan: &WorktreePlan) -> Value {
+    outlook(root, tree, plan_bytes(root, plan))
+        .ok()
+        .and_then(|outlook| outlook.refusal("INVALID_PLAN"))
+        .unwrap_or_else(|| {
+            json!({
+                "status": "INVALID_PLAN",
+                "reason": "the undo store is full and no retained apply could be evicted to \
+                           make room for this one. Nothing was written.",
+                "manualStep": super::apply_rollback::FRESH_UNDO_HISTORY,
+            })
+        })
 }
 
 #[cfg(test)]

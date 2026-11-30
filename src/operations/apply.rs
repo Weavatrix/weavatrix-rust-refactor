@@ -882,43 +882,60 @@ impl Committed {
     /// no longer be rolled back.
     pub(super) fn record(&self, answer: &mut Value, earlier: Option<&Value>) {
         attach_recoveries(answer, earlier, self.recovered.as_ref());
-        if self.evicted.is_empty() {
-            return;
-        }
-        let named = self
-            .evicted
-            .iter()
-            .filter_map(|entry| entry.get("undoId").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if let Some(object) = answer.as_object_mut() {
-            object.insert("evicted".to_owned(), Value::Array(self.evicted.clone()));
-        }
-        push_warning(
-            answer,
-            &format!(
-                "UNDO_EVICTED: the undo store was full, so the undo of the {} oldest retained \
-                 apply(es) was discarded to keep this one: {named}. They stay applied; \
-                 rollback_last_apply can no longer undo them.",
-                self.evicted.len()
-            ),
-        );
+        record_evicted(answer, &self.evicted);
     }
 }
 
-/// How a retained commit failed before the apply order was recorded.
+/// Adds `evicted` and the `UNDO_EVICTED` warning to an answer — an `APPLIED` one, or a failure
+/// whose commit failed after room was made: the undo of those applies is gone either way, and a
+/// failure that says only "Nothing was written" must not hide it.
+fn record_evicted(answer: &mut Value, evicted: &[Value]) {
+    if evicted.is_empty() {
+        return;
+    }
+    let named = evicted
+        .iter()
+        .filter_map(|entry| entry.get("undoId").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let applied = answer.get("status").and_then(Value::as_str) == Some("APPLIED");
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("evicted".to_owned(), Value::Array(evicted.to_vec()));
+        if !applied && let Some(reason) = object.get("reason").and_then(Value::as_str) {
+            let reason = format!(
+                "{reason} The source files are unchanged, but to make room in the full undo \
+                 store the undo of {} older apply(es) was discarded first (evicted).",
+                evicted.len()
+            );
+            object.insert("reason".to_owned(), reason.into());
+        }
+    }
+    push_warning(
+        answer,
+        &format!(
+            "UNDO_EVICTED: the undo store was full, so the undo of the {} oldest retained \
+             apply(es) was discarded to make room: {named}. They stay applied; \
+             rollback_last_apply can no longer undo them.",
+            evicted.len()
+        ),
+    );
+}
+
+/// How a retained commit failed before the apply order was recorded, with what was evicted
+/// for it first.
 enum RetainFailure {
-    Tree(WorktreeError),
-    /// The plan cannot keep an undo; nothing was evicted.
-    Refused(Value),
+    Tree(Box<WorktreeError>, Vec<Value>),
+    /// The plan cannot keep an undo, or a file it replaces is held open elsewhere.
+    Refused(Value, Vec<Value>),
 }
 
 /// A retained commit that did not happen.
 pub(super) enum CommitFailure {
-    /// weavatrix-worktree refused, after any recovery it asked for (`Option`) ran.
-    Tree(Box<WorktreeError>, Option<Value>),
-    /// A complete refusal: a recovery that stopped.
-    Refused(Value),
+    /// weavatrix-worktree refused, after any recovery it asked for (`Option`) ran; the
+    /// retained applies evicted for it first.
+    Tree(Box<WorktreeError>, Option<Value>, Vec<Value>),
+    /// A complete refusal: a recovery that stopped, or no room; the applies evicted first.
+    Refused(Value, Vec<Value>),
 }
 
 impl CommitFailure {
@@ -929,13 +946,15 @@ impl CommitFailure {
         earlier: Option<&Value>,
     ) -> Value {
         match self {
-            Self::Tree(error, recovered) => {
+            Self::Tree(error, recovered, evicted) => {
                 let mut answer = describe(error.as_ref());
                 attach_recoveries(&mut answer, earlier, recovered.as_ref());
+                record_evicted(&mut answer, &evicted);
                 answer
             }
-            Self::Refused(mut refusal) => {
+            Self::Refused(mut refusal, evicted) => {
                 attach_recoveries(&mut refusal, earlier, None);
+                record_evicted(&mut refusal, &evicted);
                 refusal
             }
         }
@@ -973,15 +992,17 @@ pub(super) fn commit_retained(
     dirs: &[String],
 ) -> Result<Committed, CommitFailure> {
     let (result, recovered) = match retain(root, tree, operations, dirs) {
-        Err(RetainFailure::Tree(error)) if super::apply_recovery::needs_recovery(&error) => {
+        Err(RetainFailure::Tree(error, evicted))
+            if super::apply_recovery::needs_recovery(&error) =>
+        {
             match super::apply_recovery::recover(root, tree) {
-                Err(refusal) => return Err(CommitFailure::Refused(refusal)),
+                Err(refusal) => return Err(CommitFailure::Refused(refusal, evicted)),
                 Ok(recovery) => {
                     let recovered = recovery.map(|recovery| recovery.value);
-                    if error.phase() == TransactionPhase::Lock {
+                    if error.phase() == TransactionPhase::Lock && evicted.is_empty() {
                         (retain(root, tree, operations, dirs), recovered)
                     } else {
-                        (Err(RetainFailure::Tree(error)), recovered)
+                        (Err(RetainFailure::Tree(error, evicted)), recovered)
                     }
                 }
             }
@@ -999,10 +1020,12 @@ pub(super) fn commit_retained(
                 evicted,
             })
         }
-        Err(RetainFailure::Tree(error)) => Err(CommitFailure::Tree(Box::new(error), recovered)),
-        Err(RetainFailure::Refused(mut refusal)) => {
+        Err(RetainFailure::Tree(error, evicted)) => {
+            Err(CommitFailure::Tree(error, recovered, evicted))
+        }
+        Err(RetainFailure::Refused(mut refusal, evicted)) => {
             super::apply_recovery::attach(&mut refusal, recovered.as_ref());
-            Err(CommitFailure::Refused(refusal))
+            Err(CommitFailure::Refused(refusal, evicted))
         }
     }
 }
@@ -1011,10 +1034,14 @@ pub(super) fn commit_retained(
 ///
 /// weavatrix-worktree refuses a retained commit once its undo store holds its receipt or byte
 /// budget, at commit time and before any target changes, which is what makes a retry safe.
-/// Before anything is evicted for it, [`super::apply_capacity::outlook`] decides whether the
-/// plan can keep an undo at all: one larger than the whole store, or one that does not fit even
-/// with every evictable apply gone, is refused and evicts nothing. Otherwise the applies it
-/// names go, oldest first, and then one more at a time should its estimate fall short.
+/// Before anything is evicted for it, [`super::apply_capacity::make_room`] checks that no file
+/// the plan replaces is held open elsewhere (the commit would fail after history was evicted),
+/// drops receipts whose changes were already undone, and decides whether the plan can keep an
+/// undo at all: one larger than the whole store, or one that does not fit even with every
+/// evictable apply gone, is refused and evicts nothing. Otherwise the applies it names go,
+/// oldest first, then one more at a time should its estimate fall short. A receipt the worktree
+/// refuses to discard is skipped (and remembered), never retried in a loop; when none is left
+/// the answer says so, with the one way out.
 fn retain(
     root: &Path,
     tree: &Worktree,
@@ -1023,6 +1050,7 @@ fn retain(
 ) -> Result<(weavatrix_worktree::RetainedApplyReport, Vec<Value>), RetainFailure> {
     let retention = UndoRetention::default();
     let mut evicted = Vec::new();
+    let mut tried = BTreeSet::new();
     let mut planned = false;
     let mut attempts = super::apply_capacity::limits().0.saturating_add(1);
     loop {
@@ -1031,29 +1059,23 @@ fn retain(
             Err(error) => error,
         };
         if error.code() != WorktreeErrorCode::UndoStoreFull || attempts == 0 {
-            return Err(RetainFailure::Tree(error));
+            return Err(RetainFailure::Tree(Box::new(error), evicted));
         }
         attempts -= 1;
         if !planned {
             planned = true;
-            let bytes = super::apply_capacity::plan_bytes(root, operations);
-            if let Ok(outlook) = super::apply_capacity::outlook(root, tree, bytes) {
-                if let Some(refusal) = outlook.refusal("INVALID_PLAN") {
-                    return Err(RetainFailure::Refused(refusal));
-                }
-                let before = evicted.len();
-                for (id, _) in &outlook.evicts {
-                    evicted.extend(evict(root, tree, id));
-                }
-                if evicted.len() > before {
-                    continue;
-                }
+            if let Err(refusal) =
+                super::apply_capacity::make_room(root, tree, operations, &mut evicted, &mut tried)
+            {
+                return Err(RetainFailure::Refused(refusal, evicted));
             }
+            continue;
         }
-        match evict_oldest_undo(root, tree) {
-            Some(entry) => evicted.push(entry),
-            None => return Err(RetainFailure::Tree(error)),
-        }
+        let Some(entry) = super::apply_capacity::evict_next(root, tree, &mut tried) else {
+            let refusal = super::apply_capacity::no_room(root, tree, operations);
+            return Err(RetainFailure::Refused(refusal, evicted));
+        };
+        evicted.push(entry);
     }
 }
 
@@ -1202,37 +1224,6 @@ pub(super) fn record_path_changes(answer: &mut Value, report: &WorktreeApplyRepo
     if !sentence.is_empty() {
         object.insert("pathChanges".to_owned(), sentence.join("; ").into());
     }
-}
-
-/// Discards a spent receipt, else the oldest retained undo whose age is proven (by the content
-/// ledgers or the apply-order file); a receipt of unknown age is never chosen. Returns what was
-/// evicted.
-fn evict_oldest_undo(root: &Path, tree: &Worktree) -> Option<Value> {
-    let receipts = tree.undo_receipts().ok()?;
-    let ids = receipts
-        .iter()
-        .map(|receipt| receipt.id().to_string())
-        .collect::<Vec<_>>();
-    let oldest = super::journal::apply_order(root, &ids)
-        .evictable()
-        .into_iter()
-        .next()?;
-    evict(root, tree, &oldest)
-}
-
-/// Discards one retained undo and forgets it — its ledger with it — returning `{undoId,
-/// operation}`, or `None` when the worktree would not discard it.
-fn evict(root: &Path, tree: &Worktree, undo: &str) -> Option<Value> {
-    let receipts = tree.undo_receipts().ok()?;
-    let receipt = receipts
-        .iter()
-        .find(|receipt| receipt.id().as_str() == undo)?;
-    let operation = super::journal::ledger(root, undo)
-        .and_then(|manifest| manifest.get("operation").cloned())
-        .unwrap_or(Value::Null);
-    tree.discard_undo(receipt.id()).ok()?;
-    super::journal::forget_undo(root, undo);
-    Some(json!({"undoId": undo, "operation": operation}))
 }
 
 /// What a passing preview reports: the files, the edit count, and the directories apply will
