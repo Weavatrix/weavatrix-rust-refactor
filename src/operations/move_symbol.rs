@@ -1,7 +1,11 @@
 //! What moving a declaration to another file would do, and the edit plan that does it.
 //!
-//! The answer has two halves. The cycle projection simulates the moved symbol's edges in their
-//! new file — a projection from graph edges, not a rebuild. The plan is the mechanical half: cut
+//! The answer has two halves. The cycle projection says which file dependencies the move puts on
+//! a cycle. For Rust it simulates the moved symbol's graph edges in their new file, and a cycle
+//! is informational: modules of one crate may depend on each other. For an ES module it reads the
+//! static imports of the files as the plan leaves them, and a cycle bears on the verdict: one of
+//! whose modules reads another's binding while it loads is refused (see `script_cycles`). The
+//! plan is the mechanical half: cut
 //! the declaration with its attached docs and attributes (and a Rust type's `impl` blocks),
 //! insert it into `to_file` — creating the file, and the `mod` declaration Rust needs, when it
 //! does not exist — import what the moved code uses, and keep every reference to the old place
@@ -17,6 +21,9 @@
 //! The planned result of every touched file is run through the same syntax gate the applier
 //! uses; a plan whose result would not parse is refused here rather than at preview.
 
+#[cfg(test)]
+mod cycle_tests;
+mod load_time;
 mod rust;
 mod rust_globs;
 mod rust_items;
@@ -26,6 +33,7 @@ mod rust_private;
 mod rust_refs;
 mod rust_traits;
 mod script;
+mod script_cycles;
 mod target;
 mod text;
 
@@ -173,6 +181,140 @@ struct Planned {
     explained: Explained,
     /// Files other than the destination whose import of the symbol now names the new file.
     rewritten: BTreeSet<String>,
+    /// The cycles the planner projected itself, from the files as the plan leaves them; `None`
+    /// takes them from the graph's edges.
+    cycles: Option<Cycles>,
+}
+
+/// What a move does to the dependency cycles between files.
+struct Cycles {
+    /// Dependencies `(from, to)` that lie on a cycle after the move and did not before.
+    introduced: Vec<(String, String)>,
+    /// Dependencies that lay on a cycle before the move and no longer do.
+    removed: Vec<(String, String)>,
+    /// How many dependencies lie on a cycle, before and after.
+    before: usize,
+    after: usize,
+    /// Dependencies the move adds.
+    new_dependencies: Vec<(String, String)>,
+    /// One cycle the move creates or lengthens per group of files it ties together, as the
+    /// files around it, the first repeated at the end. Empty for a projection from the graph.
+    paths: Vec<Vec<String>>,
+}
+
+impl Cycles {
+    /// The projection from the graph: the moved symbol's edges redirected to its new file.
+    fn from_graph(state: &RepositoryState, id: &str, to: &str) -> Self {
+        let owners = owners(state);
+        let before = file_edges(state, &owners, None);
+        let after = file_edges(state, &owners, Some((id, to)));
+        let cycles_before = cycles(&before);
+        let cycles_after = cycles(&after);
+        Self {
+            introduced: cycles_after
+                .iter()
+                .filter(|cycle| !cycles_before.contains(cycle))
+                .cloned()
+                .collect(),
+            removed: cycles_before
+                .iter()
+                .filter(|cycle| !cycles_after.contains(cycle))
+                .cloned()
+                .collect(),
+            before: cycles_before.len(),
+            after: cycles_after.len(),
+            new_dependencies: after
+                .iter()
+                .filter(|edge| !before.contains(*edge))
+                .cloned()
+                .collect(),
+            paths: Vec::new(),
+        }
+    }
+
+    fn pairs(pairs: &[(String, String)]) -> Vec<Value> {
+        pairs.iter().map(|(a, b)| json!([a, b])).collect()
+    }
+
+    /// The answer's `cycles` member.
+    fn report(&self, rust: bool) -> Value {
+        json!({
+            "introduced": Self::pairs(&self.introduced),
+            "removed": Self::pairs(&self.removed),
+            "before": self.before,
+            "after": self.after,
+            "paths": self.paths,
+            "bearing": if rust { "INFORMATIONAL" } else { "VERDICT" },
+        })
+    }
+
+    /// Each cycle the move creates or lengthens, written `a -> b -> a`: the paths, or the
+    /// dependencies when the projection has no paths.
+    fn written(&self) -> Vec<(String, Vec<String>)> {
+        if self.paths.is_empty() {
+            return self
+                .introduced
+                .iter()
+                .map(|(from, to)| (format!("{from} -> {to}"), vec![from.clone(), to.clone()]))
+                .collect();
+        }
+        self.paths
+            .iter()
+            .map(|path| (path.join(" -> "), path.clone()))
+            .collect()
+    }
+
+    /// One `uncertainReferences` entry per cycle a planned move creates or lengthens. A cycle
+    /// one of whose modules reads another's binding while loading was refused before it got
+    /// here, so each of these carries functions and types used after loading only; the plan
+    /// applies, but whether the cycle may stay is the agent's call, so it is never `COMPLETE`.
+    fn doubts(&self) -> Vec<Value> {
+        self.written()
+            .into_iter()
+            .map(|(written, path)| {
+                json!({
+                    "file": path.first().cloned().unwrap_or_default(),
+                    "kind": "IMPORT_CYCLE",
+                    "cycle": path,
+                    "reason": format!(
+                        "the move creates or lengthens the ES-module import cycle {written}. No \
+                         module of it reads another's binding while it loads (they use them \
+                         inside functions, or as types), so import order does not break it \
+                         now; a top-level read of one of them added later would be a TDZ \
+                         ReferenceError"
+                    ),
+                })
+            })
+            .collect()
+    }
+
+    /// One warning per cycle, naming it.
+    fn warnings(&self) -> Vec<String> {
+        self.written()
+            .into_iter()
+            .map(|(written, _)| format!("IMPORT_CYCLE: {written}"))
+            .collect()
+    }
+}
+
+/// The answer's `next`, agreeing with its verdict and completeness: a cycle is named first.
+fn next_step(cycles: Option<&Cycles>, uncertain: &[Value]) -> String {
+    if let Some((written, _)) = cycles.and_then(|cycles| cycles.written().into_iter().next()) {
+        return format!(
+            "the plan is PARTIAL: it creates the import cycle {written}, which no module of it \
+             reads while loading. Apply it with apply_edit_plan (preview -> confirm) only if \
+             that cycle may stay, review uncertainReferences, and run the program afterwards"
+        );
+    }
+    if uncertain.is_empty() {
+        "apply the plan with apply_edit_plan (preview -> confirm); every occurrence of the name \
+         is accounted for"
+            .to_owned()
+    } else {
+        "the plan is PARTIAL: review uncertainReferences before applying it with \
+         apply_edit_plan, and build the project afterwards"
+            .to_owned()
+    }
 }
 
 pub(super) fn move_symbol(state: &RepositoryState, arguments: &Value) -> Value {
@@ -327,30 +469,20 @@ fn answer(
     node: &weavatrix_rust::Node,
     request: &Request<'_>,
     family: Family,
-    planned: Planned,
+    mut planned: Planned,
 ) -> Value {
     let state = request.state;
     let id = node.id.as_str();
-    let owners = owners(state);
-    let before = file_edges(state, &owners, None);
-    let after = file_edges(state, &owners, Some((id, request.to)));
-    let cycles_before = cycles(&before);
-    let cycles_after = cycles(&after);
-    let introduced = cycles_after
+    let cycles = planned
+        .cycles
+        .take()
+        .unwrap_or_else(|| Cycles::from_graph(state, id, request.to));
+    let new_dependencies = cycles
+        .new_dependencies
         .iter()
-        .filter(|cycle| !cycles_before.contains(cycle))
-        .map(|(a, b)| json!([a, b]))
-        .collect::<Vec<_>>();
-    let removed = cycles_before
-        .iter()
-        .filter(|cycle| !cycles_after.contains(cycle))
-        .map(|(a, b)| json!([a, b]))
-        .collect::<Vec<_>>();
-    let new_dependencies = after
-        .iter()
-        .filter(|edge| !before.contains(*edge))
         .map(|(source, target)| json!({"from": source, "to": target}))
         .collect::<Vec<_>>();
+    let owners = owners(state);
     let importers = state
         .graph()
         .edges()
@@ -362,16 +494,20 @@ fn answer(
     // An intra-crate Rust module cycle is legal; an ES-module cycle can leave a binding
     // uninitialized at load time.
     let rust = family == Family::Rust;
-    let verdict = if introduced.is_empty() || rust {
-        "FEASIBLE"
-    } else {
-        "WOULD_VIOLATE"
-    };
+    let violates = !cycles.introduced.is_empty() && !rust;
     let mut net = NameNet::scan(state, request.name, &planned.explained);
     // A doc test that names the symbol by its old path fails `cargo test --doc` after the move.
     net.promote_doc_tests(state);
     let mut uncertain = planned.uncertain;
     uncertain.extend(net.open_references(request.name));
+    // A cycle the verdict names is a doubt the plan carries, so the label, the verdict and the
+    // next step agree: `WOULD_VIOLATE` is never `COMPLETE`.
+    let warnings = if violates {
+        uncertain.extend(cycles.doubts());
+        cycles.warnings()
+    } else {
+        Vec::new()
+    };
     // Every edit is placed by a parser (the declaration's extent, a parsed `use` tree or import
     // statement, the destination's own items), so none rests on a text match: completeness
     // turns on what the planner and the net leave open.
@@ -386,9 +522,9 @@ fn answer(
         Ok(plan) => plan,
         Err(refusal) => return refusal,
     };
-    json!({
+    let mut answer = json!({
         "status": "EVALUATED",
-        "verdict": verdict,
+        "verdict": if violates { "WOULD_VIOLATE" } else { "FEASIBLE" },
         "completeness": completeness,
         "move": {
             "symbol": node.label,
@@ -396,17 +532,16 @@ fn answer(
             "to": request.to,
             "createsFile": request.destination.is_none(),
         },
-        "cycles": {
-            "introduced": introduced,
-            "removed": removed,
-            "before": cycles_before.len(),
-            "after": cycles_after.len(),
-            "bearing": if rust { "INFORMATIONAL" } else { "VERDICT" },
-        },
+        "cycles": cycles.report(rust),
         "architecture": {
             "evaluated": false,
-            "reason": "move_symbol evaluates no architecture rules; only file-level dependency \
-                       cycles are projected",
+            "reason": if rust {
+                "move_symbol evaluates no architecture rules; only file-level dependency \
+                 cycles are projected"
+            } else {
+                "move_symbol evaluates no architecture rules; only the import cycles of the \
+                 modules as the plan leaves them are projected"
+            },
         },
         "blastRadius": {
             "importers": importers.iter().collect::<Vec<_>>(),
@@ -417,14 +552,12 @@ fn answer(
         "uncertainReferences": uncertain,
         "unexplainedOccurrences": net.report(),
         "adjustments": planned.adjustments,
-        "next": if uncertain.is_empty() {
-            "apply the plan with apply_edit_plan (preview -> confirm); every occurrence of the \
-             name is accounted for"
-        } else {
-            "the plan is PARTIAL: review uncertainReferences before applying it with \
-             apply_edit_plan, and build the project afterwards"
-        },
-    })
+        "next": next_step(violates.then_some(&cycles), &uncertain),
+    });
+    if !warnings.is_empty() {
+        answer["warnings"] = Value::Array(warnings.into_iter().map(Value::from).collect());
+    }
+    answer
 }
 
 /// The edit plan, after checking that every planned file still parses.

@@ -726,7 +726,10 @@ fn new_imports_follow_the_node_next_js_specifier_convention() {
         ],
     );
     let (answer, state) = plan(&root, "src/a.ts", "f", "src/b.ts");
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    // a.ts keeps calling `f` and b.ts now calls `g`: the move creates the import cycle
+    // a.ts -> b.ts -> a.ts. Only functions cross it, used after loading, so it is planned, but
+    // PARTIAL and named.
+    assert_cycle_is_partial(&answer, "src/a.ts -> src/b.ts -> src/a.ts");
     apply(&state, &answer);
     let (a, b, main) = (
         read(&root, "src/a.ts"),
@@ -794,9 +797,33 @@ fn a_repository_writing_ts_extensions_keeps_them_on_new_imports() {
         ],
     );
     let (answer, state) = plan(&root, "src/a.ts", "f", "src/b.ts");
-    assert_eq!(completeness(&answer), "COMPLETE", "{answer:?}");
+    assert_cycle_is_partial(&answer, "src/a.ts -> src/b.ts -> src/a.ts");
     apply(&state, &answer);
     let (a, b) = (read(&root, "src/a.ts"), read(&root, "src/b.ts"));
     assert!(a.contains("from './b.ts';"), "{a}");
     assert!(b.contains("from './a.ts';"), "{b}");
+}
+
+/// A move whose import cycle carries only functions used after loading: `WOULD_VIOLATE`,
+/// `PARTIAL`, the cycle listed, warned about and named by `next`.
+fn assert_cycle_is_partial(answer: &Value, cycle: &str) {
+    assert_eq!(
+        answer.get("verdict").and_then(Value::as_str),
+        Some("WOULD_VIOLATE"),
+        "{answer:?}"
+    );
+    assert_eq!(completeness(answer), "PARTIAL", "{answer:?}");
+    let next = answer
+        .get("next")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(next.contains(cycle), "{next}");
+    assert!(
+        format!("{:?}", answer.get("uncertainReferences")).contains("IMPORT_CYCLE"),
+        "{answer:?}"
+    );
+    assert!(
+        format!("{:?}", answer.get("warnings")).contains(&format!("IMPORT_CYCLE: {cycle}")),
+        "{answer:?}"
+    );
 }

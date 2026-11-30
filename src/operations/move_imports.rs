@@ -10,6 +10,7 @@
 //! Rust moves read `use` trees with `syn` instead (`move_symbol::rust_refs`).
 
 use crate::specifier::{between, is_relative, resolve};
+use std::collections::{BTreeMap, BTreeSet};
 use weavatrix_parse::Import;
 use weavatrix_rust::RepositoryState;
 
@@ -161,6 +162,145 @@ pub(super) struct Retargets {
     /// extension (`./a.js` for `a.ts`, TypeScript's `NodeNext` convention), and by its own;
     /// counted in every script, the old file included.
     pub(super) typescript_votes: (usize, usize),
+    /// Every indexed script, for resolving a specifier to the file it loads.
+    pub(super) index: Scripts,
+    /// The static links of every indexed script as it is now (see [`links`]).
+    pub(super) links: BTreeMap<String, Vec<Link>>,
+}
+
+/// One binding a static import or re-export carries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Carried {
+    /// The name the loaded module exports (`*` for a namespace, `default`).
+    pub(super) imported: String,
+    /// The name it binds in the importer; empty for a re-export, which binds none.
+    pub(super) local: String,
+    /// Written type-only (`import { type T }`): erased, never read at run time.
+    pub(super) type_only: bool,
+}
+
+/// A module an importer loads before its own code runs: a static `import`, a side-effect
+/// `import './x'`, or an `export ... from`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Link {
+    /// The indexed script it names.
+    pub(super) target: String,
+    pub(super) carried: Vec<Carried>,
+}
+
+/// The indexed scripts, by path and by path without the script extension.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Scripts {
+    files: BTreeSet<String>,
+    stems: BTreeMap<String, Vec<String>>,
+}
+
+impl Scripts {
+    pub(super) fn new(files: impl IntoIterator<Item = String>) -> Self {
+        let mut index = Self::default();
+        for file in files {
+            index.insert(file);
+        }
+        index
+    }
+
+    /// Adds a file the plan creates.
+    pub(super) fn insert(&mut self, file: String) {
+        let stems = self.stems.entry(script_stem(&file).to_owned()).or_default();
+        if !stems.contains(&file) {
+            stems.push(file.clone());
+            stems.sort_unstable();
+        }
+        self.files.insert(file);
+    }
+
+    /// The indexed script a relative specifier in `importer` loads: the file it names, the
+    /// file its stem names (`./a` or `./a.js` for `a.ts`), or that directory's `index` file.
+    pub(super) fn resolve(&self, importer: &str, specifier: &str) -> Option<String> {
+        let resolved = resolve_script(importer, specifier)?;
+        if self.files.contains(&resolved) {
+            return Some(resolved);
+        }
+        let by_stem = |stem: &str| {
+            self.stems
+                .get(stem)
+                .and_then(|found| found.first().cloned())
+        };
+        by_stem(script_stem(&resolved)).or_else(|| by_stem(&format!("{resolved}/index")))
+    }
+}
+
+/// The static links of `file` (text `text`, parsed `imports`): every `import`/`export ... from`
+/// statement that names an indexed script. A dynamic `import()` and a `require` load their
+/// module when they run, not before the importer does, so they are no link; an `import type`
+/// or `export type` statement is erased by every compiler. A declaration file links nothing.
+pub(super) fn links(file: &str, text: &str, imports: &[Import], index: &Scripts) -> Vec<Link> {
+    if declaration_file(file) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for import in imports {
+        let statement = text.get(import.span.start..).unwrap_or_default();
+        if !static_statement(statement) || erased_statement(statement) {
+            continue;
+        }
+        let Some(target) = index.resolve(file, &import.specifier) else {
+            continue;
+        };
+        if target == file || declaration_file(&target) {
+            continue;
+        }
+        let carried = import
+            .bindings
+            .iter()
+            .map(|binding| Carried {
+                imported: binding.imported.clone(),
+                local: if import.reexport {
+                    String::new()
+                } else {
+                    binding.local.clone()
+                },
+                type_only: type_binding(text, import, &binding.local),
+            })
+            .collect();
+        found.push(Link { target, carried });
+    }
+    found
+}
+
+/// Whether a statement starting here is an `import ... from`, `import 'x'` or `export ...
+/// from`, rather than an `import(..)` call or a `require(..)`.
+fn static_statement(statement: &str) -> bool {
+    if let Some(rest) = statement.strip_prefix("import") {
+        return !rest.trim_start().starts_with('(');
+    }
+    statement.starts_with("export")
+}
+
+/// Whether a statement starting here is `import type ..` or `export type ..` as a whole.
+fn erased_statement(statement: &str) -> bool {
+    let Some(rest) = statement
+        .strip_prefix("import")
+        .or_else(|| statement.strip_prefix("export"))
+    else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(after) = rest.strip_prefix("type") else {
+        return false;
+    };
+    // `import type from './x'` imports a default export named `type`.
+    let after_trimmed = after.trim_start();
+    (after.starts_with(char::is_whitespace) || after.starts_with(['{', '*']))
+        && !after_trimmed.starts_with("from")
+        && !after_trimmed.starts_with(',')
+}
+
+/// A TypeScript declaration file, which only describes types.
+fn declaration_file(path: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
 }
 
 impl Retargets {
@@ -191,8 +331,11 @@ pub(super) struct Origin<'a> {
 
 /// Retargets every import of the symbol from its old file, in every indexed script file.
 pub(super) fn retargets(state: &RepositoryState, origin: &Origin<'_>) -> Retargets {
-    let mut found = Retargets::default();
     let scripts = indexed_scripts(state);
+    let mut found = Retargets {
+        index: Scripts::new(scripts.iter().cloned()),
+        ..Retargets::default()
+    };
     for file in &scripts {
         let Some(text) = crate::evidence::read_source(state.root(), file) else {
             continue;
@@ -200,6 +343,8 @@ pub(super) fn retargets(state: &RepositoryState, origin: &Origin<'_>) -> Retarge
         let Some(facts) = weavatrix_parse::extract_path(file, &text) else {
             continue;
         };
+        let links = links(file, &text, &facts.imports, &found.index);
+        found.links.insert(file.clone(), links);
         for import in &facts.imports {
             vote_extension(&import.specifier, &mut found.extension_votes);
             vote_typescript(
