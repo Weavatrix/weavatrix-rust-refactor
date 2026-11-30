@@ -200,6 +200,9 @@ pub(super) struct Layout<'a> {
     others: RefCell<BTreeMap<String, Option<BTreeSet<String>>>>,
     /// Per package: whether its manifest names edition 2021 or later.
     editions: RefCell<BTreeMap<String, bool>>,
+    /// Per library crate: the names its `pub use` items bring, or `None` when it may re-export
+    /// anything ([`reexported_names`]).
+    reexported: RefCell<BTreeMap<String, Option<BTreeSet<String>>>>,
 }
 
 impl<'a> Layout<'a> {
@@ -208,6 +211,7 @@ impl<'a> Layout<'a> {
             state,
             others: RefCell::new(BTreeMap::new()),
             editions: RefCell::new(BTreeMap::new()),
+            reexported: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -550,10 +554,24 @@ pub(super) fn place_at<'a>(
     ))
 }
 
-/// Whether a `pub use` in the crate of `place` may re-export one of `names` beyond the crate:
-/// one that names it, a glob, or an item-level macro whose expansion is not seen. A file of the
-/// package's `src/` this layout cannot place, or one that does not parse, may hold one too.
+/// Whether a `pub use` in the crate of `place` may re-export one of `names` beyond the crate.
 fn may_reexport(layout: &Layout<'_>, place: &Place, names: &[&str]) -> bool {
+    let cached = layout.reexported.borrow().get(&place.krate).cloned();
+    let known = cached.unwrap_or_else(|| {
+        let found = reexported_names(layout, place);
+        layout
+            .reexported
+            .borrow_mut()
+            .insert(place.krate.clone(), found.clone());
+        found
+    });
+    known.is_none_or(|brought| names.iter().any(|name| brought.contains(*name)))
+}
+
+/// The names the `pub use` items of the crate of `place` bring, or `None` when it may re-export
+/// anything: a glob, an item-level macro whose expansion is not seen, or a file of the
+/// package's `src/` that this layout cannot place or that does not parse.
+fn reexported_names(layout: &Layout<'_>, place: &Place) -> Option<BTreeSet<String>> {
     let state = layout.state;
     let source_dir = format!("{}src/", place.package);
     let binaries = format!("{source_dir}bin/");
@@ -569,57 +587,66 @@ fn may_reexport(layout: &Layout<'_>, place: &Place, names: &[&str]) -> bool {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
         })
         .collect::<BTreeSet<_>>();
+    let mut brought = BTreeSet::new();
     for file in files {
         match file_module(layout, &file) {
             Some(module) if module.krate == place.krate => {}
-            None if file.starts_with(&source_dir) && !file.starts_with(&binaries) => return true,
+            None if file.starts_with(&source_dir) && !file.starts_with(&binaries) => return None,
             _ => continue,
         }
-        let Some(parsed) =
-            read_source(state.root(), &file).and_then(|source| syn::parse_file(&source).ok())
-        else {
-            return true;
-        };
-        if reexports(&parsed.items, names) {
-            return true;
+        let parsed =
+            read_source(state.root(), &file).and_then(|source| syn::parse_file(&source).ok())?;
+        if !public_imports(&parsed.items, &mut brought) {
+            return None;
         }
     }
-    false
+    Some(brought)
 }
 
-fn reexports(items: &[syn::Item], names: &[&str]) -> bool {
-    items.iter().any(|item| match item {
-        syn::Item::Use(import) => {
-            matches!(import.vis, syn::Visibility::Public(_)) && tree_names(&import.tree, names)
+/// Adds the names the `pub use` items among `items` bring; `false` when one may bring anything.
+fn public_imports(items: &[syn::Item], brought: &mut BTreeSet<String>) -> bool {
+    items.iter().all(|item| match item {
+        syn::Item::Use(import) if matches!(import.vis, syn::Visibility::Public(_)) => {
+            tree_names(&import.tree, None, brought)
         }
         syn::Item::Mod(module) => module
             .content
             .as_ref()
-            .is_some_and(|(_, inner)| reexports(inner, names)),
+            .is_none_or(|(_, inner)| public_imports(inner, brought)),
         syn::Item::Macro(invocation) => {
-            invocation.ident.is_none()
-                && !invocation.mac.path.segments.last().is_some_and(|segment| {
+            invocation.ident.is_some()
+                || invocation.mac.path.segments.last().is_some_and(|segment| {
                     DECLARING_MACROS.contains(&segment.ident.to_string().as_str())
                 })
         }
-        syn::Item::Verbatim(_) => true,
-        _ => false,
+        syn::Item::Verbatim(_) => false,
+        _ => true,
     })
 }
 
-/// Whether a `use` tree brings one of `names`, or everything through a glob.
-fn tree_names(tree: &syn::UseTree, names: &[&str]) -> bool {
+/// Adds the names a `use` tree brings, `last` being the path segment before it; `false` for a
+/// glob, which brings anything, or a `self` with no segment before it.
+fn tree_names(
+    tree: &syn::UseTree,
+    last: Option<&syn::Ident>,
+    brought: &mut BTreeSet<String>,
+) -> bool {
     match tree {
-        syn::UseTree::Path(path) => tree_names(&path.tree, names),
-        // `self` re-exports the module the path names, which may be one of `names`.
-        syn::UseTree::Name(leaf) => {
-            leaf.ident == "self" || names.iter().any(|name| leaf.ident == name)
+        syn::UseTree::Path(path) => tree_names(&path.tree, Some(&path.ident), brought),
+        syn::UseTree::Name(syn::UseName { ident })
+        | syn::UseTree::Rename(syn::UseRename { ident, .. }) => {
+            // `path::{self}` brings the module `path` names.
+            let named = if ident == "self" { last } else { Some(ident) };
+            named.is_some_and(|name| {
+                brought.insert(name.to_string());
+                true
+            })
         }
-        syn::UseTree::Rename(rename) => {
-            rename.ident == "self" || names.iter().any(|name| rename.ident == name)
-        }
-        syn::UseTree::Glob(_) => true,
-        syn::UseTree::Group(group) => group.items.iter().any(|item| tree_names(item, names)),
+        syn::UseTree::Glob(_) => false,
+        syn::UseTree::Group(group) => group
+            .items
+            .iter()
+            .all(|item| tree_names(item, last, brought)),
     }
 }
 

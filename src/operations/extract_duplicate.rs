@@ -1041,18 +1041,48 @@ mod tests {
             assert!(says_exported(&answer), "{name}: {answer:?}");
         }
         // `beta` is a `pub` module inside the private `outer`, and the library re-exports it.
+        for (name, root) in [
+            ("dup-pub-module", "mod outer;\n\npub use outer::beta;\n"),
+            (
+                "dup-pub-module-self",
+                "mod outer;\n\npub use outer::{beta::{self}};\n",
+            ),
+        ] {
+            let answer = answer_for(
+                name,
+                &[
+                    MANIFEST,
+                    ("src/lib.rs", root),
+                    ("src/outer.rs", "pub mod alpha;\npub mod beta;\n"),
+                    ("src/outer/alpha.rs", PUB_TWICE),
+                    ("src/outer/beta.rs", PUB_TWICE),
+                ],
+                &json!({}),
+            );
+            assert!(says_exported(&answer), "{name}: {answer:?}");
+        }
+        // Re-exporting the private `outer`'s `alpha` leaves `beta`'s copy out of reach: only
+        // `alpha`'s is exported, and an exported copy is neither kept nor replaced.
         let answer = answer_for(
-            "dup-pub-module",
+            "dup-pub-module-other",
             &[
                 MANIFEST,
-                ("src/lib.rs", "mod outer;\n\npub use outer::beta;\n"),
+                ("src/lib.rs", "mod outer;\n\npub use outer::alpha;\n"),
                 ("src/outer.rs", "pub mod alpha;\npub mod beta;\n"),
                 ("src/outer/alpha.rs", PUB_TWICE),
                 ("src/outer/beta.rs", PUB_TWICE),
             ],
             &json!({}),
         );
-        assert!(says_exported(&answer), "{answer:?}");
+        let exported = answer
+            .get("kept")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|row| row.get("reason").and_then(Value::as_str) == Some(super::EXPORTED))
+            .filter_map(|row| row.get("file").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(exported, ["src/outer/alpha.rs"], "{answer:?}");
     }
 
     #[test]
