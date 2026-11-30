@@ -220,21 +220,36 @@ pub(super) enum Probe {
     Clear,
     /// An interrupted transaction must be recovered first.
     Pending,
+    /// No transaction is pending, but a retained undo receipt is damaged: recovery cannot mend
+    /// it, and nothing can be retained or rolled back until it is moved aside. The complete
+    /// refusal, naming the receipt and the one safe step.
+    Damaged(Value),
     /// The store could not be read for another reason.
     Unreadable(WorktreeError),
 }
 
 /// Reads the undo store, which also tells whether a transaction is pending.
 ///
+/// weavatrix-worktree reports a damaged receipt as needing recovery, but with no journal left
+/// there is nothing to recover: that store is `Damaged`, never `Pending`, so no answer claims an
+/// interrupted transaction that does not exist.
+///
 /// weavatrix-worktree takes its own short lock to read the store. Two previews of one repository
 /// hold this crate's shared lock together and can meet on it; the read is retried briefly
 /// rather than reported as a busy repository.
-pub(super) fn probe(tree: &Worktree) -> Probe {
+pub(super) fn probe(root: &Path, tree: &Worktree) -> Probe {
     let mut attempts = 0;
     loop {
         match tree.undo_usage() {
             Ok(_) => return Probe::Clear,
-            Err(error) if needs_recovery(&error) => return Probe::Pending,
+            Err(error) if needs_recovery(&error) => {
+                return if error.code() == WorktreeErrorCode::UndoCorrupt && pending(root).is_none()
+                {
+                    Probe::Damaged(damaged_store(root, &error))
+                } else {
+                    Probe::Pending
+                };
+            }
             Err(error) if error.code() == WorktreeErrorCode::RootBusy && attempts < 20 => {
                 attempts += 1;
                 std::thread::sleep(std::time::Duration::from_millis(15));
@@ -242,6 +257,79 @@ pub(super) fn probe(tree: &Worktree) -> Probe {
             Err(error) => return Probe::Unreadable(error),
         }
     }
+}
+
+/// The retained undo receipts that cannot be read back: not JSON, or not naming their own id.
+/// weavatrix-worktree also checks a checksum; a receipt that fails only that is not named here.
+fn damaged_receipts(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(worktree_dir(root)) else {
+        return Vec::new();
+    };
+    let mut damaged = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = name
+                .strip_prefix("undo-")?
+                .strip_suffix(".json")?
+                .to_owned();
+            let intact = std::fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| blazingly_json::from_str::<Value>(&text).ok())
+                .is_some_and(|receipt| {
+                    receipt
+                        .pointer("/body/transaction_id")
+                        .and_then(Value::as_str)
+                        == Some(id.as_str())
+                });
+            (!intact).then_some(id)
+        })
+        .collect::<Vec<_>>();
+    damaged.sort();
+    damaged
+}
+
+/// `ROLLBACK_INCOMPLETE` for an undo store holding a damaged receipt and no pending transaction:
+/// the receipt named, and the one safe step — moving it and its backups aside costs the undo of
+/// that one apply and nothing else.
+pub(super) fn damaged_store(root: &Path, error: &WorktreeError) -> Value {
+    let damaged = damaged_receipts(root);
+    let files = damaged
+        .iter()
+        .map(|id| format!(".weavatrix/worktree/undo-{id}.json"))
+        .collect::<Vec<_>>();
+    let step = if damaged.is_empty() {
+        super::apply_rollback::FRESH_UNDO_HISTORY.to_owned()
+    } else {
+        let backups = damaged
+            .iter()
+            .map(|id| format!(".weavatrix/worktree/.weavatrix-{id}-*.backup"))
+            .collect::<Vec<_>>();
+        format!(
+            "while no tool is running, move {} and {} out of the repository (keep the copy). \
+             That apply stays applied and only its undo goes; every other retained apply keeps \
+             its undo. Then call the tool again.",
+            files.join(", "),
+            backups.join(", ")
+        )
+    };
+    json!({
+        "status": "ROLLBACK_INCOMPLETE",
+        "reason": format!(
+            "the undo store holds a damaged undo receipt{} ({}); no transaction is pending, so \
+             there is nothing to recover, and nothing can be retained or rolled back until it is \
+             moved aside. Nothing was written.",
+            if files.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", files.join(", "))
+            },
+            error.message()
+        ),
+        "detail": error.to_string(),
+        "files": files,
+        "manualStep": step,
+    })
 }
 
 /// What a recovery did.
@@ -396,7 +484,25 @@ fn held_open(error: &WorktreeError) -> bool {
 }
 
 /// The one manual step that is safe when recovery stopped.
-fn manual_step(error: &WorktreeError, files: &[String]) -> String {
+fn manual_step(error: &WorktreeError, files: &[String], pending: Option<&Pending>) -> String {
+    if error.code() == WorktreeErrorCode::UndoCorrupt {
+        // The receipt of the interrupted transaction itself: created, then the process stopped
+        // before it was written. Until the journal finishes as committed it is transitional —
+        // recovery removes it for every other outcome — so moving it aside loses nothing.
+        let receipt = pending
+            .and_then(|pending| pending.transaction_id.as_deref())
+            .map_or_else(
+                || "the damaged .weavatrix/worktree/undo-<id>.json".to_owned(),
+                |id| format!(".weavatrix/worktree/undo-{id}.json"),
+            );
+        return format!(
+            "the undo receipt of the interrupted transaction, {receipt}, is damaged — the \
+             process stopped while it was being written. While no tool is running, move that \
+             one file out of the repository (keep the copy), then call rollback_last_apply \
+             again: recovery then finishes the transaction. Do not delete .weavatrix: it holds \
+             the backups recovery restores from."
+        );
+    }
     let named = error
         .path()
         .map(str::to_owned)
@@ -412,7 +518,7 @@ fn manual_step(error: &WorktreeError, files: &[String]) -> String {
     if error.code() == WorktreeErrorCode::JournalCorrupt {
         return "the transaction journal is damaged, so recovery cannot tell which files it \
                 changed. Check that the files listed hold the content you want, then move the \
-                journal named in `journal` out of .weavatrix (keep the copy) and call \
+                journal named in `pending.journal` out of .weavatrix (keep the copy) and call \
                 rollback_last_apply again."
             .to_owned();
     }
@@ -444,7 +550,7 @@ fn recovery_failed(error: &WorktreeError, pending: Option<&Pending>) -> Value {
         ),
         "detail": error.to_string(),
         "files": files,
-        "manualStep": manual_step(error, &files),
+        "manualStep": manual_step(error, &files, pending),
     });
     if let (Some(pending), Some(object)) = (pending, answer.as_object_mut()) {
         object.insert("pending".to_owned(), pending.describe());
@@ -462,8 +568,9 @@ fn recovery_failed(error: &WorktreeError, pending: Option<&Pending>) -> Value {
 /// `ROLLBACK_INCOMPLETE` when recovery stopped, or `REPO_BUSY` when another process holds
 /// weavatrix-worktree's own lock. Either way the confirmation is not spent.
 pub(super) fn before_write(root: &Path, tree: &Worktree) -> Result<Option<Recovery>, Value> {
-    match probe(tree) {
+    match probe(root, tree) {
         Probe::Pending => recover(root, tree),
+        Probe::Damaged(refusal) => Err(refusal),
         Probe::Unreadable(error) if error.code() == WorktreeErrorCode::RootBusy => Err(json!({
             "status": "REPO_BUSY",
             "reason": format!(

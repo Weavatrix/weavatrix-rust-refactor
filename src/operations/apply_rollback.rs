@@ -61,6 +61,10 @@ fn retained(root: &Path, tree: &Worktree) -> Result<(Vec<UndoReceipt>, Option<Va
     if !needs_recovery(&error) {
         return Err(super::apply::failure(&error));
     }
+    if error.code() == WorktreeErrorCode::UndoCorrupt && apply_recovery::pending(root).is_none() {
+        // A damaged receipt with no transaction pending: nothing to recover.
+        return Err(apply_recovery::damaged_store(root, &error));
+    }
     let recovery = apply_recovery::recover(root, tree)?;
     if let Some(recovery) = &recovery
         && let Some(undo) = &recovery.completed_rollback

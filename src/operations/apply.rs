@@ -621,9 +621,13 @@ pub(super) fn store_outlook(
     tree: &Worktree,
     plan: &EditPlan,
 ) -> (Option<super::apply_capacity::Outlook>, bool) {
-    match super::apply_recovery::probe(tree) {
+    match super::apply_recovery::probe(root, tree) {
         super::apply_recovery::Probe::Clear => (capacity_outlook(root, tree, plan), false),
         super::apply_recovery::Probe::Pending => (None, true),
+        super::apply_recovery::Probe::Damaged(refusal) => (
+            Some(super::apply_capacity::Outlook::damaged(refusal)),
+            false,
+        ),
         super::apply_recovery::Probe::Unreadable(_) => (None, false),
     }
 }

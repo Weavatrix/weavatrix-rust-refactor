@@ -84,9 +84,28 @@ pub(super) struct Outlook {
     pub(super) blocked: Option<String>,
     /// The safe step out, when the block is a history whose order cannot be proven.
     manual_step: Option<&'static str>,
+    /// The complete refusal when the store itself is damaged (a receipt that cannot be read).
+    damaged: Option<Value>,
 }
 
 impl Outlook {
+    /// The outlook of a store holding a damaged receipt: every plan is refused with `refusal`
+    /// (its status replaced by the caller's) until the receipt is moved aside.
+    pub(super) fn damaged(refusal: Value) -> Self {
+        let (max_receipts, max_bytes) = limits();
+        Self {
+            receipts: 0,
+            bytes: 0,
+            max_receipts,
+            max_bytes,
+            plan_bytes: 0,
+            evicts: Vec::new(),
+            blocked: None,
+            manual_step: None,
+            damaged: Some(refusal),
+        }
+    }
+
     /// The numbers behind the decision, as an answer carries them in `undoCapacity`.
     pub(super) fn numbers(&self) -> Value {
         json!({
@@ -135,6 +154,13 @@ impl Outlook {
 
     /// The refusal for a plan that cannot keep an undo, under `status`.
     pub(super) fn refusal(&self, status: &str) -> Option<Value> {
+        if let Some(damaged) = &self.damaged {
+            let mut refusal = damaged.clone();
+            if let Some(object) = refusal.as_object_mut() {
+                object.insert("status".to_owned(), status.into());
+            }
+            return Some(refusal);
+        }
         let reason = self.blocked.as_ref()?;
         let mut refusal = json!({
             "status": status,
@@ -173,6 +199,7 @@ pub(super) fn outlook(
         evicts: Vec::new(),
         blocked: None,
         manual_step: None,
+        damaged: None,
     };
     if max_receipts == 0 || plan_bytes > max_bytes {
         outlook.blocked = Some(format!(
