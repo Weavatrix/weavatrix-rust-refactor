@@ -265,7 +265,7 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
     }
     match dry_run {
         Ok(report) => {
-            let capacity = super::apply::capacity_outlook(root, &tree, &envelope);
+            let (capacity, pending) = super::apply::store_outlook(root, &tree, &envelope);
             if let Some(refusal) = capacity
                 .as_ref()
                 .and_then(|outlook| outlook.refusal("PREVIEW_BLOCKED"))
@@ -295,6 +295,9 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
                          confirm_token. The token is single-use and bound to this exact plan.",
             });
             super::apply::record_eviction(&mut answer, capacity.as_ref());
+            if pending {
+                super::apply::record_pending(root, &mut answer);
+            }
             answer
         }
         Err(error) => json!({

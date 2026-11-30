@@ -1318,7 +1318,7 @@ fn preview_plan(
                         .unwrap_or_default(),
                 }));
             }
-            let capacity = super::apply::capacity_outlook(state.root(), &tree, &envelope);
+            let (capacity, pending) = super::apply::store_outlook(state.root(), &tree, &envelope);
             if let Some(refusal) = capacity
                 .as_ref()
                 .and_then(|outlook| outlook.refusal("PREVIEW_BLOCKED"))
@@ -1336,6 +1336,9 @@ fn preview_plan(
                 "expiresAt": token.expires_at,
             });
             super::apply::record_eviction(&mut previewed, capacity.as_ref());
+            if pending {
+                super::apply::record_pending(state.root(), &mut previewed);
+            }
             Some(previewed)
         }
         Err(error) => Some(json!({

@@ -601,24 +601,47 @@ fn preview_answer(
     plan: &EditPlan,
     notes: (&PlanNotes, Value),
 ) -> Value {
-    let probe = super::apply_recovery::probe(tree);
-    let capacity = matches!(probe, super::apply_recovery::Probe::Clear)
-        .then(|| capacity_outlook(root, tree, plan))
-        .flatten();
+    let (capacity, pending) = store_outlook(root, tree, plan);
     let mut answer = preview_checked(root, tokens, tree, plan, notes, capacity.as_ref());
-    if matches!(probe, super::apply_recovery::Probe::Pending) {
-        let note = super::apply_recovery::pending_note(root);
-        push_warning(
-            &mut answer,
-            "INTERRUPTED_TRANSACTION_PENDING: an interrupted transaction is pending; the next \
-             apply_edit_plan apply or rollback_last_apply recovers it first (pendingRecovery \
-             names it)",
-        );
-        if let Some(object) = answer.as_object_mut() {
-            object.insert("pendingRecovery".to_owned(), note);
-        }
+    if pending {
+        record_pending(root, &mut answer);
     }
     answer
+}
+
+/// What a preview reads from the undo store before it issues a confirmation: the capacity
+/// outlook of `plan` when the store is clear, and whether an interrupted transaction is pending
+/// (the store cannot be read then, so there is no outlook).
+///
+/// Every tool that issues a confirmation reads it — `apply_edit_plan`, `rename_symbol`,
+/// `rename_related_symbols` — so none of them hands out a token for a plan that can never keep
+/// an undo, and none of them is silent about a pending recovery.
+pub(super) fn store_outlook(
+    root: &Path,
+    tree: &Worktree,
+    plan: &EditPlan,
+) -> (Option<super::apply_capacity::Outlook>, bool) {
+    match super::apply_recovery::probe(tree) {
+        super::apply_recovery::Probe::Clear => (capacity_outlook(root, tree, plan), false),
+        super::apply_recovery::Probe::Pending => (None, true),
+        super::apply_recovery::Probe::Unreadable(_) => (None, false),
+    }
+}
+
+/// Adds to a preview that an interrupted transaction is pending: `pendingRecovery` names it and
+/// the `INTERRUPTED_TRANSACTION_PENDING` warning says the next write recovers it. A preview holds
+/// only the shared lock and does not recover; it never calls the repository busy for this.
+pub(super) fn record_pending(root: &Path, answer: &mut Value) {
+    let note = super::apply_recovery::pending_note(root);
+    push_warning(
+        answer,
+        "INTERRUPTED_TRANSACTION_PENDING: an interrupted transaction is pending; the next \
+         apply_edit_plan apply, planner apply or rollback_last_apply recovers it first \
+         (pendingRecovery names it)",
+    );
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("pendingRecovery".to_owned(), note);
+    }
 }
 
 /// Appends one warning to an answer's `warnings`, creating the list when it has none.

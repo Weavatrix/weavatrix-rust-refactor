@@ -240,6 +240,54 @@ fn a_prepared_then_abandoned_transaction_is_recovered_by_rollback() {
     assert!(!session.journal("active-v3.jsonl").exists());
 }
 
+/// A planner that previews and applies on its own (`rename_symbol`) goes through the same
+/// recovery: its preview names the pending journal instead of calling the repository busy, and
+/// its apply recovers it before the confirmation is spent.
+#[test]
+fn a_planner_preview_names_the_pending_journal_and_its_apply_recovers_it() {
+    const LIB: &str = "pub fn one() -> u32 {\n    1\n}\n\npub fn calls() -> u32 {\n    one()\n}\n";
+    let root = std::env::temp_dir().join(format!("wvxr-recovery-{}-planner", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).expect("repository");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )
+    .expect("manifest");
+    fs::write(root.join("src/lib.rs"), LIB).expect("source");
+    plant(&root, STUCK);
+    let session = Session::open(&root);
+    let arguments = json!({"symbol": "src/lib.rs#one@1", "new_name": "uno"});
+
+    let planned = session.call("rename_symbol", &arguments);
+    assert_eq!(status(&planned), "PLANNED", "{planned:?}");
+    assert_eq!(
+        text_at(&planned, "/pendingRecovery/transactionId"),
+        "81acb2e90bb353676e7808960aad998c",
+        "{planned:?}"
+    );
+    assert!(
+        blazingly_json::to_string(&planned)
+            .unwrap_or_default()
+            .contains("INTERRUPTED_TRANSACTION_PENDING"),
+        "{planned:?}"
+    );
+    let token = text_at(&planned, "/confirmToken").to_owned();
+    assert!(!token.is_empty(), "{planned:?}");
+
+    let applied = session.call(
+        "rename_symbol",
+        &json!({
+            "symbol": "src/lib.rs#one@1", "new_name": "uno",
+            "mode": "apply", "confirm_token": token,
+        }),
+    );
+    assert_eq!(status(&applied), "APPLIED", "{applied:?}");
+    assert_eq!(text_at(&applied, "/recovered/action"), "DISCARDED_STAGING");
+    assert!(!session.journal("active-v3.jsonl").exists());
+    assert!(read(&root, "src/lib.rs").contains("uno()"));
+}
+
 /// Holds `path` open the way an editor or a scanner can: others may read it, but nobody may
 /// replace or delete it until the handle closes.
 #[cfg(windows)]
