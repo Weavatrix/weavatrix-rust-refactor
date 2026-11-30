@@ -1,0 +1,395 @@
+//! `bulk_replace` end to end through [`RefactorSession`]: preview, plan, apply, and what the
+//! applied files hold.
+//!
+//! * Markup. The rendered text of an HTML page or a Vue or Svelte component was classified as
+//!   code, so the default code-only scan rewrote what the page shows (`<p>vwidget says ...`)
+//!   in a `COMPLETE` plan. Only `<script>` blocks and template expressions are code there;
+//!   markup the scan cannot read is listed as uncertain and keeps the plan `PARTIAL`.
+
+use crate::operations::RefactorSession;
+use crate::test_support::{fixture_repository, remove_fixture_path};
+use blazingly_json::{Value, json};
+use std::path::{Path, PathBuf};
+use weavatrix_rust::Weavatrix;
+
+const MANIFEST: &str = "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n";
+
+fn repository(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let mut all = vec![("Cargo.toml", MANIFEST), ("src/lib.rs", "\n")];
+    all.extend_from_slice(files);
+    fixture_repository(name, &all)
+}
+
+fn call(root: &Path, arguments: &Value) -> Value {
+    let engine = Weavatrix::open(root).expect("repository opens");
+    RefactorSession::new(true)
+        .call(engine.state(), "bulk_replace", arguments)
+        .expect("declared tool")
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn number(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(Value::as_u64).unwrap_or_default()
+}
+
+fn with(arguments: &Value, key: &str, value: Value) -> Value {
+    let mut extended = arguments.clone();
+    if let Some(object) = extended.as_object_mut() {
+        object.insert(key.to_owned(), value);
+    }
+    extended
+}
+
+fn replace(pattern: &str, replacement: &str, prefix: &str) -> Value {
+    json!({
+        "pattern": pattern,
+        "replacement": replacement,
+        "literal": false,
+        "path_prefix": prefix,
+    })
+}
+
+/// The ids of every listed occurrence, sorted.
+fn ids(value: &Value) -> Vec<String> {
+    let mut ids = value
+        .get("occurrences")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|occurrence| text(occurrence, "id").to_owned())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+/// `file:line context` of every listed occurrence, sorted.
+fn lines(value: &Value) -> Vec<String> {
+    let mut lines = value
+        .get("occurrences")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|occurrence| {
+            format!(
+                "{}:{} {}",
+                text(occurrence, "file"),
+                number(occurrence, "line"),
+                text(occurrence, "context")
+            )
+        })
+        .collect::<Vec<_>>();
+    lines.sort();
+    lines
+}
+
+/// `file:line context` of every uncertain reference, sorted.
+fn uncertain(value: &Value) -> Vec<String> {
+    let mut sites = value
+        .get("uncertainReferences")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|site| {
+            format!(
+                "{}:{} {}",
+                text(site, "file"),
+                number(site, "line"),
+                text(site, "context")
+            )
+        })
+        .collect::<Vec<_>>();
+    sites.sort();
+    sites
+}
+
+fn plan_everything(root: &Path, arguments: &Value) -> Value {
+    let preview = call(root, arguments);
+    call(
+        root,
+        &with(
+            arguments,
+            "expected_count",
+            json!(number(&preview, "total")),
+        ),
+    )
+}
+
+fn apply(root: &Path, planned: &Value) {
+    let engine = Weavatrix::open(root).expect("repository opens");
+    let session = RefactorSession::new(true);
+    let plan = planned.get("plan").expect("plan").clone();
+    let checked = session
+        .call(
+            engine.state(),
+            "apply_edit_plan",
+            &json!({"plan": plan.clone()}),
+        )
+        .expect("declared tool");
+    assert_eq!(text(&checked, "status"), "PREVIEW_OK", "{checked:?}");
+    let token = text(&checked, "confirmToken").to_owned();
+    let applied = session
+        .call(
+            engine.state(),
+            "apply_edit_plan",
+            &json!({"plan": plan, "mode": "apply", "confirm_token": token}),
+        )
+        .expect("declared tool");
+    assert_eq!(text(&applied, "status"), "APPLIED", "{applied:?}");
+}
+
+fn read(root: &Path, file: &str) -> String {
+    std::fs::read_to_string(root.join(file)).expect("source")
+}
+
+const TS: &str = "export function vwidget(n: number): number { return n + 1 }\n\
+const a = <any>vwidget(1)\n\
+console.log(a)\n";
+
+const VUE: &str = r#"<template>
+  <p title="vwidget text">vwidget says {{ vwidget(1) }}</p>
+  <button @click="vwidget(2)">go</button>
+</template>
+<script setup>
+import { vwidget } from './fx_tsassert'
+const x = vwidget(3)
+</script>
+"#;
+
+const SVELTE: &str = r"<script>
+  import { vwidget } from './fx_tsassert'
+  const y = vwidget(4)
+</script>
+<p>vwidget text {vwidget(5)}</p>
+";
+
+const PAGE: &str = "<!doctype html>\n\
+<html><body>\n\
+<p>vwidget text, don't panic</p>\n\
+<script type=\"module\">\n\
+import { vwidget } from './fx_tsassert.js'\n\
+document.title = String(vwidget(1))\n\
+</script>\n\
+<p>it's a vwidget</p>\n\
+</body></html>\n";
+
+#[test]
+fn markup_text_is_left_alone_and_scripts_and_expressions_are_replaced() {
+    let root = repository(
+        "bulk-markup",
+        &[
+            ("scripts/fx_tsassert.ts", TS),
+            ("scripts/FxV.vue", VUE),
+            ("scripts/FxS.svelte", SVELTE),
+            ("scripts/fx_page.html", PAGE),
+        ],
+    );
+    let arguments = replace("\\bvwidget\\b", "vgadget", "scripts/");
+    let found = call(&root, &arguments);
+    assert_eq!(
+        ids(&found),
+        [
+            "scripts/FxS.svelte@2:11",
+            "scripts/FxS.svelte@3:12",
+            "scripts/FxS.svelte@5:17",
+            "scripts/FxV.vue@2:42",
+            "scripts/FxV.vue@3:18",
+            "scripts/FxV.vue@6:9",
+            "scripts/FxV.vue@7:10",
+            "scripts/fx_page.html@5:9",
+            "scripts/fx_page.html@6:24",
+            "scripts/fx_tsassert.ts@1:16",
+            "scripts/fx_tsassert.ts@2:15",
+        ],
+        "{found:?}"
+    );
+    // The title attribute, the three element texts and `it's a vwidget`.
+    assert_eq!(number(&found, "skippedTrivia"), 5, "{found:?}");
+    let planned = plan_everything(&root, &arguments);
+    assert_eq!(text(&planned, "status"), "PLANNED", "{planned:?}");
+    assert_eq!(text(&planned, "completeness"), "COMPLETE", "{planned:?}");
+    apply(&root, &planned);
+    let vue = read(&root, "scripts/FxV.vue");
+    assert!(
+        vue.contains("<p title=\"vwidget text\">vwidget says {{ vgadget(1) }}</p>"),
+        "{vue}"
+    );
+    assert!(vue.contains("@click=\"vgadget(2)\""), "{vue}");
+    assert!(vue.contains("import { vgadget }"), "{vue}");
+    let svelte = read(&root, "scripts/FxS.svelte");
+    assert!(
+        svelte.contains("<p>vwidget text {vgadget(5)}</p>"),
+        "{svelte}"
+    );
+    let page = read(&root, "scripts/fx_page.html");
+    assert!(page.contains("<p>vwidget text, don't panic</p>"), "{page}");
+    assert!(page.contains("<p>it's a vwidget</p>"), "{page}");
+    assert!(page.contains("String(vgadget(1))"), "{page}");
+    remove_fixture_path(&root);
+}
+
+#[test]
+fn crlf_components_nested_templates_and_page_templates_keep_their_text() {
+    let vue = r#"<template>
+  <template v-if="ready">
+    <WidgetCard v-for="w in widgets" :key="w" @select="pick(widgets)">
+      widgets: {{ widgets.length }}
+    </WidgetCard>
+  </template>
+</template>
+<script setup lang="ts">
+import WidgetCard from './WidgetCard.vue'
+const widgets: string[] = ['widgets'] // widgets
+function pick(all: string[]) { return all }
+</script>
+"#
+    .replace('\n', "\r\n");
+    let svelte = r#"<script lang="ts">
+  export let widgets: string[] = []
+</script>
+{#each widgets as w}<i title="widgets {widgets.length}">widgets</i>{/each}
+<input bind:value={widgets} on:change={() => widgets.pop()} />
+"#;
+    let page = r#"<ul>
+@for (w of widgets; track w) { <li>widgets</li> }
+</ul>
+<button onclick="widgets.pop()" title="widgets">widgets</button>
+{% for w in widgets %}{{ w }}{% endfor %} {# widgets #}
+"#;
+    let root = repository(
+        "bulk-markup-variants",
+        &[
+            ("app/Board.vue", vue.as_str()),
+            ("app/List.svelte", svelte),
+            ("app/list.component.html", page),
+        ],
+    );
+    let arguments = replace("\\bwidgets\\b", "gadgets", "app/");
+    let found = call(&root, &arguments);
+    assert_eq!(
+        lines(&found),
+        [
+            "app/Board.vue:10 CODE",
+            "app/Board.vue:3 INTERPOLATION",
+            "app/Board.vue:3 INTERPOLATION",
+            "app/Board.vue:4 INTERPOLATION",
+            "app/List.svelte:2 CODE",
+            "app/List.svelte:4 INTERPOLATION",
+            "app/List.svelte:4 INTERPOLATION",
+            "app/List.svelte:5 INTERPOLATION",
+            "app/List.svelte:5 INTERPOLATION",
+            "app/list.component.html:2 INTERPOLATION",
+            "app/list.component.html:4 INTERPOLATION",
+            "app/list.component.html:5 INTERPOLATION",
+        ],
+        "{found:?}"
+    );
+    // Element text, plain attribute values, the string and comment in the script, the Jinja
+    // comment.
+    assert_eq!(number(&found, "skippedTrivia"), 9, "{found:?}");
+    let planned = plan_everything(&root, &arguments);
+    assert_eq!(text(&planned, "completeness"), "COMPLETE", "{planned:?}");
+    apply(&root, &planned);
+    let board = read(&root, "app/Board.vue");
+    assert!(
+        board.contains("\r\n      widgets: {{ gadgets.length }}\r\n"),
+        "{board}"
+    );
+    assert!(
+        board.contains("const gadgets: string[] = ['widgets'] // widgets\r\n"),
+        "{board}"
+    );
+    assert_eq!(board.matches("\r\n").count(), board.matches('\n').count());
+    let list = read(&root, "app/List.svelte");
+    assert!(
+        list.contains("<i title=\"widgets {gadgets.length}\">widgets</i>"),
+        "{list}"
+    );
+    let html = read(&root, "app/list.component.html");
+    assert!(html.contains("<li>widgets</li>"), "{html}");
+    assert!(
+        html.contains("title=\"widgets\">widgets</button>"),
+        "{html}"
+    );
+    assert!(html.contains("{# widgets #}"), "{html}");
+    remove_fixture_path(&root);
+}
+
+#[test]
+fn a_component_name_is_code_in_its_tags_and_text_in_prose() {
+    let vue = r#"<template>
+  <section>VWidget docs<VWidget :size="2" /><v-widget /></section>
+</template>
+<script setup>
+import VWidget from './VWidget.vue'
+</script>
+"#;
+    let root = repository("bulk-markup-tags", &[("app/Page.vue", vue)]);
+    let arguments = replace("\\bVWidget\\b", "VGadget", "app/");
+    let found = call(&root, &arguments);
+    assert_eq!(
+        lines(&found),
+        ["app/Page.vue:2 CODE", "app/Page.vue:5 CODE"],
+        "{found:?}"
+    );
+    // The prose and the import path.
+    assert_eq!(number(&found, "skippedTrivia"), 2, "{found:?}");
+    remove_fixture_path(&root);
+}
+
+#[test]
+fn markup_the_scan_cannot_read_is_listed_and_keeps_the_plan_partial() {
+    let unclosed = r"<template>
+  <p>{{ vwidget(1) }}</p>
+  <p>{{ vwidget(2) </p>
+  <p>vwidget text</p>
+</template>
+<script setup>
+const vwidget = (n) => n
+</script>
+";
+    let pug = r#"<template lang="pug">
+p vwidget text
+</template>
+<script setup>
+const vwidget = (n) => n
+</script>
+"#;
+    let page = r#"<script type="text/x-template" id="t"><p>vwidget</p></script>
+<script>const vwidget = (n) => n</script>
+"#;
+    let root = repository(
+        "bulk-markup-unread",
+        &[
+            ("app/Unclosed.vue", unclosed),
+            ("app/Pug.vue", pug),
+            ("app/page.html", page),
+        ],
+    );
+    let arguments = replace("\\bvwidget\\b", "vgadget", "app/");
+    let found = call(&root, &arguments);
+    assert_eq!(
+        ids(&found),
+        ["app/Unclosed.vue@2:8"],
+        "only what precedes the unreadable markup is listed: {found:?}"
+    );
+    let planned = plan_everything(&root, &arguments);
+    assert_eq!(text(&planned, "status"), "PLANNED", "{planned:?}");
+    assert_eq!(text(&planned, "completeness"), "PARTIAL", "{planned:?}");
+    assert_eq!(
+        uncertain(&planned),
+        [
+            "app/Pug.vue:2 UNLEXED",
+            "app/Pug.vue:5 UNLEXED",
+            "app/Unclosed.vue:3 UNLEXED",
+            "app/Unclosed.vue:4 UNLEXED",
+            "app/Unclosed.vue:7 UNLEXED",
+            "app/page.html:1 UNLEXED",
+            "app/page.html:2 UNLEXED",
+        ],
+        "{planned:?}"
+    );
+    remove_fixture_path(&root);
+}

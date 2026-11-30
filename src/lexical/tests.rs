@@ -332,7 +332,7 @@ fn shell_and_terraform_interpolations() {
 }
 
 #[test]
-fn html_binding_attributes_are_code_and_plain_attributes_are_text() {
+fn html_binding_attributes_are_code_and_plain_attributes_and_text_are_not() {
     let source = "<template>\n\
   <div :title=\"app.users.length\" @click=\"load(users)\" class=\"users\">{{ users }}</div>\n\
   <button onclick=\"save(users)\" [hidden]=\"!users\">users</button>\n\
@@ -344,13 +344,150 @@ fn html_binding_attributes_are_code_and_plain_attributes_are_text() {
             (2, Interpolation),
             (2, Interpolation),
             (2, StringText),
-            (2, Code),
+            (2, Interpolation),
             (3, Interpolation),
             (3, Interpolation),
-            (3, Code),
+            (3, StringText),
             (4, Comment),
         ]
     );
+}
+
+#[test]
+fn vue_template_text_is_text_and_its_script_and_expressions_are_code() {
+    let source = "<template>\n\
+  <p title=\"users text\">users say {{ users.length }} isn't it</p>\n\
+  <users v-for=\"u in users\" :key=\"u\" @click=\"pick(users)\">users</users>\n\
+  <template v-if=\"users\"><b>users</b></template>\n\
+</template>\n\
+<script setup lang=\"ts\">\n\
+import { users } from './store'\n\
+const label: string = 'users' // users\n\
+</script>\n\
+<style scoped>\n\
+.users { color: red } /* users */\n\
+</style>\n";
+    let expected = vec![
+        (2, StringText),
+        (2, StringText),
+        (2, Interpolation),
+        (3, Code),
+        (3, Interpolation),
+        (3, Interpolation),
+        (3, StringText),
+        (3, Code),
+        (4, Interpolation),
+        (4, StringText),
+        (7, Code),
+        (8, StringText),
+        (8, Comment),
+        (11, Code),
+        (11, Comment),
+    ];
+    assert_eq!(seen("src/List.vue", source, "users"), expected);
+    // The same file with CRLF line ends reads the same.
+    let crlf = source.replace('\n', "\r\n");
+    assert_eq!(seen("src/List.vue", &crlf, "users"), expected);
+    assert_eq!(super::reading("src/List.vue", &crlf).unread_from, None);
+}
+
+#[test]
+fn svelte_markup_text_is_text_and_braces_are_code() {
+    let source = "<script>\n\
+  import { users } from './store'\n\
+</script>\n\
+<p class=\"users {users.length}\" on:click={() => users.pop()}>users: {users.length}</p>\n\
+{#each users as user (user)}<i>users</i>{/each}\n\
+<input bind:value={users} title='users' />\n";
+    assert_eq!(
+        seen("src/List.svelte", source, "users"),
+        vec![
+            (2, Code),
+            (4, StringText),
+            (4, Interpolation),
+            (4, Interpolation),
+            (4, StringText),
+            (4, Interpolation),
+            (5, Interpolation),
+            (5, StringText),
+            (6, Interpolation),
+            (6, StringText),
+        ]
+    );
+}
+
+#[test]
+fn an_html_page_reads_text_as_text_and_scripts_handlers_and_templates_as_code() {
+    let source = "<!doctype html>\n\
+<html><body>\n\
+<p>users text, don't panic</p>\n\
+<script type=\"module\">\n\
+import { users } from './store.js'\n\
+document.title = String(users) // users\n\
+</script>\n\
+<p>it's users</p>\n\
+<button onclick=\"users()\" title=\"users\">users</button>\n\
+<a href=\"javascript:users()\">users</a> <a href=\"/users\">x</a>\n\
+@if (users.length > 0) { <i>users</i> } @else if (!users) { none }\n\
+@for (u of users; track u) { {{ u }} } @let all = users;\n\
+{% for u in users %}users{% endfor %} {# users #} me@users.example\n\
+<![CDATA[ users > 1 ]]>\n\
+</body></html>\n";
+    assert_eq!(
+        seen("public/index.html", source, "users"),
+        vec![
+            (3, StringText),
+            (5, Code),
+            (6, Code),
+            (6, Comment),
+            (8, StringText),
+            (9, Interpolation),
+            (9, StringText),
+            (9, StringText),
+            (10, Interpolation),
+            (10, StringText),
+            (10, StringText),
+            (11, Interpolation),
+            (11, StringText),
+            (11, Interpolation),
+            (12, Interpolation),
+            (12, Interpolation),
+            (13, Interpolation),
+            (13, StringText),
+            (13, Comment),
+            (13, StringText),
+            (14, StringText),
+        ]
+    );
+    assert_eq!(
+        super::reading("public/index.html", source).unread_from,
+        None
+    );
+}
+
+#[test]
+fn markup_that_cannot_be_read_is_code_from_where_it_starts() {
+    // An unclosed `{{` hides whether what follows is text: from there on every byte is code,
+    // and the reading says where that began.
+    let source = "<p>users</p>\n<p>{{ users </p>\n<p>users</p>\n";
+    assert_eq!(
+        seen("src/A.vue", source, "users"),
+        vec![(1, StringText), (2, Code), (3, Code)]
+    );
+    assert_eq!(
+        super::reading("src/A.vue", source).unread_from,
+        source.find("{{")
+    );
+    // A template in another language, and a script of a type nobody reads.
+    let pug = "<template lang=\"pug\">\np users\n</template>\n";
+    assert_eq!(seen("src/B.vue", pug, "users"), vec![(2, Code)]);
+    assert_eq!(super::reading("src/B.vue", pug).unread_from, Some(0));
+    let template = "<script type=\"text/x-template\"><p>users</p></script>\n<p>users</p>\n";
+    assert_eq!(
+        seen("index.html", template, "users"),
+        vec![(1, Code), (2, StringText)]
+    );
+    assert!(super::reading("index.html", template).unread_from.is_some());
 }
 
 #[test]

@@ -15,6 +15,10 @@
 //!   ([`crate::lexical::Reading::markup`]). A file with more stray quotes than [`MAX_RELEX`] is
 //!   [`Site::Unlexed`] from the last one on, and so is a file from the JSX the lexer could not
 //!   read with certainty ([`crate::lexical::Reading::unread_from`]).
+//! * HTML, Vue and Svelte: the markup reader's classification stands — element text and plain
+//!   attribute values are string text, template expressions and `<script>` blocks code. Markup
+//!   it could not read with certainty, and a script literal the tokenizer misread (one that
+//!   crosses a line or follows a word), make every match from there on [`Site::Unlexed`].
 
 use super::rust_format;
 use crate::lexical::{Context, context_ranges, on_fresh_thread, reading};
@@ -83,6 +87,7 @@ impl Site {
 enum Corrected {
     Rust,
     Script,
+    Markup,
 }
 
 fn corrected(path: &str) -> Option<Corrected> {
@@ -90,11 +95,11 @@ fn corrected(path: &str) -> Option<Corrected> {
     if extension.eq_ignore_ascii_case("rs") {
         return Some(Corrected::Rust);
     }
-    matches!(
-        Language::from_extension(extension),
-        Some(Language::JavaScript | Language::TypeScript)
-    )
-    .then_some(Corrected::Script)
+    match Language::from_extension(extension)? {
+        Language::JavaScript | Language::TypeScript => Some(Corrected::Script),
+        Language::Html => Some(Corrected::Markup),
+        _ => None,
+    }
 }
 
 /// What every byte of one file is.
@@ -118,6 +123,7 @@ impl Classifier {
                     unlexed_from,
                 }
             }
+            Some(Corrected::Markup) => Self::markup(path, source),
             None => Self {
                 ranges: context_ranges(path, source),
                 maybe: Vec::new(),
@@ -143,6 +149,31 @@ impl Classifier {
             ranges,
             maybe,
             unlexed_from: None,
+        }
+    }
+
+    /// An HTML, Vue or Svelte file, read as markup. A script literal the tokenizer misread
+    /// cannot be lexed again from the middle of a script block the way [`relexed`] does for a
+    /// script file, so the file is unproven from there on.
+    fn markup(path: &str, source: &str) -> Self {
+        let read = reading(path, source);
+        let stray = read
+            .ranges
+            .iter()
+            .find(|&&(start, end, context)| {
+                context == Context::StringText
+                    && !read.is_markup(start, end)
+                    && misread(source, start, end)
+            })
+            .map(|range| range.0);
+        let unlexed_from = match (read.unread_from, stray) {
+            (Some(unread), Some(stray)) => Some(unread.min(stray)),
+            (unread, stray) => unread.or(stray),
+        };
+        Self {
+            ranges: read.ranges,
+            maybe: Vec::new(),
+            unlexed_from,
         }
     }
 

@@ -3,7 +3,10 @@
 //! Two stages on purpose. The first returns every code occurrence with a stable id and changes
 //! nothing. Comments and strings are included only when `include_trivia` is set, so a replace
 //! does not quietly edit a literal or a comment; code inside an interpolation (`${x}`,
-//! `f"{x}"`, a Rust format capture in a format string) is code and is always included.
+//! `f"{x}"`, a Rust format capture in a format string) is code and is always included. In an
+//! HTML, Vue or Svelte file the rendered text is text too: element text and plain attribute
+//! values are skipped like strings, and only `<script>` blocks and template expressions
+//! (`{{ x }}`, Svelte `{x}`, `:prop="x"`, `@click="f()"`, `on:click={f}`) are code.
 //! The second stage takes the ids the caller chose, or an exact count of everything, and only
 //! then produces a plan.
 //!
@@ -840,6 +843,9 @@ fn count_mismatch(expected: u64, found: &Found) -> Value {
         "total": found.total,
     })
 }
+
+#[cfg(test)]
+mod scenarios;
 
 #[cfg(test)]
 mod tests {
