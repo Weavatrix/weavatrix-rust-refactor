@@ -654,6 +654,10 @@ export function keep() { return other(); }\n\
     assert!(!service.contains("\"/only\""), "{service}");
     assert!(service.contains("other"), "{service}");
     assert!(!service.contains("{ only"), "{service}");
+    assert!(
+        service.contains("import { other } from"),
+        "the import kept a stray blank: {service}"
+    );
     assert!(service.contains("function keep("), "{service}");
     let library = fs::read_to_string(root.join("src/lib.js")).expect("library");
     assert!(!library.contains("function only("), "{library}");

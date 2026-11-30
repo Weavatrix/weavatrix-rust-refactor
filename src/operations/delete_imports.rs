@@ -252,7 +252,14 @@ fn comma_around(source: &str, limit: (usize, usize), start: usize, end: usize) -
         .get(end + spaces..ceil)
         .is_some_and(|tail| tail.starts_with(','))
     {
-        return (start, end + spaces + 1);
+        let after = end + spaces + 1;
+        let gap = source.get(after..ceil).map_or(0, |tail| {
+            tail.chars()
+                .take_while(|character| *character == ' ' || *character == '\t')
+                .map(char::len_utf8)
+                .sum::<usize>()
+        });
+        return (start, after + gap);
     }
     let Some(before) = source.get(floor..start) else {
         return (start, end);

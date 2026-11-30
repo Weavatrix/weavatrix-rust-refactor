@@ -1,6 +1,6 @@
 [package]
 name = "weavatrix-rust-refactor"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 rust-version = "1.89"
 description = "Evidence-backed refactor operations for Weavatrix: plan production, transactional application, and rollback"
@@ -23,7 +23,7 @@ syn = { version = "3", features = ["full"] }
 # Pinned to the version weavatrix-rust resolves, so both see one graph type rather than two
 # structurally identical ones that will not convert.
 weavatrix-graph = "0.6.3"
-weavatrix-rust = { version = "=2.17.17", features = ["full"] }
+weavatrix-rust = { version = "=2.17.18", features = ["full"] }
 weavatrix-parse = "0.3.5"
 weavatrix-refactor-plan = "0.1.1"
 weavatrix-worktree = "0.2.1"

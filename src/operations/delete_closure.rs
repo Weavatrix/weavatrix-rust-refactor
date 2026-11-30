@@ -970,7 +970,7 @@ fn concrete_spans(state: &RepositoryState, spans: &[SourceSpan]) -> Result<Vec<S
                 "reason": format!("{} could not be read, so no deletion was planned", span.file),
             }));
         };
-        let widened = if span.start == span.end {
+        let widened = if span.start == span.end || names_one_token(span, &text) {
             let Some(line) = line_span(span, &text) else {
                 return Err(super::stale_graph(&span.file));
             };
@@ -993,7 +993,7 @@ fn cover_closers(span: &SourceSpan, text: &str) -> SourceSpan {
     };
     let mut debt = brace_debt(&before);
     if debt <= 0 {
-        return span.clone();
+        return through_line_end(span, text);
     }
     let mut line_no = span.end.line;
     let mut column = span.end.column;
@@ -1028,6 +1028,57 @@ fn cover_closers(span: &SourceSpan, text: &str) -> SourceSpan {
         span.start,
         SourcePosition::new(line_no, column),
     )
+}
+
+/// A span that covers exactly one name: a route callee or a handler named at a call site.
+///
+/// Such an anchor stands for the statement it sits on. Weavatrix 2.17.17 wrote a JavaScript
+/// name as a point (its end column was the column of its first character); 2.17.18 ends it
+/// after its last character, the convention the other adapters already used.
+fn names_one_token(span: &SourceSpan, text: &str) -> bool {
+    span.start.line == span.end.line
+        && slice_between(
+            text,
+            (span.start.line, span.start.column),
+            (span.end.line, span.end.column),
+        )
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|character| character.is_alphanumeric() || matches!(character, '_' | '$'))
+        })
+}
+
+/// A balanced span that ends inside a line takes the rest of that line when only `;`, blanks
+/// or a trailing comment follow it, so its closer line goes whole and leaves no empty line.
+fn through_line_end(span: &SourceSpan, text: &str) -> SourceSpan {
+    if span.end.column <= 1 {
+        return span.clone();
+    }
+    let Some(line) = nth_line(text, span.end.line) else {
+        return span.clone();
+    };
+    let Some(rest) = byte_tail(line, span.end.column) else {
+        return span.clone();
+    };
+    if !closer_body(rest)
+        .chars()
+        .all(|character| character.is_whitespace() || character == ';')
+    {
+        return span.clone();
+    }
+    let end = if nth_line(text, span.end.line.saturating_add(1)).is_some() {
+        SourcePosition::new(span.end.line.saturating_add(1), 1)
+    } else {
+        SourcePosition::new(
+            span.end.line,
+            u32::try_from(line.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1),
+        )
+    };
+    SourceSpan::new(span.file.clone(), span.start, end)
 }
 
 fn brace_debt(text: &str) -> i32 {
