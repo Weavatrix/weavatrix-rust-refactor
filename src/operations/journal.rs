@@ -82,10 +82,24 @@ fn ledger_dir(root: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| control_dir(root).join(LEDGER_DIR).join(id))
 }
 
+/// Writes `bytes` to `path` and flushes them to the disk before returning, so a later rename
+/// that names them cannot reach the disk first.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 /// Writes the content ledger of one retained apply under `.weavatrix/refactor-ledger/<id>`:
-/// each blob (a path's bytes before the apply) first, then the manifest, written to a temporary
-/// name and renamed, so a ledger with a manifest is always complete. A stale ledger for the same
-/// id is replaced.
+/// each blob (a path's bytes before the apply) first, flushed to the disk, then the manifest,
+/// written to a temporary name, flushed and renamed, so a ledger with a manifest has its blobs.
+/// A rollback still verifies every blob against the hash and length the manifest records before
+/// it restores one. A stale ledger for the same id is replaced.
 ///
 /// # Errors
 ///
@@ -106,11 +120,11 @@ pub(super) fn store_ledger(
         if !valid_blob(name) {
             return Err(format!("{name} is not a ledger blob name"));
         }
-        std::fs::write(dir.join(name), bytes).map_err(|error| error.to_string())?;
+        write_synced(&dir.join(name), bytes).map_err(|error| error.to_string())?;
     }
     let text = blazingly_json::to_string(manifest).map_err(|error| error.to_string())?;
     let temporary = dir.join("ledger.json.tmp");
-    std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+    write_synced(&temporary, text.as_bytes()).map_err(|error| error.to_string())?;
     std::fs::rename(&temporary, dir.join(LEDGER_MANIFEST)).map_err(|error| error.to_string())
 }
 

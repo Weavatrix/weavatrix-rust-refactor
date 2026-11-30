@@ -147,13 +147,14 @@ pub(super) fn record(
             let bytes = held
                 .and_then(|held| held.bytes)
                 .filter(|bytes| Sha256Hash::compute(bytes).to_string() == sha);
+            let length = bytes.as_ref().map(Vec::len);
             let blob = bytes.map(|bytes| {
                 let name = format!("{}.before", blobs.len());
                 blobs.push((name.clone(), bytes));
                 name
             });
             complete &= blob.is_some();
-            json!({"sha256": sha, "blob": blob, "executable": executable})
+            json!({"sha256": sha, "bytes": length, "blob": blob, "executable": executable})
         });
         paths.push(json!({
             "path": path,
@@ -183,8 +184,20 @@ pub(super) fn record(
 /// A path's state before the apply, as the ledger keeps it.
 struct Before {
     sha256: String,
+    /// The length of the before bytes, when the ledger recorded it.
+    bytes: Option<u64>,
     blob: Option<String>,
     executable: bool,
+}
+
+impl Before {
+    /// Whether `bytes` are exactly what the path held before the apply: the recorded sha256,
+    /// and the recorded length when there is one.
+    fn matches(&self, bytes: &[u8]) -> bool {
+        self.bytes
+            .is_none_or(|length| u64::try_from(bytes.len()).is_ok_and(|len| len == length))
+            && Sha256Hash::compute(bytes).to_string() == self.sha256
+    }
 }
 
 /// One path of a ledger.
@@ -243,6 +256,7 @@ pub(super) fn read(root: &Path, undo_id: &str) -> Option<Ledger> {
                     .and_then(|before| {
                         Some(Before {
                             sha256: text(before, "sha256")?,
+                            bytes: before.get("bytes").and_then(Value::as_u64),
                             blob: text(before, "blob"),
                             executable: before
                                 .get("executable")
@@ -480,21 +494,87 @@ fn edit_back(current: &str, original: &str) -> Result<Vec<TextEdit>, String> {
     )])
 }
 
-/// The bytes a path held before the apply, as UTF-8 text.
-fn original(root: &Path, ledger: &Ledger, entry: &Entry) -> Result<String, String> {
-    let blob = entry
-        .before
-        .as_ref()
-        .and_then(|before| before.blob.as_deref())
-        .ok_or_else(|| format!("the ledger kept no copy of {} before the apply", entry.path))?;
-    let bytes = super::journal::ledger_blob(root, &ledger.undo_id, blob)
-        .ok_or_else(|| format!("the ledger's copy of {} is missing", entry.path))?;
-    String::from_utf8(bytes)
-        .map_err(|_| format!("the ledger's copy of {} is not UTF-8", entry.path))
+/// Why an apply cannot be restored by content, and the path that stops it.
+pub(super) struct Unrestorable {
+    pub(super) reason: String,
+    pub(super) path: Option<String>,
 }
 
-fn now(root: &Path, path: &str) -> Result<String, String> {
-    std::fs::read_to_string(root.join(path)).map_err(|error| format!("{path}: {error}"))
+impl Unrestorable {
+    fn at(path: &str, reason: String) -> Self {
+        Self {
+            reason,
+            path: Some(path.to_owned()),
+        }
+    }
+}
+
+/// weavatrix-worktree's own retained backup of a path of apply `undo` whose bytes are exactly
+/// `before`, read (never written) from `.weavatrix/worktree`. Its backups are named
+/// `.weavatrix-<undo id>-<index>.backup`; the one that hashes to the before state is the copy.
+fn worktree_backup(root: &Path, undo: &str, before: &Before) -> Option<Vec<u8>> {
+    let prefix = format!(".weavatrix-{undo}-");
+    std::fs::read_dir(root.join(".weavatrix").join("worktree"))
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".backup"))
+        })
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| std::fs::read(entry.path()).ok())
+        .find(|bytes| before.matches(bytes))
+}
+
+/// The bytes a path held before the apply, as UTF-8 text.
+///
+/// The ledger's copy is restored only when it hashes (and measures) exactly to the state the
+/// ledger recorded at apply time; a blob lost or damaged since — written without reaching the
+/// disk before a power loss, or altered — is never restored. weavatrix-worktree's own retained
+/// backup of the same bytes stands in when it verifies; otherwise the path is named and nothing
+/// is restored.
+fn original(root: &Path, ledger: &Ledger, entry: &Entry) -> Result<String, Unrestorable> {
+    let path = entry.path.as_str();
+    let before = entry.before.as_ref().ok_or_else(|| {
+        Unrestorable::at(
+            path,
+            format!("the ledger records no state of {path} before the apply"),
+        )
+    })?;
+    let bytes = before
+        .blob
+        .as_deref()
+        .and_then(|blob| super::journal::ledger_blob(root, &ledger.undo_id, blob))
+        .filter(|bytes| before.matches(bytes))
+        .or_else(|| worktree_backup(root, &ledger.undo_id, before))
+        .ok_or_else(|| {
+            Unrestorable::at(
+                path,
+                format!(
+                    "the content ledger's copy of {path} is missing or damaged — it does not hash \
+                     to {}, the content {path} held before the apply — and weavatrix-worktree \
+                     keeps no copy that does",
+                    before.sha256
+                ),
+            )
+        })?;
+    String::from_utf8(bytes).map_err(|_| {
+        Unrestorable::at(
+            path,
+            format!("the content {path} held before the apply is not UTF-8 text"),
+        )
+    })
+}
+
+fn now(root: &Path, path: &str) -> Result<String, Unrestorable> {
+    std::fs::read_to_string(root.join(path))
+        .map_err(|error| Unrestorable::at(path, format!("{path}: {error}")))
+}
+
+fn edit_back_at(path: &str, current: &str, original: &str) -> Result<Vec<TextEdit>, Unrestorable> {
+    edit_back(current, original).map_err(|reason| Unrestorable::at(path, reason))
 }
 
 /// The one transaction that restores every path's state before the apply from its state after:
@@ -505,8 +585,9 @@ fn now(root: &Path, path: &str) -> Result<String, String> {
 ///
 /// # Errors
 ///
-/// Why the plan cannot be built: a copy the ledger lacks, a file that cannot be read.
-pub(super) fn restore_plan(root: &Path, ledger: &Ledger) -> Result<WorktreePlan, String> {
+/// Why the plan cannot be built, naming the path: a copy the ledger lacks or that no longer
+/// verifies, a file that cannot be read.
+pub(super) fn restore_plan(root: &Path, ledger: &Ledger) -> Result<WorktreePlan, Unrestorable> {
     let by_path = ledger
         .entries
         .iter()
@@ -531,7 +612,7 @@ pub(super) fn restore_plan(root: &Path, ledger: &Ledger) -> Result<WorktreePlan,
         if handled.contains(from) || handled.contains(to) {
             continue;
         }
-        let edits = edit_back(&now(root, to)?, &original(root, ledger, source)?)?;
+        let edits = edit_back_at(to, &now(root, to)?, &original(root, ledger, source)?)?;
         operations.push(WorktreeOperation::Rename(
             RenameFile::new(to.clone(), from.clone(), after.clone()).with_edits(edits),
         ));
@@ -545,7 +626,11 @@ pub(super) fn restore_plan(root: &Path, ledger: &Ledger) -> Result<WorktreePlan,
     {
         match (&entry.before, &entry.after) {
             (Some(_), Some(after)) => {
-                let edits = edit_back(&now(root, &entry.path)?, &original(root, ledger, entry)?)?;
+                let edits = edit_back_at(
+                    &entry.path,
+                    &now(root, &entry.path)?,
+                    &original(root, ledger, entry)?,
+                )?;
                 if !edits.is_empty() {
                     operations.push(WorktreeOperation::Modify(FileEdit::new(
                         entry.path.clone(),
@@ -566,7 +651,10 @@ pub(super) fn restore_plan(root: &Path, ledger: &Ledger) -> Result<WorktreePlan,
         }
     }
     if !ledger.complete && operations.is_empty() {
-        return Err("the ledger is incomplete".to_owned());
+        return Err(Unrestorable {
+            reason: "the ledger is incomplete".to_owned(),
+            path: None,
+        });
     }
     Ok(WorktreePlan::new(
         format!("rollback_last_apply ({})", ledger.operation),

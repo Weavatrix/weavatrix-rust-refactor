@@ -211,14 +211,7 @@ fn by_content(root: &Path, tree: &Worktree, receipt: &UndoReceipt, error: &Workt
     }
     let plan = match super::apply_ledger::restore_plan(root, &ledger) {
         Ok(plan) => plan,
-        Err(reason) => {
-            return drift_refusal(
-                undo,
-                error,
-                Vec::new(),
-                &format!("every path holds what the apply left, but {reason}"),
-            );
-        }
+        Err(unrestorable) => return unrestorable_refusal(undo, error, &unrestorable),
     };
     let restored = if plan.operations.is_empty() {
         Ok(None)
@@ -356,6 +349,39 @@ fn already_undone(
         );
     }
     answer
+}
+
+/// `ROLLBACK_INCOMPLETE` for an apply every path of which holds what it left, but whose before
+/// state cannot be restored by content — a ledger copy lost or damaged since the apply. Nothing
+/// is restored: writing bytes that do not verify would be a wrong restore reported as a rollback.
+fn unrestorable_refusal(
+    undo: &str,
+    conflict: &WorktreeError,
+    unrestorable: &super::apply_ledger::Unrestorable,
+) -> Value {
+    let files = unrestorable.path.iter().cloned().collect::<Vec<_>>();
+    let named = unrestorable
+        .path
+        .clone()
+        .unwrap_or_else(|| "each path".to_owned());
+    json!({
+        "status": "ROLLBACK_INCOMPLETE",
+        "undoId": undo,
+        "reason": format!(
+            "apply {undo} cannot be rolled back exactly ({}), and not by content either: {}. \
+             Nothing was restored.",
+            conflict.message(),
+            unrestorable.reason
+        ),
+        "files": files,
+        "detail": conflict.to_string(),
+        "manualStep": format!(
+            "give {named}, and every other path apply {undo} changed, its content from before \
+             the apply (from version control), then call rollback_last_apply again: an apply \
+             whose paths all hold their content from before it is recognised as undone, its \
+             undo is dropped, and the next rollback reaches the apply before it."
+        ),
+    })
 }
 
 /// `ROLLBACK_INCOMPLETE` naming every path that diverged from what the apply left, and how.
