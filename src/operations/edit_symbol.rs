@@ -57,6 +57,7 @@
 mod heredoc;
 mod indent;
 mod trivia;
+mod value;
 
 use super::edits::{position, with_line_endings_of};
 use super::name_net::{Explained, NameNet, OpenPoints, bare_name, doc_test_reference, is_doc_test};
@@ -1544,7 +1545,9 @@ fn signature_net(
 ) -> Option<Affected> {
     let (before, after) = compared(anchor, rewritten, target)?;
     let language = language_of(&anchor.file);
-    if normalized(language, before) == normalized(language, after) {
+    if normalized(language, before) == normalized(language, after)
+        || value::only_literals_change(language, anchor.kind, before, after)
+    {
         return None;
     }
     // The attached doc comments the edit keeps still hold their doc tests, which still call the
