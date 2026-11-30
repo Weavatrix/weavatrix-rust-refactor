@@ -1684,11 +1684,16 @@ fn declared_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<Stri
         })
     };
     let rust = language == Some(Language::Rust);
-    // The parser reports the `unsafe` of `const unsafe fn` as a declaration of its own.
+    // The parser reports the `unsafe` of `const unsafe fn` as a declaration of its own, and the
+    // `'static str` of a reference type as a `static` named `str`.
     let declared = facts
         .declarations
         .iter()
-        .filter(|declaration| !(rust && RUST_KEYWORDS.contains(&declaration.name.as_str())))
+        .filter(|declaration| {
+            !(rust
+                && (RUST_KEYWORDS.contains(&declaration.name.as_str())
+                    || static_lifetime(rewritten, declaration.span.start)))
+        })
         .collect::<Vec<_>>();
     let written = written_span(target);
     let inserted = |declaration: &Declaration| written.contains(&declaration.span.start);
@@ -1708,6 +1713,17 @@ fn declared_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<Stri
         }
     }
     names
+}
+
+/// Whether a Rust declaration the parser reports at `start` is the `static` of a `'static`
+/// lifetime: `&'static str` declares nothing.
+fn static_lifetime(source: &str, start: usize) -> bool {
+    source
+        .get(..start)
+        .is_some_and(|before| before.ends_with('\''))
+        && source
+            .get(start..)
+            .is_some_and(|rest| rest.starts_with("static"))
 }
 
 /// The `{ ... }` blocks of a braced file, as the byte offsets of their braces.
