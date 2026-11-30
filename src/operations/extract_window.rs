@@ -35,9 +35,11 @@
 //!
 //! A window kept for want of proof is marked `unproven`, and a call scoped to a function whose
 //! window stays with one of those answers `UNPROVEN`. The plan is `COMPLETE` when `syn` parses
-//! every edited file and no extracted window calls a method from a module other than the
-//! helper's; whether an import there names a trait is read from its name, so such a plan is
-//! `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`.
+//! every edited file and every window that calls a method from a module other than the helper's
+//! was compared through exactly the traits each module brings into scope. Whether an import
+//! names a trait is read from its name, so when one of those modules imports a `lower_case` or
+//! `UPPER_CASE` name from outside the standard library, taken for no trait by its case alone,
+//! the plan is `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`.
 
 use super::edits::{self, ByteEdit};
 use super::helper_qualifiers::{self, Enclosing, Qualifiers};
@@ -254,8 +256,8 @@ struct Window {
     helper: String,
     edits: BTreeMap<String, Vec<ByteEdit>>,
     sites: usize,
-    /// The window calls a method and a copy sits in another module than the helper: the traits
-    /// in scope there were matched with the helper's by name.
+    /// The window calls a method, a copy sits in another module than the helper, and one of
+    /// the modules imports a name that was taken for no trait by its case alone.
     traits_by_name: bool,
 }
 
@@ -336,8 +338,8 @@ pub(super) fn extract_window(state: &RepositoryState, arguments: &Value) -> Valu
 /// The plan's completeness. Every extracted window already stands on its evidence: a written
 /// type for every binding that crosses, a pass mode its uses prove, every name meaning the same
 /// item where the helper goes. Open points: an edited file `syn` does not parse, and a window
-/// that calls a method from another module than the helper's, where the traits in scope were
-/// matched by name. A window kept for want of proof is not one: it is not edited.
+/// that calls a method from another module than the helper's, where an import was taken for no
+/// trait by its name alone. A window kept for want of proof is not one: it is not edited.
 fn completeness(state: &RepositoryState, windows: &[Window]) -> OpenPoints {
     let mut completeness = OpenPoints::new();
     for (file, file_edits) in merged(windows) {
@@ -803,7 +805,7 @@ fn prepare(
     if let Some(reason) = early_drop {
         return Err(reason);
     }
-    build_window(
+    let mut window = build_window(
         state,
         funs,
         text,
@@ -811,7 +813,16 @@ fn prepare(
         &facts[0],
         (&helper_file, prefix.as_deref(), qualifiers),
         taken,
-    )
+    )?;
+    // The traits of the modules were compared exactly unless one imports a name that was taken
+    // for no trait by its case alone.
+    window.traits_by_name &= ordered.iter().any(|site| {
+        modules
+            .get(&funs[site.fun].file)
+            .and_then(Option::as_ref)
+            .is_none_or(|module| module.scope.reads_traits_by_name())
+    });
+    Ok(window)
 }
 
 fn dedup(sites: &[Site]) -> Vec<Site> {

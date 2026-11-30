@@ -586,9 +586,28 @@ fn extract_duplicate_a_family_without_method_calls_is_complete() {
     complete_and_compiles(&root, "extract_duplicate", &json!({}));
 }
 
+/// Neither module imports anything: the traits a method call may resolve through are the
+/// prelude's in both, compared exactly, not by name.
+#[test]
+fn extract_duplicate_a_method_call_where_no_import_is_read_by_name_is_complete() {
+    let root = extract_repository("extract-no-imports", &extract_files("x.min(10)", "", ""));
+    complete_and_compiles(&root, "extract_duplicate", &json!({}));
+    let standard = "use std::fmt;\nuse std::collections::HashMap;\n\n";
+    let root = extract_repository(
+        "extract-std-imports",
+        &extract_files("x.min(10)", standard, standard),
+    );
+    let answer = call(&root, "extract_duplicate", &json!({}));
+    assert_complete(&answer);
+}
+
+/// `use crate::beta::beta_run;` is taken for no trait because its name is `lower_case`.
 #[test]
 fn extract_duplicate_a_method_call_matched_through_trait_imports_by_name_is_partial() {
-    let root = extract_repository("extract-partial", &extract_files("x.min(10)", "", ""));
+    let root = extract_repository(
+        "extract-partial",
+        &extract_files("x.min(10)", "use crate::beta::beta_run;\n\n", ""),
+    );
     let answer = call(&root, "extract_duplicate", &json!({}));
     assert_eq!(status(&answer), "PLANNED", "{answer:?}");
     assert_eq!(completeness(&answer), "PARTIAL", "{answer:?}");
@@ -659,9 +678,29 @@ fn extract_window_a_typed_window_without_method_calls_is_complete() {
     complete_and_compiles(&root, "extract_window", &json!({}));
 }
 
+/// Neither module imports anything, so their traits are compared exactly.
+#[test]
+fn extract_window_a_method_call_shared_across_modules_without_imports_is_complete() {
+    let first = window_function("first", "x.pow(2)", "1");
+    let second = window_function("second", "x.pow(2)", "2");
+    let root = repository(
+        "window-no-imports",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", &first),
+            ("src/b.rs", &second),
+        ],
+    );
+    complete_and_compiles(&root, "extract_window", &json!({}));
+}
+
+/// `use crate::b::second;` in `a` is taken for no trait because its name is `lower_case`.
 #[test]
 fn extract_window_a_method_call_shared_across_modules_is_partial() {
-    let first = window_function("first", "x.pow(2)", "1");
+    let first = format!(
+        "use crate::b::second;\n\n{}",
+        window_function("first", "x.pow(2)", "1")
+    );
     let second = window_function("second", "x.pow(2)", "2");
     let root = repository(
         "window-partial",

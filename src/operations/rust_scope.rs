@@ -651,6 +651,8 @@ pub(super) struct Scope {
     types: BTreeSet<String>,
     /// Edition 2021 or later, where a trait never stands as a bare type.
     modern: bool,
+    /// An import was taken for no trait from its name alone ([`Scope::reads_traits_by_name`]).
+    judged_by_name: bool,
 }
 
 impl Scope {
@@ -680,6 +682,8 @@ impl Scope {
                 scope
                     .traits
                     .insert(format!("use {target}"), leaf.alias.clone());
+            } else {
+                scope.judged_by_name |= guessed_no_trait(leaf, &target);
             }
             match &leaf.alias {
                 _ if leaf.glob => {
@@ -705,6 +709,15 @@ impl Scope {
     pub(super) const fn in_edition(mut self, modern: bool) -> Self {
         self.modern = modern;
         self
+    }
+
+    /// Whether an import here was taken for no trait from its name alone: a `lower_case` or
+    /// `UPPER_CASE` name from outside the standard library is a module, a function or a
+    /// constant by convention only. When neither of two modules has one, comparing what they
+    /// bring into scope compares the traits exactly: each holds every import that may name one,
+    /// every glob, every trait it declares, and every item-level macro.
+    pub(super) const fn reads_traits_by_name(&self) -> bool {
+        self.judged_by_name
     }
 
     /// What may bring a trait into scope here: an import its module uses as a bare type, in
@@ -767,6 +780,7 @@ impl Scope {
                     path: vec![item.ident.to_string()],
                     absolute: true,
                     glob: false,
+                    extern_crate: true,
                 });
                 None
             }
@@ -1067,6 +1081,16 @@ fn may_name_a_trait(leaf: &Leaf, target: &str) -> bool {
     camel && !(standard && STD_TYPES.contains(&name.as_str()))
 }
 
+/// Whether an import [`may_name_a_trait`] turned down was turned down by its name's case alone.
+/// An `extern crate` names a crate, and the standard library has no trait whose name is not
+/// `UpperCamelCase`, nor one among [`STD_TYPES`]: those are known, not guessed.
+fn guessed_no_trait(leaf: &Leaf, target: &str) -> bool {
+    let standard = ["::std::", "::core::", "::alloc::"]
+        .iter()
+        .any(|root| target.starts_with(root));
+    !leaf.extern_crate && !standard
+}
+
 fn quote_tokens(item: &syn::ForeignItem) -> String {
     match item {
         syn::ForeignItem::Macro(item) => item.mac.tokens.to_string(),
@@ -1090,6 +1114,8 @@ struct Leaf {
     path: Vec<String>,
     absolute: bool,
     glob: bool,
+    /// From `extern crate`, which names a crate.
+    extern_crate: bool,
 }
 
 fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, absolute: bool, out: &mut Vec<Leaf>) {
@@ -1112,6 +1138,7 @@ fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, absolute: bool, out
                 path,
                 absolute,
                 glob: false,
+                extern_crate: false,
             });
         }
         syn::UseTree::Rename(rename) => {
@@ -1125,6 +1152,7 @@ fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, absolute: bool, out
                 path,
                 absolute,
                 glob: false,
+                extern_crate: false,
             });
         }
         syn::UseTree::Glob(_) => out.push(Leaf {
@@ -1132,6 +1160,7 @@ fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, absolute: bool, out
             path: prefix.clone(),
             absolute,
             glob: true,
+            extern_crate: false,
         }),
         syn::UseTree::Group(group) => {
             for item in &group.items {
@@ -1449,6 +1478,24 @@ mod tests {
     fn scope(path: &str, source: &str) -> Scope {
         let parsed = syn::parse_file(source).expect("fixture parses");
         Scope::of(path.split("::").map(str::to_owned).collect(), &parsed.items)
+    }
+
+    #[test]
+    fn only_an_import_turned_down_by_its_case_reads_traits_by_name() {
+        let by_name = |source: &str| scope("crate::a", source).reads_traits_by_name();
+        assert!(!by_name("fn f() {}\n"));
+        assert!(!by_name(
+            "use std::fmt;\nuse core::mem::swap;\nuse std::f64::consts::PI;\nuse std::collections::{HashMap, BTreeSet};\n"
+        ));
+        assert!(!by_name(
+            "use crate::shapes::Shape;\nuse crate::prelude::*;\nuse crate::ext::Ext as _;\n"
+        ));
+        assert!(!by_name(
+            "extern crate alloc;\nextern crate core as kernel;\n"
+        ));
+        assert!(by_name("use crate::util::helper;\n"));
+        assert!(by_name("use super::LIMIT;\n"));
+        assert!(by_name("use serde::de::{self, Visitor};\n"));
     }
 
     #[test]

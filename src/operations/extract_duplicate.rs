@@ -26,11 +26,13 @@
 //! behaviour is marked `unproven`, and a call scoped to a function whose copies all stay with one
 //! of those answers `UNPROVEN`.
 //!
-//! The plan is `COMPLETE` when `syn` parses every edited file and no replaced body calls a
-//! method. A body that does is resolved through the traits each module imports, and whether an
+//! The plan is `COMPLETE` when `syn` parses every edited file and every replaced body that calls
+//! a method was compared through exactly the traits each module brings into scope. Whether an
 //! import names a trait is read from its name (`UpperCamelCase` may, a well-known standard type
-//! does not), so such a plan is `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`. The plan is
-//! not written here.
+//! or a `lower_case` standard path does not): when one of the modules imports a `lower_case` or
+//! `UPPER_CASE` name from outside the standard library, which is taken for no trait by its case
+//! alone, the plan is `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`. Modules that import
+//! nothing that way are compared exactly. The plan is not written here.
 
 use super::edits::{self, ByteEdit};
 use super::name_net::{OpenPoints, binding};
@@ -102,7 +104,8 @@ struct Family {
     /// Each replaced copy and the path its import names.
     removed: Vec<(usize, String)>,
     edits: BTreeMap<String, Vec<ByteEdit>>,
-    /// The body calls a method, which the traits in scope resolve: they were matched by name.
+    /// The body calls a method, which the traits in scope resolve, and one of the modules has an
+    /// import that was taken for no trait by its name alone.
     methods: bool,
 }
 
@@ -174,8 +177,8 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
 /// The plan's completeness. Every replacement already stands on its evidence: the same crate and
 /// `cfg`, the kept copy reachable, every free name meaning the same item in both modules, and
 /// every way the old copy was reached still resolving through the import. Open points: an edited
-/// file `syn` does not parse, and a body that calls a method, which the traits in scope resolve
-/// and which were matched by name.
+/// file `syn` does not parse, and a body that calls a method where one of the modules has an
+/// import taken for no trait by its name alone.
 fn completeness(state: &RepositoryState, families: &[Family]) -> OpenPoints {
     let mut completeness = OpenPoints::new();
     for (file, file_edits) in by_file(families) {
@@ -556,11 +559,13 @@ fn plan_partition(
     let path = format!("{}::{}", keeper_site.place.path_text(), twins[keeper].label);
     let mut edits = BTreeMap::<String, Vec<ByteEdit>>::new();
     let mut removed = Vec::new();
+    let mut by_name = keeper_site.scope.reads_traits_by_name();
     for (position, verdict) in verdicts {
         let (index, site) = &partition[position];
         let twin = &twins[*index];
         match verdict {
             Ok(()) => {
+                by_name |= site.scope.reads_traits_by_name();
                 edits
                     .entry(twin.file.clone())
                     .or_default()
@@ -593,7 +598,7 @@ fn plan_partition(
         keeper,
         removed,
         edits,
-        methods: words.methods,
+        methods: words.methods && by_name,
     })
 }
 
