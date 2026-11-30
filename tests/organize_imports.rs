@@ -155,7 +155,7 @@ fn a_default_import_is_reported_and_never_removed() {
     );
     let answer = organize(&root, "src/a.jsx");
     let uncertain = answer
-        .get("uncertain")
+        .get("held")
         .and_then(Value::as_array)
         .map(|entries| {
             entries
@@ -318,10 +318,7 @@ fn a_rust_trait_import_stays_and_is_not_a_plan() {
     let answer = organize(&root, "src/main.rs");
     assert_eq!(status(&answer), "NO_UNUSED_IMPORTS", "{answer:?}");
     assert!(answer.get("plan").is_none(), "{answer:?}");
-    let uncertain = answer
-        .get("uncertain")
-        .and_then(Value::as_array)
-        .expect("uncertain");
+    let uncertain = answer.get("held").and_then(Value::as_array).expect("held");
     assert!(
         uncertain
             .iter()
@@ -471,9 +468,9 @@ fn names(answer: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn uncertain_reason(answer: &Value, binding: &str) -> Option<String> {
+fn held_reason(answer: &Value, binding: &str) -> Option<String> {
     answer
-        .get("uncertain")
+        .get("held")
         .and_then(Value::as_array)?
         .iter()
         .find(|entry| entry.get("binding").and_then(Value::as_str) == Some(binding))
@@ -626,7 +623,7 @@ fn gap_a_private_import_a_child_module_reaches_through_super_is_not_removed() {
         !names(&answer, "removed").contains(&"gamma".to_owned()),
         "kid.rs uses gamma through `use super::*`: {answer:?}"
     );
-    let reason = uncertain_reason(&answer, "gamma").expect("gamma is reported as uncertain");
+    let reason = held_reason(&answer, "gamma").expect("gamma is reported as uncertain");
     assert!(reason.contains("child module"), "{reason}");
 }
 
@@ -795,7 +792,7 @@ fn gap_a_snake_case_binding_beside_a_camel_case_one_is_still_judged() {
         "{planned:?}"
     );
     assert!(
-        uncertain_reason(&planned, "PositionError").is_some(),
+        held_reason(&planned, "PositionError").is_some(),
         "{planned:?}"
     );
     let after = apply(&root, "src/oi_h.rs");
@@ -845,7 +842,7 @@ fn gap_reasons_are_accurate_and_used_camel_case_imports_are_not_reported() {
         "{planned:?}"
     );
     assert!(
-        names(&planned, "uncertain").is_empty(),
+        names(&planned, "held").is_empty(),
         "a used import is not uncertain: {planned:?}"
     );
     let after = apply(&root, "src/oi_r.rs");
@@ -1049,7 +1046,7 @@ fn a_test_module_import_a_file_macro_can_need_stays_uncertain() {
     );
     let answer = organize(&root, "src/oi_mc.rs");
     assert!(answer.get("plan").is_none(), "{answer:?}");
-    let reason = uncertain_reason(&answer, "helper").expect("helper is uncertain");
+    let reason = held_reason(&answer, "helper").expect("helper is uncertain");
     assert!(reason.contains("macro_rules"), "{reason}");
 }
 
@@ -1071,7 +1068,7 @@ fn a_child_module_placed_with_a_path_attribute_is_read() {
     );
     let answer = organize(&root, "src/oi_q.rs");
     assert!(answer.get("plan").is_none(), "{answer:?}");
-    assert!(uncertain_reason(&answer, "gamma").is_some(), "{answer:?}");
+    assert!(held_reason(&answer, "gamma").is_some(), "{answer:?}");
 }
 
 #[test]
@@ -1111,7 +1108,7 @@ fn python_continuations_relative_imports_and_other_modules_are_read() {
     );
     // `from . import sibling` can import a submodule, which runs it: it is held, not removed.
     let planned = organize(&root, "pkg/cont.py");
-    let reason = uncertain_reason(&planned, "sibling").expect("sibling is uncertain");
+    let reason = held_reason(&planned, "sibling").expect("sibling is uncertain");
     assert!(reason.contains("submodule"), "{reason}");
     let after = apply(&root, "pkg/cont.py");
     assert_eq!(
@@ -1120,7 +1117,7 @@ fn python_continuations_relative_imports_and_other_modules_are_read() {
     );
     let answer = organize(&root, "pkg/lib_mod.py");
     assert!(answer.get("plan").is_none(), "{answer:?}");
-    let reason = uncertain_reason(&answer, "sep").expect("sep is uncertain");
+    let reason = held_reason(&answer, "sep").expect("sep is uncertain");
     assert!(reason.contains("another module"), "{reason}");
 }
 
@@ -1190,7 +1187,7 @@ fn java_kotlin_and_cpp_imports_are_judged_by_their_names() {
     let header = organize(&root, "src/c.hpp");
     assert!(header.get("plan").is_none(), "{header:?}");
     assert!(
-        uncertain_reason(&header, "vector").is_some_and(|reason| reason.contains("header")),
+        held_reason(&header, "vector").is_some_and(|reason| reason.contains("header")),
         "{header:?}"
     );
 }

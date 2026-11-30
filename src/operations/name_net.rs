@@ -1314,6 +1314,35 @@ pub(crate) const SYNTAX_CHECK_LEXICAL_ONLY: &str = "SYNTAX_CHECK_LEXICAL_ONLY";
 pub(crate) const SYNTAX_CHECK_NOT_PERFORMED: &str = "SYNTAX_CHECK_NOT_PERFORMED";
 /// The edited file does not pass the syntax gate (it may not have passed it before the edit).
 pub(crate) const SYNTAX_CHECK_FAILED: &str = "SYNTAX_CHECK_FAILED";
+/// Code that calls a method now runs in another module, whose trait imports were matched with
+/// its own by name only.
+pub(crate) const TRAIT_IMPORTS_MATCHED_BY_NAME: &str = "TRAIT_IMPORTS_MATCHED_BY_NAME";
+
+/// The `uncertainReferences` entry of a [`TRAIT_IMPORTS_MATCHED_BY_NAME`] point: code in `file`
+/// (at `line`, when there is one to name) that calls a method and now runs as `runs_as` in
+/// `runs_in`. A method call resolves through the traits in scope; the plan matched the traits
+/// `runs_in` imports with this file's by their names, not by the items they resolve to.
+pub(crate) fn trait_match_reference(
+    file: &str,
+    line: Option<u32>,
+    runs_as: &str,
+    runs_in: &str,
+) -> Value {
+    let mut entry = json!({
+        "file": file,
+        "kind": TRAIT_IMPORTS_MATCHED_BY_NAME,
+        "reason": format!(
+            "the code here calls a method and now runs as `{runs_as}` in {runs_in}, where the \
+             call resolves through the traits {runs_in} imports; they were matched with this \
+             file's by name, not by the items they resolve to, so build to confirm the same \
+             trait method is called"
+        ),
+    });
+    if let (Some(line), Some(object)) = (line, entry.as_object_mut()) {
+        object.insert("line".to_owned(), json!(line));
+    }
+    entry
+}
 
 /// A plan's `OpenPoints`, decided from the evidence its operation gathered.
 ///

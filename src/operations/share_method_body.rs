@@ -35,14 +35,17 @@
 //! The plan is `COMPLETE` when `syn` parses every edited file and no shared body calls a method
 //! from a wrapper in another file than the helper. A body that does is resolved, in the helper,
 //! through the helper file's traits, which were matched with the wrapper's by the names it
-//! imports, so such a plan is `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`.
+//! imports, so such a plan is `PARTIAL`, warns `TRAIT_IMPORTS_MATCHED_BY_NAME`, and lists each
+//! such wrapper under `uncertainReferences` with what to check.
 
 mod lifetimes;
 mod placement;
 mod rust_module;
 
 use super::edits::{self, ByteEdit, with_line_endings_of};
-use super::name_net::{Explained, NameNet, OpenPoints};
+use super::name_net::{
+    Explained, NameNet, OpenPoints, TRAIT_IMPORTS_MATCHED_BY_NAME, trait_match_reference,
+};
 use super::rust_type::render_type;
 use crate::declaration::locate;
 use crate::evidence::read_source;
@@ -223,7 +226,7 @@ pub(super) fn share_method_body(state: &RepositoryState, arguments: &Value) -> V
         .map(|family| helper_row(&copies, family))
         .collect::<Vec<_>>();
     let completeness = completeness(state, &families);
-    json!({
+    let mut answer = json!({
         "status": "PLANNED",
         "completeness": completeness.label(),
         "helpers": helpers,
@@ -231,7 +234,38 @@ pub(super) fn share_method_body(state: &RepositoryState, arguments: &Value) -> V
         "plan": plan,
         "warnings": completeness.warnings(),
         "next": NEXT,
-    })
+    });
+    let matched = trait_matches(&copies, &families);
+    if !matched.is_empty()
+        && let Some(object) = answer.as_object_mut()
+    {
+        object.insert("uncertainReferences".to_owned(), Value::Array(matched));
+    }
+    answer
+}
+
+/// The wrappers whose body calls a method that now runs in a helper in another file: each one's
+/// traits were matched with the helper file's by name ([`TRAIT_IMPORTS_MATCHED_BY_NAME`]).
+fn trait_matches(copies: &[Copy], families: &[Family]) -> Vec<Value> {
+    families
+        .iter()
+        .filter(|family| family.traits_by_name)
+        .flat_map(|family| {
+            family
+                .methods
+                .iter()
+                .map(|index| &copies[*index])
+                .filter(|copy| copy.file != family.helper_file)
+                .map(|copy| {
+                    trait_match_reference(
+                        &copy.file,
+                        Some(copy.line),
+                        &family.helper,
+                        &family.helper_file,
+                    )
+                })
+        })
+        .collect()
 }
 
 /// The plan's completeness. Every helper already stands on its evidence: a body of field reads,
@@ -251,7 +285,7 @@ fn completeness(state: &RepositoryState, families: &[Family]) -> OpenPoints {
     }
     completeness.open_if(
         families.iter().any(|family| family.traits_by_name),
-        "TRAIT_IMPORTS_MATCHED_BY_NAME",
+        TRAIT_IMPORTS_MATCHED_BY_NAME,
     );
     completeness
 }

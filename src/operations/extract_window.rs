@@ -30,10 +30,11 @@
 //! window stays with one of those answers `UNPROVEN`. The plan is `COMPLETE` when `syn` parses
 //! every edited file and no extracted window calls a method from a module other than the
 //! helper's; whether an import there names a trait is read from its name, so such a plan is
-//! `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`.
+//! `PARTIAL`, warns `TRAIT_IMPORTS_MATCHED_BY_NAME`, and lists each such file under
+//! `uncertainReferences` with what to check.
 
 use super::edits::{self, ByteEdit};
-use super::name_net::OpenPoints;
+use super::name_net::{OpenPoints, TRAIT_IMPORTS_MATCHED_BY_NAME, trait_match_reference};
 use super::rust_scope::{self, Place, Scope};
 use super::rust_type::render_type;
 use crate::evidence::read_source;
@@ -317,8 +318,30 @@ pub(super) fn extract_window(state: &RepositoryState, arguments: &Value) -> Valu
         "warnings": completeness.warnings(),
         "next": NEXT,
     });
+    let matched = trait_matches(&windows);
+    if !matched.is_empty()
+        && let Some(object) = answer.as_object_mut()
+    {
+        object.insert("uncertainReferences".to_owned(), Value::Array(matched));
+    }
     report_kept(&mut answer, kept, focus.is_some());
     answer
+}
+
+/// The files whose window calls a method that now runs in a helper in another file: each one's
+/// traits were matched with the helper file's by name ([`TRAIT_IMPORTS_MATCHED_BY_NAME`]).
+fn trait_matches(windows: &[Window]) -> Vec<Value> {
+    windows
+        .iter()
+        .filter(|window| window.traits_by_name)
+        .flat_map(|window| {
+            window
+                .edits
+                .keys()
+                .filter(|file| **file != window.helper_file)
+                .map(|file| trait_match_reference(file, None, &window.helper, &window.helper_file))
+        })
+        .collect()
 }
 
 /// The plan's completeness. Every extracted window already stands on its evidence: a written
@@ -338,7 +361,7 @@ fn completeness(state: &RepositoryState, windows: &[Window]) -> OpenPoints {
     }
     completeness.open_if(
         windows.iter().any(|window| window.traits_by_name),
-        "TRAIT_IMPORTS_MATCHED_BY_NAME",
+        TRAIT_IMPORTS_MATCHED_BY_NAME,
     );
     completeness
 }

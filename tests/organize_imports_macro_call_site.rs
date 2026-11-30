@@ -70,9 +70,9 @@ fn removed(answer: &Value) -> Vec<String> {
     gone
 }
 
-fn uncertain(answer: &Value, binding: &str) -> Option<Value> {
+fn held(answer: &Value, binding: &str) -> Option<Value> {
     answer
-        .get("uncertain")
+        .get("held")
         .and_then(Value::as_array)?
         .iter()
         .find(|entry| entry.get("binding").and_then(Value::as_str) == Some(binding))
@@ -82,7 +82,7 @@ fn uncertain(answer: &Value, binding: &str) -> Option<Value> {
 /// The binding is kept, reported uncertain with the macro that needs it.
 fn kept_for(answer: &Value, binding: &str, macro_name: &str) -> String {
     assert!(removed(answer).is_empty(), "{answer:?}");
-    let entry = uncertain(answer, binding).unwrap_or_else(|| panic!("{answer:?}"));
+    let entry = held(answer, binding).unwrap_or_else(|| panic!("{answer:?}"));
     assert_eq!(
         entry.get("macro").and_then(Value::as_str),
         Some(macro_name),
@@ -205,5 +205,5 @@ fn negation_after_a_keyword_is_no_macro_invocation() {
         )],
     );
     assert_eq!(removed(&answer), vec!["gamma"], "{answer:?}");
-    assert!(uncertain(&answer, "gamma").is_none(), "{answer:?}");
+    assert!(held(&answer, "gamma").is_none(), "{answer:?}");
 }

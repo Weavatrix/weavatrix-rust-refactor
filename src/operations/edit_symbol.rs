@@ -38,12 +38,16 @@
 //! JavaScript and TypeScript, the same enclosing `{ ... }` block): a Python method dedented to
 //! module level parses, and is no longer the method. A replacement
 //! identical to the text it replaces is `NO_CHANGE`. A replacement that changes the signature
-//! of a function, or any part of a type (its body included: for a struct, enum, class or trait
-//! the body is its shape), is checked against every indexed file with [`NameNet`]: the name,
+//! of a function (a JavaScript or TypeScript variable or field holding an arrow function or
+//! function expression with a braced body is one), or any part of a type (its body included: for
+//! a struct, enum, class or trait the body is its shape), is checked against every indexed file
+//! with [`NameNet`]: the name,
 //! and for a type every member name the replacement drops. Layout, comments and a trailing
 //! comma are not part of a signature. An occurrence no edit accounts for keeps the plan
 //! `PARTIAL` and is listed under `uncertainReferences`, occurrences in the declaration's own
-//! language first; so does a file that scan could not read (`UNREADABLE_FILES`). A name the
+//! language first; so does a file that scan could not read (`UNREADABLE_FILES`). A Rust doc test
+//! that names it is such an occurrence too, listed first as a `DOC_TEST` — the declaration's own
+//! doc comment included, when the edit keeps it — since `cargo test --doc` compiles it. A name the
 //! edit declares that the file already declares or imports at the same level
 //! (`NAME_ALREADY_DECLARED`; in JavaScript and TypeScript, the same `{ ... }` block) keeps it
 //! `PARTIAL` too, and so does a replaced declaration the parser never recorded, whose
@@ -53,13 +57,15 @@
 mod heredoc;
 mod indent;
 mod trivia;
+mod value;
 
 use super::edits::{position, with_line_endings_of};
-use super::name_net::{Explained, NameNet, OpenPoints, bare_name};
+use super::name_net::{Explained, NameNet, OpenPoints, bare_name, doc_test_reference, is_doc_test};
 use super::syntax_gate::{self, CheckKind, Syntax};
 use crate::coordinates::utf16_offset;
 use crate::declaration::{DeclarationRange, body_range, locate, range_from};
 use crate::evidence::{declaring_file, read_source};
+use crate::lexical::RepoOccurrence;
 use crate::plan::{PlanBuilder, sha256_of};
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
@@ -249,6 +255,9 @@ struct Target {
     scope: Scope,
     /// Attached attributes or decorators the replacement drops, squeezed to one line each.
     removed: Vec<String>,
+    /// The replacement writes comments of its own over the attached ones; otherwise the old doc
+    /// comments, and the doc tests in them, stay.
+    replaces_comments: bool,
 }
 
 impl Target {
@@ -259,6 +268,7 @@ impl Target {
             after,
             scope,
             removed: Vec::new(),
+            replaces_comments: false,
         }
     }
 }
@@ -468,7 +478,7 @@ fn anchor(state: &RepositoryState, symbol: &str) -> Result<Anchor, Value> {
                 DeclarationKind::Function | DeclarationKind::Method
             )
         },
-    );
+    ) || function_valued(&source, &file, &declaration);
     Ok(Anchor {
         file,
         label: node.label.clone(),
@@ -505,6 +515,47 @@ fn reread_unrecorded(anchor: &Anchor, target: &Target) -> bool {
         .collect::<Vec<_>>();
     head.windows(2)
         .any(|pair| pair[0] == "fn" && pair[1] == anchor.name)
+}
+
+/// Whether a JavaScript or TypeScript variable or field holds a function with a braced body:
+/// `const make = (): { a: number } => { ... }`, `handle = async (e) => { ... }`,
+/// `const f = function (a) { ... }`. Its callers depend on what comes before the body, as a
+/// function's do; a body replacement is no signature change.
+///
+/// The body is the one [`body_range`] finds, and the text before it must end with the arrow or
+/// hold `function` after the `=`: an object literal (`const point = { x: 1 }`) is no function,
+/// and its braces stay part of its shape.
+fn function_valued(source: &str, path: &str, declaration: &DeclarationRange) -> bool {
+    let Some(language @ (Language::JavaScript | Language::TypeScript)) = language_of(path) else {
+        return false;
+    };
+    let Some(head) = body_range(source, path, declaration)
+        .and_then(|(body, _)| source.get(declaration.start..body.saturating_sub(1)))
+    else {
+        return false;
+    };
+    let tokens = code_tokens(head, language)
+        .into_iter()
+        .filter(|token| !matches!(token.kind, TokenKind::LineComment | TokenKind::BlockComment))
+        .collect::<Vec<_>>();
+    // The tokenizer splits `=>` into `=` and `>`.
+    let arrow = match tokens.as_slice() {
+        [.., equals, greater] if greater.text(head) == ">" => {
+            equals.text(head) == "=" && equals.end == greater.start
+        }
+        [.., last] => last.text(head) == "=>",
+        [] => false,
+    };
+    let function =
+        tokens
+            .iter()
+            .position(|token| token.text(head) == "=")
+            .is_some_and(|assign| {
+                tokens.iter().skip(assign + 1).take(2).any(|token| {
+                    token.kind == TokenKind::Identifier && token.text(head) == "function"
+                })
+            });
+    arrow || function
 }
 
 /// Whether a Rust declaration the parser has no record of is a function.
@@ -853,7 +904,8 @@ fn with_trivia_target(
     let (brought, _) = trivia::leading_items(content, language);
     let brought = brought.as_slice();
     let (old, old_end) = trivia::leading_items(attached, language);
-    let (after, removed) = if old_end < attached.len() {
+    let whole = old_end < attached.len();
+    let (after, removed) = if whole {
         // Trivia that is not only attributes and comments cannot be split by kind: the content
         // replaces it whole, and the answer says so.
         (content.to_owned(), vec![squeezed(attached)])
@@ -867,6 +919,10 @@ fn with_trivia_target(
         after: with_line_endings_of(&anchor.source, &after),
         scope: Scope::WithTrivia,
         removed,
+        replaces_comments: whole
+            || brought
+                .iter()
+                .any(|item| item.kind == trivia::Kind::Comment),
     }
 }
 
@@ -1466,6 +1522,9 @@ fn compared<'a>(
 /// The occurrences a changed signature or shape may break.
 struct Affected {
     net: NameNet,
+    /// The `uncertainReferences` entry of each Rust doc test in `net.unexplained`, naming the
+    /// name it calls.
+    doc_tests: Vec<Value>,
     /// The type dropped more member names than were scanned for.
     truncated: bool,
 }
@@ -1475,7 +1534,9 @@ struct Affected {
 /// Callers are found by name over every indexed file, not by graph edge: a call inside a macro
 /// argument or a function passed as a value is no edge, and still breaks. For a type, the
 /// member names it stops declaring are scanned too: `p.y` and `Mode::B` break without naming
-/// `Point` or `Mode` anywhere on their line.
+/// `Point` or `Mode` anywhere on their line. A Rust doc test is a caller too
+/// ([`NameNet::promote_doc_tests`]): `cargo test --doc` compiles it, the declaration's own doc
+/// comment included when the edit keeps it.
 fn signature_net(
     state: &RepositoryState,
     anchor: &Anchor,
@@ -1484,22 +1545,40 @@ fn signature_net(
 ) -> Option<Affected> {
     let (before, after) = compared(anchor, rewritten, target)?;
     let language = language_of(&anchor.file);
-    if normalized(language, before) == normalized(language, after) {
+    if normalized(language, before) == normalized(language, after)
+        || value::only_literals_change(language, anchor.kind, before, after)
+    {
         return None;
     }
+    // The attached doc comments the edit keeps still hold their doc tests, which still call the
+    // old signature; only the rest of the declaration explains its own name.
+    let declaration = &anchor.declaration;
+    let kept = (!target.replaces_comments)
+        .then_some((anchor.file.as_str(), declaration.leading..declaration.start));
     let mut explained = Explained::new();
     explained.range(
         &anchor.file,
-        anchor.declaration.leading,
-        anchor.declaration.end,
+        if kept.is_some() {
+            declaration.start
+        } else {
+            declaration.leading
+        },
+        declaration.end,
     );
-    let mut net = NameNet::scan(state, &anchor.name, &explained);
+    let mut doc_tests = Vec::new();
+    let mut net = scanned(
+        state,
+        &anchor.name,
+        &explained,
+        kept.clone(),
+        &mut doc_tests,
+    );
     let mut truncated = false;
     if !anchor.callable {
         let dropped = dropped_members(&anchor.file, before, after, &anchor.name);
         truncated = dropped.len() > MEMBER_SCANS;
         for member in dropped.iter().take(MEMBER_SCANS) {
-            let found = NameNet::scan(state, member, &explained);
+            let found = scanned(state, member, &explained, kept.clone(), &mut doc_tests);
             net.unexplained.extend(found.unexplained);
             net.text.extend(found.text);
             for file in found.unreadable {
@@ -1509,7 +1588,42 @@ fn signature_net(
             }
         }
     }
-    Some(Affected { net, truncated })
+    Some(Affected {
+        net,
+        doc_tests,
+        truncated,
+    })
+}
+
+/// The name net of `name` with its Rust doc tests counted as code, each one's
+/// `uncertainReferences` entry added to `doc_tests`. `kept` is the declaration's attached trivia
+/// when the edit keeps its comments: a doc test there is a caller like any other, though the rest
+/// of the trivia stays explained.
+fn scanned(
+    state: &RepositoryState,
+    name: &str,
+    explained: &Explained,
+    kept: Option<(&str, std::ops::Range<usize>)>,
+    doc_tests: &mut Vec<Value>,
+) -> NameNet {
+    let mut net = NameNet::scan(state, name, explained);
+    net.promote_doc_tests(state);
+    if let Some((file, trivia)) = kept {
+        let file = file.replace('\\', "/");
+        let in_trivia = |found: &RepoOccurrence| {
+            found.file.replace('\\', "/") == file && trivia.contains(&found.occurrence.start)
+        };
+        net.unexplained
+            .retain(|found| is_doc_test(found) || !in_trivia(found));
+        net.text.retain(|found| !in_trivia(found));
+    }
+    doc_tests.extend(
+        net.unexplained
+            .iter()
+            .filter(|found| is_doc_test(found))
+            .map(|found| doc_test_reference(found, name)),
+    );
+    net
 }
 
 /// The identifiers the old declaration writes and the new one does not, keywords and built-in
@@ -1616,11 +1730,16 @@ fn declared_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<Stri
         })
     };
     let rust = language == Some(Language::Rust);
-    // The parser reports the `unsafe` of `const unsafe fn` as a declaration of its own.
+    // The parser reports the `unsafe` of `const unsafe fn` as a declaration of its own, and the
+    // `'static str` of a reference type as a `static` named `str`.
     let declared = facts
         .declarations
         .iter()
-        .filter(|declaration| !(rust && RUST_KEYWORDS.contains(&declaration.name.as_str())))
+        .filter(|declaration| {
+            !(rust
+                && (RUST_KEYWORDS.contains(&declaration.name.as_str())
+                    || static_lifetime(rewritten, declaration.span.start)))
+        })
         .collect::<Vec<_>>();
     let written = written_span(target);
     let inserted = |declaration: &Declaration| written.contains(&declaration.span.start);
@@ -1640,6 +1759,17 @@ fn declared_twice(anchor: &Anchor, rewritten: &str, target: &Target) -> Vec<Stri
         }
     }
     names
+}
+
+/// Whether a Rust declaration the parser reports at `start` is the `static` of a `'static`
+/// lifetime: `&'static str` declares nothing.
+fn static_lifetime(source: &str, start: usize) -> bool {
+    source
+        .get(..start)
+        .is_some_and(|before| before.ends_with('\''))
+        && source
+            .get(start..)
+            .is_some_and(|rest| rest.starts_with("static"))
 }
 
 /// The `{ ... }` blocks of a braced file, as the byte offsets of their braces.
@@ -1726,8 +1856,7 @@ fn planned(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Value {
     let duplicates = evidence.duplicates;
     let affected = evidence
         .affected
-        .filter(|affected| affected.truncated || !affected.net.code_is_clear())
-        .map(|affected| &affected.net);
+        .filter(|affected| affected.truncated || !affected.net.code_is_clear());
     let completeness = completeness(anchor, target, evidence);
     let mut answer = json!({
         "status": "PLANNED",
@@ -1740,9 +1869,12 @@ fn planned(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Value {
         "next": "apply with apply_edit_plan (preview -> confirm).",
     });
     if let Some(object) = answer.as_object_mut() {
-        if let Some(net) = affected {
-            object.insert("uncertainReferences".to_owned(), uncertain(anchor, net));
-            object.insert("unexplainedOccurrences".to_owned(), counted(net));
+        if let Some(affected) = affected {
+            object.insert(
+                "uncertainReferences".to_owned(),
+                uncertain(anchor, affected),
+            );
+            object.insert("unexplainedOccurrences".to_owned(), counted(&affected.net));
         }
         if !duplicates.is_empty() {
             object.insert(
@@ -1760,25 +1892,34 @@ fn planned(anchor: &Anchor, target: &Target, evidence: &Evidence<'_>) -> Value {
     answer
 }
 
-/// The code occurrences a changed signature may break, those in files of the declaration's own
-/// language first: a `.yml` or `.md` that names a method cannot fail to compile.
-fn uncertain(anchor: &Anchor, net: &NameNet) -> Value {
+/// The code occurrences a changed signature may break: the doc tests that compile against it,
+/// then those in files of the declaration's own language: a `.yml` or `.md` that names a method
+/// cannot fail to compile.
+fn uncertain(anchor: &Anchor, affected: &Affected) -> Value {
     let language = language_of(&anchor.file);
-    let mut found = net.unexplained.iter().collect::<Vec<_>>();
+    let mut found = affected
+        .net
+        .unexplained
+        .iter()
+        .filter(|found| !is_doc_test(found))
+        .collect::<Vec<_>>();
     found.sort_by_key(|found| language_of(&found.file) != language);
+    let occurrences = found.into_iter().map(|found| {
+        json!({
+            "file": found.file,
+            "line": found.occurrence.line,
+            "context": found.occurrence.context.as_str(),
+            "reason": "the name occurs here and the signature changes; no edit in this plan \
+                       updates it",
+        })
+    });
     Value::Array(
-        found
-            .into_iter()
+        affected
+            .doc_tests
+            .iter()
+            .cloned()
+            .chain(occurrences)
             .take(LISTED)
-            .map(|found| {
-                json!({
-                    "file": found.file,
-                    "line": found.occurrence.line,
-                    "context": found.occurrence.context.as_str(),
-                    "reason": "the name occurs here and the signature changes; no edit in this \
-                               plan updates it",
-                })
-            })
             .collect(),
     )
 }

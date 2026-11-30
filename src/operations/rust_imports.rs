@@ -46,8 +46,8 @@ mod macros;
 
 use super::import_usage::{LazyFile, has_extension, link_like};
 use super::organize_imports::{
-    FILE_NOT_REREAD, Fuel, Outcome, Rewrite, blocked, line_at, own_lines, runs, same_names, settle,
-    skipped_entry, splice, uncertain_entry,
+    FILE_NOT_REREAD, Fuel, Outcome, Rewrite, blocked, held_entry, line_at, own_lines, runs,
+    same_names, settle, skipped_entry, splice,
 };
 use crate::lexical::{Classified, Context, Occurrence, code_only, on_fresh_thread};
 use blazingly_json::{Value, json};
@@ -59,6 +59,8 @@ use weavatrix_rust::{NodeKind, RepositoryState};
 
 const RUST_TRAIT: &str = "a CamelCase import can be a trait used only through its methods, so \
      its name not appearing does not prove it is unused";
+const RUST_TRAIT_RENAMED: &str = "it renames a CamelCase item, which can be a trait used only \
+     through its methods, so the new name not appearing does not prove it is unused";
 const RUST_ANON: &str = "`as _` imports a trait for its methods without binding a name, so its \
      use cannot be counted";
 const RUST_PUB: &str = "a `pub` or `pub(...)` use is visible to other modules, whose uses are \
@@ -851,34 +853,28 @@ impl<'a> Judge<'a> {
         outcome.checked += leaves.len() + globs.len();
         for at in globs {
             let line = line_at(self.source, at);
-            outcome
-                .uncertain
-                .push(uncertain_entry("*", RUST_GLOB, line));
+            outcome.held.push(held_entry("*", RUST_GLOB, line));
         }
         let mut removed = Vec::new();
         for leaf in leaves {
             let line = line_at(self.source, leaf.start);
             if leaf.local == "_" {
                 let label = self.source.get(leaf.start..leaf.end).unwrap_or("_");
-                outcome
-                    .uncertain
-                    .push(uncertain_entry(label, RUST_ANON, line));
+                outcome.held.push(held_entry(label, RUST_ANON, line));
                 continue;
             }
             match self.verdict(item, leaf) {
                 Verdict::Used => {}
                 Verdict::Hold(reason) => {
-                    outcome
-                        .uncertain
-                        .push(uncertain_entry(&leaf.local, reason, line));
+                    outcome.held.push(held_entry(&leaf.local, reason, line));
                 }
                 Verdict::Expands(hold) => {
-                    let mut entry = uncertain_entry(&leaf.local, &hold.reason, line);
+                    let mut entry = held_entry(&leaf.local, &hold.reason, line);
                     if let Some((definition, file)) = hold.definition {
                         entry["macro"] = json!(definition);
                         entry["macroFile"] = json!(file);
                     }
-                    outcome.uncertain.push(entry);
+                    outcome.held.push(entry);
                 }
                 Verdict::Remove => removed.push(leaf.start),
             }
@@ -897,8 +893,10 @@ impl<'a> Judge<'a> {
             Some(RUST_PUB)
         } else if matches!(name, "self" | "super" | "crate" | "Self") {
             Some(RUST_SELF)
-        } else if possible_trait(name) || possible_trait(&leaf.original) {
+        } else if possible_trait(name) {
             Some(RUST_TRAIT)
+        } else if possible_trait(&leaf.original) {
+            Some(RUST_TRAIT_RENAMED)
         } else if self.include {
             Some(RUST_INCLUDE)
         } else if item.nested && outside && self.macro_rules {
@@ -1330,7 +1328,7 @@ fn prune(
                 .collect::<Vec<_>>();
             let drop = keep.iter().map(|kept| !kept).collect::<Vec<_>>();
             cuts.extend(
-                runs(&spans, &drop)
+                runs(source, &spans, &drop, "//")
                     .into_iter()
                     .map(|(start, end)| (start, end, String::new())),
             );

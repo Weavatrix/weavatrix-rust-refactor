@@ -138,7 +138,7 @@ fn complete_and_compiles(root: &Path, tool: &str, arguments: &Value) -> Value {
 /// The reason `organize_imports` gave for leaving `binding` in place.
 fn held_because(answer: &Value, binding: &str) -> String {
     answer
-        .get("uncertain")
+        .get("held")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()

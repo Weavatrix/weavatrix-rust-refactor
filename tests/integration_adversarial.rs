@@ -126,7 +126,7 @@ const FIXTURE: &str = "pub fn gamma() -> u32 {\n    3\n}\n\npub fn delta() -> u3
 const GENERATOR: &str = "macro_rules! make {\n    ($name:ident) => {\n        macro_rules! $name {\n            () => {\n                gamma()\n            };\n        }\n    };\n}\n\nmake!(generated);\n";
 
 fn held(answer: &Value) -> Vec<(String, String)> {
-    let mut found = list(answer, "uncertain")
+    let mut found = list(answer, "held")
         .iter()
         .map(|entry| {
             (

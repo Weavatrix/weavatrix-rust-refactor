@@ -355,7 +355,7 @@ fn keeps_gamma(label: &str, user: &str) {
         "{label}: {answer:?}"
     );
     let held = answer
-        .get("uncertain")
+        .get("held")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()

@@ -745,14 +745,7 @@ fn preview_checked(
         "totalEdits": total_edits,
         "confirmToken": token.value,
         "expiresAt": token.expires_at,
-        "next": if notes.partial() {
-            format!(
-                "the plan is PARTIAL: applying it leaves its uncertainReferences and warnings \
-                 open. To apply anyway, {next}"
-            )
-        } else {
-            next.to_owned()
-        },
+        "next": notes.preview_next(next),
     });
     if !directories.is_empty() {
         answer["createsDirectories"] = directories.into();
@@ -1175,14 +1168,7 @@ fn applied_answer(
         "undoId": report.undo_id().to_string(),
         "files": files,
         "totalEdits": plan.files.iter().map(|file| file.edits.len()).sum::<usize>(),
-        "next": if notes.partial() {
-            format!(
-                "the plan was PARTIAL: the uncertainReferences it lists were not changed and may \
-                 still need it; build and test. {restore}"
-            )
-        } else {
-            restore.to_owned()
-        },
+        "next": notes.applied_next(restore),
     });
     if let Some(object) = answer.as_object_mut() {
         if !new_files.is_empty() {

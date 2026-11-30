@@ -325,7 +325,7 @@ fn organize_imports_keeps_a_binding_a_macro_defined_in_another_file_expands_to()
     let answer = complete_and_compiles(&root, "organize_imports", &json!({"file": "src/a.rs"}));
     let removed = answer.get("removed").cloned().unwrap_or_default();
     assert_eq!(removed, json!(["three"]), "{answer:?}");
-    let uncertain = format!("{:?}", answer.get("uncertain"));
+    let uncertain = format!("{:?}", answer.get("held"));
     assert!(
         uncertain.contains("two") && uncertain.contains("macro"),
         "the binding the macro expands to is reported, not removed: {answer:?}"

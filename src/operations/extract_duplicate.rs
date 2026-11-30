@@ -29,11 +29,11 @@
 //! The plan is `COMPLETE` when `syn` parses every edited file and no replaced body calls a
 //! method. A body that does is resolved through the traits each module imports, and whether an
 //! import names a trait is read from its name (`UpperCamelCase` may, a well-known standard type
-//! does not), so such a plan is `PARTIAL` and warns `TRAIT_IMPORTS_MATCHED_BY_NAME`. The plan is
-//! not written here.
+//! does not), so such a plan is `PARTIAL`, warns `TRAIT_IMPORTS_MATCHED_BY_NAME`, and lists each
+//! replaced copy under `uncertainReferences` with what to check. The plan is not written here.
 
 use super::edits::{self, ByteEdit};
-use super::name_net::{OpenPoints, binding};
+use super::name_net::{OpenPoints, TRAIT_IMPORTS_MATCHED_BY_NAME, binding, trait_match_reference};
 use super::rust_scope::{self, Place, Scope, Words};
 use crate::declaration::locate;
 use crate::evidence::{Risk, read_source};
@@ -160,7 +160,7 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
         })
         .collect::<Vec<_>>();
     let completeness = completeness(state, &families);
-    json!({
+    let mut answer = json!({
         "status": "PLANNED",
         "completeness": completeness.label(),
         "deleted": deleted,
@@ -168,7 +168,31 @@ pub(super) fn extract_duplicate(state: &RepositoryState, arguments: &Value) -> V
         "plan": plan,
         "warnings": completeness.warnings(),
         "next": NEXT,
-    })
+    });
+    let matched = trait_matches(&twins, &families);
+    if !matched.is_empty()
+        && let Some(object) = answer.as_object_mut()
+    {
+        object.insert("uncertainReferences".to_owned(), Value::Array(matched));
+    }
+    answer
+}
+
+/// The replaced copies whose body calls a method: its callers now run the kept copy, in whose
+/// module the call resolves through traits matched with the copy's by name
+/// ([`TRAIT_IMPORTS_MATCHED_BY_NAME`]).
+fn trait_matches(twins: &[Twin], families: &[Family]) -> Vec<Value> {
+    families
+        .iter()
+        .filter(|family| family.methods)
+        .flat_map(|family| {
+            let keeper = &twins[family.keeper];
+            family.removed.iter().map(|(index, _)| {
+                let copy = &twins[*index];
+                trait_match_reference(&copy.file, Some(copy.line), &keeper.label, &keeper.file)
+            })
+        })
+        .collect()
 }
 
 /// The plan's completeness. Every replacement already stands on its evidence: the same crate and
@@ -188,7 +212,7 @@ fn completeness(state: &RepositoryState, families: &[Family]) -> OpenPoints {
     }
     completeness.open_if(
         families.iter().any(|family| family.methods),
-        "TRAIT_IMPORTS_MATCHED_BY_NAME",
+        TRAIT_IMPORTS_MATCHED_BY_NAME,
     );
     completeness
 }
