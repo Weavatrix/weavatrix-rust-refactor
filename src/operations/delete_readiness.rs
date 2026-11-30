@@ -7,7 +7,10 @@
 //! method of a Rust `impl Trait for Type`, an override, a member of a type with a supertype),
 //! which has no incoming use edge from outside its own extent, whose name occurs nowhere else in
 //! any indexed file — not in a macro argument, a format string, a callback position or a
-//! `getattr` string — and whose full extent, attributes to closing brace, was proven. Any of
+//! `getattr` string — and whose full extent, attributes to closing brace, was proven. A private
+//! Rust item is the one exception to the text rule: nothing looks it up by name, so a comment or
+//! a string names it harmlessly, unless the string sits in an attribute or a build script
+//! ([`inert_text`]). Any of
 //! those the graph cannot explain makes the answer `UNPROVEN`. An exported symbol caps at
 //! `UNPROVEN`, because consumers outside this repository are invisible — and so does a public
 //! member of an exported JavaScript or TypeScript class, interface or object, which those
@@ -21,12 +24,14 @@
 
 use crate::declaration::{DeclarationRange, locate, removal_span};
 use crate::evidence::{Risk, declaring_file, read_source};
+use crate::lexical::Context;
 use crate::operations::exposure::{Publication, published_member};
 use crate::operations::name_net::{
     Dispatch, Explained, NameNet, bare_name, binding, certain_binding, dispatch, runtime_entry,
 };
 use crate::resolve::resolve_symbol;
 use blazingly_json::{Value, json};
+use std::collections::BTreeMap;
 use weavatrix_graph::{Edge, Node, NodeIndex};
 use weavatrix_rust::{EdgeKind, NodeKind, RepositoryState};
 
@@ -84,6 +89,9 @@ struct Subject<'state> {
     /// How a member reaches consumers outside the repository through its exported type.
     published: Option<Publication>,
     net: NameNet,
+    /// The net's string and comment occurrences that cannot reach the symbol (see
+    /// [`inert_text`]); the rest of them still block a `safe: true`.
+    inert_text: usize,
 }
 
 impl<'state> Subject<'state> {
@@ -146,18 +154,28 @@ impl<'state> Subject<'state> {
             }),
             _ => None,
         };
+        let signals = Risk::assess(node, code.as_deref()).published(published.is_some());
+        let net = NameNet::scan(state, name, &explained);
+        let private_rust = file.as_deref().is_some_and(is_rust)
+            && !signals.blocking().contains(&"EXTERNAL_CONSUMERS");
+        let inert_text = if private_rust {
+            inert_text(state, &net)
+        } else {
+            0
+        };
         Self {
             node,
-            signals: Risk::assess(node, code.as_deref()).published(published.is_some()),
-            bound,
-            wrapped,
-            dispatched,
-            published,
-            net: NameNet::scan(state, name, &explained),
             file,
             source,
             declaration,
             uses,
+            signals,
+            bound,
+            wrapped,
+            dispatched,
+            published,
+            net,
+            inert_text,
         }
     }
 
@@ -166,15 +184,32 @@ impl<'state> Subject<'state> {
     fn verdict(&self) -> Verdict {
         self.breaks()
             .or_else(|| self.unproven())
-            .unwrap_or_else(|| Verdict {
-                safe: Value::from(true),
-                confidence: "high",
-                reason: "private symbol, declaring file read, no dynamic or reflection pattern, \
+            .unwrap_or_else(|| {
+                let elsewhere = if self.inert_text == 0 {
+                    "the name occurs nowhere else in any indexed file".to_owned()
+                } else {
+                    format!(
+                        "the name occurs elsewhere only in {} comment(s) or string(s) \
+                         (unexplainedOccurrences), which cannot reach a private Rust item",
+                        self.inert_text
+                    )
+                };
+                Verdict {
+                    safe: Value::from(true),
+                    confidence: "high",
+                    reason: format!(
+                        "private symbol, declaring file read, no dynamic or reflection pattern, \
                          no binding attribute or entry-point name, no dispatch, no incoming use \
-                         edge, the name occurs nowhere else in any indexed file, and the deletion \
-                         span is proven"
-                    .to_owned(),
+                         edge, {elsewhere}, and the deletion span is proven"
+                    ),
+                }
             })
+    }
+
+    /// Nothing the graph cannot explain may reach the symbol: no unexplained code, no unread
+    /// file, and no string or comment that could name it.
+    fn net_is_clear(&self) -> bool {
+        self.net.code_is_clear() && self.net.text.len() == self.inert_text
     }
 
     /// `false`: something is known to break or change when the symbol goes.
@@ -216,7 +251,7 @@ impl<'state> Subject<'state> {
                 ),
             ));
         }
-        if !self.net.is_clear() {
+        if !self.net_is_clear() {
             return Some(Verdict::unproven(
                 "low",
                 format!(
@@ -460,6 +495,87 @@ fn explained(
         }
     }
     explained
+}
+
+/// How many of the net's string and comment occurrences cannot reach a private Rust item.
+///
+/// No runtime looks a private Rust item up by name, so a comment that mentions it, or a string
+/// that spells it, is not a use — in any file, in any language. Two kinds of text the compiler
+/// does read as a path still count: a string inside a Rust attribute, which a derive or attribute
+/// macro may resolve (`#[serde(default = "default_port")]`), and a string in a build script,
+/// which may be the code it generates. Text in a file that cannot be read again counts too.
+fn inert_text(state: &RepositoryState, net: &NameNet) -> usize {
+    let mut attributes = BTreeMap::<&str, Option<Vec<(usize, usize)>>>::new();
+    net.text
+        .iter()
+        .filter(|found| {
+            let file = found.file.as_str();
+            if !is_rust(file) {
+                return true;
+            }
+            let build_script = file
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("build.rs"));
+            if build_script && found.occurrence.context == Context::StringText {
+                return false;
+            }
+            attributes
+                .entry(file)
+                .or_insert_with(|| {
+                    read_source(state.root(), file).map(|source| rust_attributes(file, &source))
+                })
+                .as_ref()
+                .is_some_and(|spans| {
+                    let at = found.occurrence.start;
+                    !spans.iter().any(|(start, end)| *start <= at && at < *end)
+                })
+        })
+        .count()
+}
+
+fn is_rust(file: &str) -> bool {
+    std::path::Path::new(file)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
+}
+
+/// The byte ranges of the Rust attributes in `source`, `#[...]` and `#![...]`, read over its
+/// code so that a `#` or a bracket inside a string or a comment is not one.
+fn rust_attributes(path: &str, source: &str) -> Vec<(usize, usize)> {
+    let code = crate::lexical::code_only(path, source);
+    let mut found = Vec::new();
+    let mut from = 0_usize;
+    while let Some(offset) = code[from..].find('#') {
+        let hash = from + offset;
+        from = hash + 1;
+        let after = code[hash + 1..].trim_start();
+        let after = after.strip_prefix('!').map_or(after, str::trim_start);
+        if !after.starts_with('[') {
+            continue;
+        }
+        let open = code.len() - after.len();
+        let mut depth = 0_usize;
+        let close = code[open..]
+            .char_indices()
+            .find_map(|(offset, character)| {
+                match character {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(open + offset + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            })
+            .unwrap_or(code.len());
+        found.push((hash, close));
+        from = close;
+    }
+    found
 }
 
 /// Whether an incoming edge starts inside the declaration itself — a recursive call, a method
@@ -722,6 +838,23 @@ mod tests {
         assert_eq!(offset_of(source, 4, 1), None);
         assert_eq!(offset_of(source, 0, 1), None);
         assert_eq!(offset_of(source, 1, 0), None);
+    }
+
+    #[test]
+    fn rust_attributes_are_read_over_code() {
+        let source = "#![doc = \"a]b\"]\n# [serde(default = \"f\", with = [1][0])]\nconst S: &str = \"#[not(this)]\";\nlet r#type = 1; // #[nor(this)]\n#[cfg(any(a, b))] fn g() {}\n";
+        let spans = super::rust_attributes("m.rs", source)
+            .into_iter()
+            .map(|(start, end)| &source[start..end])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            spans,
+            [
+                "#![doc = \"a]b\"]",
+                "# [serde(default = \"f\", with = [1][0])]",
+                "#[cfg(any(a, b))]",
+            ]
+        );
     }
 
     #[test]
