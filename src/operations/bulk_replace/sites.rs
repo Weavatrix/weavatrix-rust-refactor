@@ -205,9 +205,7 @@ pub(super) fn in_scope(path: &str, prefix: Option<&str>) -> bool {
 /// Tool state the applier refuses to touch: anything under a `.git` or `.weavatrix` directory,
 /// at the root or in a child repository.
 pub(super) fn is_reserved(path: &str) -> bool {
-    path.split('/').any(|segment| {
-        segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".weavatrix")
-    })
+    crate::operations::is_tool_state_path(path)
 }
 
 /// Scans every indexed file in scope to the end.

@@ -16,9 +16,9 @@ use crate::token::TokenStore;
 use blazingly_json::{Value, json};
 use weavatrix_refactor_plan::{ApplyLimits, EditPlan, apply_edits_with_limits};
 use weavatrix_worktree::{
-    CreateFile, DeleteFile, RenameFile, TransactionPhase, UndoRetention, Worktree,
-    WorktreeDryRunReport, WorktreeError, WorktreeErrorCode, WorktreeLimits, WorktreeOperation,
-    WorktreePlan,
+    CreateFile, DeleteFile, OperationKind, RenameFile, TransactionPhase, UndoRetention, Worktree,
+    WorktreeApplyReport, WorktreeDryRunReport, WorktreeError, WorktreeErrorCode, WorktreeLimits,
+    WorktreeOperation, WorktreePlan,
 };
 
 /// The transaction takes a plan of operations; a text edit plan is the all-`Modify` case of one.
@@ -317,8 +317,12 @@ fn syntax_review(root: &Path, plan: &EditPlan) -> SyntaxReview {
 /// through `apply_edit_plan`): call it after the worktree dry run passes and before issuing a
 /// token. The refusal carries `syntaxRegressions: [{path, message}]`. `None` is not a proof the
 /// result parses — only that no check that ran saw it break; see `syntax_gate::check_kind`.
-/// The plan is judged with its line endings as apply will write them.
+/// The plan is judged with its line endings as apply will write them. A plan that names tool
+/// state (`.git`, `.weavatrix`) is refused first, as `INVALID_PLAN` naming the path.
 pub(super) fn syntax_preview_refusal(root: &Path, plan: &EditPlan) -> Option<Value> {
+    if let Err(refusal) = super::apply_paths::reserved(plan) {
+        return Some(refusal);
+    }
     let (normalized, _) = super::apply_eol::normalize(root, plan);
     let regressions = syntax_regressions(root, &normalized);
     (!regressions.is_empty()).then(|| syntax_refusal("PREVIEW_BLOCKED", &regressions))
@@ -365,7 +369,7 @@ fn moves_paths(plan: &EditPlan) -> bool {
         .any(|key| plan.extensions.contains_key(*key))
 }
 
-fn worktree(root: &std::path::Path) -> Result<Worktree, Value> {
+pub(super) fn worktree(root: &std::path::Path) -> Result<Worktree, Value> {
     Worktree::open(root).map_err(|error| {
         json!({
             "status": "REPO_BUSY",
@@ -379,16 +383,21 @@ fn worktree(root: &std::path::Path) -> Result<Worktree, Value> {
 /// Matched on the error's own code rather than on its prose. Sniffing a message for "hash" is
 /// how a stale file gets reported as an invalid plan the day someone rewords the error, and the
 /// difference matters: a stale tree is fixed by previewing again, an invalid plan never is.
-fn failure(error: &WorktreeError) -> Value {
+pub(super) fn failure(error: &WorktreeError) -> Value {
     json!({"status": failure_status(error), "reason": error.to_string()})
 }
 
-fn failure_status(error: &WorktreeError) -> &'static str {
+/// `REPO_BUSY` is kept for a lock another process really holds. An interrupted transaction is
+/// recovered before this is reached; one still unresolved after that is `ROLLBACK_INCOMPLETE`.
+pub(super) fn failure_status(error: &WorktreeError) -> &'static str {
     use WorktreeErrorCode as Code;
     match error.code() {
         Code::SourceHashMismatch | Code::ConcurrentModification => "STALE",
-        Code::RootBusy | Code::RecoveryRequired => "REPO_BUSY",
-        Code::RollbackFailed | Code::JournalCorrupt => "ROLLBACK_INCOMPLETE",
+        Code::RootBusy => "REPO_BUSY",
+        Code::RecoveryRequired | Code::RollbackFailed | Code::JournalCorrupt => {
+            "ROLLBACK_INCOMPLETE"
+        }
+        _ if error.recovery_required() => "ROLLBACK_INCOMPLETE",
         _ => "INVALID_PLAN",
     }
 }
@@ -445,22 +454,29 @@ pub(super) fn apply_generated_plan(
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
-    // The recomputed plan carries no notes; what the preview said it left open rides beside
-    // the token the producing tool issued.
-    let previewed = tokens.notes(confirm_token);
-    if let Some(refusal) = tokens.consume(confirm_token, &plan, root) {
-        return refusal;
-    }
     let tree = match worktree(root) {
         Ok(tree) => tree,
         Err(refusal) => return refusal,
     };
+    // An interrupted transaction is recovered before the token is spent, so a recovery that
+    // stops leaves the confirmation usable once the cause is gone.
+    let recovered = match super::apply_recovery::before_write(root, &tree) {
+        Ok(recovery) => recovery.map(|recovery| recovery.value),
+        Err(refusal) => return refusal,
+    };
+    // The recomputed plan carries no notes; what the preview said it left open rides beside
+    // the token the producing tool issued.
+    let previewed = tokens.notes(confirm_token);
+    if let Some(mut refusal) = tokens.consume(confirm_token, &plan, root) {
+        super::apply_recovery::attach(&mut refusal, recovered.as_ref());
+        return refusal;
+    }
     let notes = if previewed.is_null() {
         PlanNotes::read(plan_value)
     } else {
         PlanNotes::read(&previewed)
     };
-    write_plan(root, &tree, &plan, &notes)
+    write_plan(root, &tree, &plan, &notes, recovered.as_ref())
 }
 
 /// `apply_edit_plan`: preview verifies, apply writes.
@@ -489,15 +505,28 @@ pub(super) fn apply_edit_plan(
                 "reason": "the server was started without source edits enabled",
             });
         }
-        let (plan, notes) = match tokens.consume_for_plan_with_notes(presented, root) {
-            Ok(issued) => issued,
-            Err(refusal) => return refusal,
-        };
         let tree = match worktree(root) {
             Ok(tree) => tree,
             Err(refusal) => return refusal,
         };
-        return write_plan(root, &tree, &plan, &PlanNotes::read(&notes));
+        let recovered = match super::apply_recovery::before_write(root, &tree) {
+            Ok(recovery) => recovery.map(|recovery| recovery.value),
+            Err(refusal) => return refusal,
+        };
+        let (plan, notes) = match tokens.consume_for_plan_with_notes(presented, root) {
+            Ok(issued) => issued,
+            Err(mut refusal) => {
+                super::apply_recovery::attach(&mut refusal, recovered.as_ref());
+                return refusal;
+            }
+        };
+        return write_plan(
+            root,
+            &tree,
+            &plan,
+            &PlanNotes::read(&notes),
+            recovered.as_ref(),
+        );
     }
     let Some(plan_value) = arguments.get("plan") else {
         return super::invalid_args("apply_edit_plan", &["plan"]);
@@ -533,10 +562,15 @@ pub(super) fn apply_edit_plan(
             "reason": "the server was started without source edits enabled",
         });
     }
+    let recovered = match super::apply_recovery::before_write(root, &tree) {
+        Ok(recovery) => recovery.map(|recovery| recovery.value),
+        Err(refusal) => return refusal,
+    };
     // What the preview said the plan left open is the authority; the notes ride beside the
     // token because they are not part of what it fingerprints.
     let previewed = tokens.notes(presented);
-    if let Some(refusal) = tokens.consume(presented, &plan, root) {
+    if let Some(mut refusal) = tokens.consume(presented, &plan, root) {
+        super::apply_recovery::attach(&mut refusal, recovered.as_ref());
         return refusal;
     }
     let notes = if previewed.is_null() {
@@ -544,7 +578,7 @@ pub(super) fn apply_edit_plan(
     } else {
         PlanNotes::read(&previewed)
     };
-    write_plan(root, &tree, &plan, &notes)
+    write_plan(root, &tree, &plan, &notes, recovered.as_ref())
 }
 
 /// The preview half of `apply_edit_plan`, including a plan the worktree was never asked to read.
@@ -553,6 +587,13 @@ pub(super) fn apply_edit_plan(
 /// parses today: `PREVIEW_BLOCKED` with `syntaxRegressions`, and no token is issued. The plan is
 /// previewed as apply will write it, with inserted line breaks in each file's own line ending.
 /// `notes` is what the plan said it left open, read and as carried beside the token.
+///
+/// An interrupted transaction is never reported as a busy repository: the preview holds only
+/// the shared lock and does not recover it, so it says it is pending (`pendingRecovery`, and the
+/// `INTERRUPTED_TRANSACTION_PENDING` warning) and that the next write recovers it.
+///
+/// The undo store is read too: a plan that can never keep an undo is `PREVIEW_BLOCKED` with the
+/// numbers, and one that will push the oldest retained applies out says which, before apply.
 fn preview_answer(
     root: &Path,
     tokens: &TokenStore,
@@ -560,8 +601,124 @@ fn preview_answer(
     plan: &EditPlan,
     notes: (&PlanNotes, Value),
 ) -> Value {
+    let (capacity, pending) = store_outlook(root, tree, plan);
+    let mut answer = preview_checked(root, tokens, tree, plan, notes, capacity.as_ref());
+    if pending {
+        record_pending(root, &mut answer);
+    }
+    answer
+}
+
+/// What a preview reads from the undo store before it issues a confirmation: the capacity
+/// outlook of `plan` when the store is clear, and whether an interrupted transaction is pending
+/// (the store cannot be read then, so there is no outlook).
+///
+/// Every tool that issues a confirmation reads it — `apply_edit_plan`, `rename_symbol`,
+/// `rename_related_symbols` — so none of them hands out a token for a plan that can never keep
+/// an undo, and none of them is silent about a pending recovery.
+pub(super) fn store_outlook(
+    root: &Path,
+    tree: &Worktree,
+    plan: &EditPlan,
+) -> (Option<super::apply_capacity::Outlook>, bool) {
+    match super::apply_recovery::probe(root, tree) {
+        super::apply_recovery::Probe::Clear => (capacity_outlook(root, tree, plan), false),
+        super::apply_recovery::Probe::Pending => (None, true),
+        super::apply_recovery::Probe::Damaged(refusal) => (
+            Some(super::apply_capacity::Outlook::damaged(refusal)),
+            false,
+        ),
+        super::apply_recovery::Probe::Unreadable(_) => (None, false),
+    }
+}
+
+/// Adds to a preview that an interrupted transaction is pending: `pendingRecovery` names it and
+/// the `INTERRUPTED_TRANSACTION_PENDING` warning says the next write recovers it. A preview holds
+/// only the shared lock and does not recover; it never calls the repository busy for this.
+pub(super) fn record_pending(root: &Path, answer: &mut Value) {
+    let note = super::apply_recovery::pending_note(root);
+    push_warning(
+        answer,
+        "INTERRUPTED_TRANSACTION_PENDING: an interrupted transaction is pending; the next \
+         apply_edit_plan apply, planner apply or rollback_last_apply recovers it first \
+         (pendingRecovery names it)",
+    );
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("pendingRecovery".to_owned(), note);
+    }
+}
+
+/// Appends one warning to an answer's `warnings`, creating the list when it has none.
+pub(super) fn push_warning(answer: &mut Value, warning: &str) {
+    let Some(object) = answer.as_object_mut() else {
+        return;
+    };
+    match object.get_mut("warnings").and_then(Value::as_array_mut) {
+        Some(warnings) => warnings.push(warning.into()),
+        None => {
+            object.insert("warnings".to_owned(), json!([warning]));
+        }
+    }
+}
+
+/// What committing `plan` would do to the undo store; `None` when the store cannot be read or
+/// the plan has no operation form (its own refusal comes first).
+pub(super) fn capacity_outlook(
+    root: &Path,
+    tree: &Worktree,
+    plan: &EditPlan,
+) -> Option<super::apply_capacity::Outlook> {
+    let operations = as_worktree_plan(plan).ok()?;
+    let bytes = super::apply_capacity::plan_bytes(root, &operations);
+    super::apply_capacity::outlook(root, tree, bytes).ok()
+}
+
+/// The members a planner's preview carries when the undo store refuses its plan: why, the
+/// numbers when there are any, and the one way out when the refusal has one.
+pub(super) fn planner_store_refusal(refusal: &Value) -> Value {
+    let mut blocked = json!({
+        "previewed": false,
+        "previewBlocked": refusal.get("reason").cloned().unwrap_or_default(),
+    });
+    if let Some(object) = blocked.as_object_mut() {
+        for key in ["undoCapacity", "manualStep"] {
+            if let Some(value) = refusal.get(key) {
+                object.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    blocked
+}
+
+/// Adds the eviction a passing preview foretells: `undoEviction` and its warning.
+pub(super) fn record_eviction(
+    answer: &mut Value,
+    capacity: Option<&super::apply_capacity::Outlook>,
+) {
+    let Some((note, warning)) = capacity.and_then(super::apply_capacity::Outlook::eviction_note)
+    else {
+        return;
+    };
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("undoEviction".to_owned(), note);
+    }
+    push_warning(answer, &warning);
+}
+
+/// [`preview_answer`] for a repository with no transaction pending, or with one it reports.
+fn preview_checked(
+    root: &Path,
+    tokens: &TokenStore,
+    tree: &Worktree,
+    plan: &EditPlan,
+    notes: (&PlanNotes, Value),
+    capacity: Option<&super::apply_capacity::Outlook>,
+) -> Value {
     let (notes, carried) = notes;
-    if let Err(refusal) = check_creates(root, plan) {
+    if let Err(refusal) = super::apply_paths::reserved(plan)
+        .and_then(|()| check_creates(root, plan))
+        .and_then(|()| super::apply_paths::case_variants(root, plan, "PREVIEW_BLOCKED"))
+    {
         return refusal;
     }
     let (normalized, converted) = super::apply_eol::normalize(root, plan);
@@ -573,6 +730,9 @@ fn preview_answer(
     if !review.regressions.is_empty() {
         let mut refusal = syntax_refusal("PREVIEW_BLOCKED", &review.regressions);
         refusal["syntaxGate"] = Value::Array(review.gates);
+        return refusal;
+    }
+    if let Some(refusal) = capacity.and_then(|outlook| outlook.refusal("PREVIEW_BLOCKED")) {
         return refusal;
     }
     let token = tokens.issue_with_notes(plan, root, carried);
@@ -598,6 +758,7 @@ fn preview_answer(
         answer["createsDirectories"] = directories.into();
     }
     record_findings(&mut answer, review, &converted, notes);
+    record_eviction(&mut answer, capacity);
     answer
 }
 
@@ -657,12 +818,39 @@ fn record_findings(
 /// token-stored one, or one a producing tool recomputed — so no write can break a file that
 /// parses, even if the tree moved between preview and apply. Inserted line breaks are written in
 /// each file's own line ending.
-fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan, notes: &PlanNotes) -> Value {
+///
+/// `recovered` is what recovering an interrupted transaction did before the confirmation was
+/// spent; the answer repeats it, whatever it says.
+fn write_plan(
+    root: &Path,
+    tree: &Worktree,
+    plan: &EditPlan,
+    notes: &PlanNotes,
+    recovered: Option<&Value>,
+) -> Value {
+    let mut answer = write_checked(root, tree, plan, notes, recovered);
+    if answer.get("recovered").is_none() {
+        super::apply_recovery::attach(&mut answer, recovered);
+    }
+    answer
+}
+
+/// [`write_plan`] without the report of an earlier recovery.
+fn write_checked(
+    root: &Path,
+    tree: &Worktree,
+    plan: &EditPlan,
+    notes: &PlanNotes,
+    earlier: Option<&Value>,
+) -> Value {
     let _lock = match super::journal::acquire(root, true) {
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
-    if let Err(refusal) = check_creates(root, plan) {
+    if let Err(refusal) = super::apply_paths::reserved(plan)
+        .and_then(|()| check_creates(root, plan))
+        .and_then(|()| super::apply_paths::case_variants(root, plan, "STALE"))
+    {
         return refusal;
     }
     let (plan, converted) = super::apply_eol::normalize(root, plan);
@@ -686,19 +874,280 @@ fn write_plan(root: &Path, tree: &Worktree, plan: &EditPlan, notes: &PlanNotes) 
             return refusal;
         }
     };
-    match apply_retained_evicting(root, tree, &operations) {
-        Ok(report) => {
-            let undo_id = report.undo_id().to_string();
-            super::journal::note_apply(root, &undo_id, &created);
-            let mut answer = applied_answer(&plan, &report, &created, notes);
+    match commit_retained(root, tree, &operations, &created) {
+        Ok(committed) => {
+            let mut answer = applied_answer(&plan, &committed.report, &created, notes);
             record_findings(&mut answer, review, &converted, notes);
+            committed.record(&mut answer, earlier);
             answer
         }
-        Err(error) => {
+        Err(failure) => {
             super::journal::prune_empty(root, &created);
-            plan_failure(&error, &plan, true)
+            failure.answer(|error| plan_failure(error, &plan, true), earlier)
         }
     }
+}
+
+/// A retained commit, and what had to happen for it.
+pub(super) struct Committed {
+    pub(super) report: weavatrix_worktree::RetainedApplyReport,
+    /// What recovering an interrupted transaction did during the commit.
+    recovered: Option<Value>,
+    /// Retained applies evicted to make room, oldest first: `{undoId, operation}`.
+    evicted: Vec<Value>,
+}
+
+impl Committed {
+    /// Adds to an `APPLIED` answer what happened around the commit: `recovered` (this commit's
+    /// recovery and an `earlier` one) and `evicted`, with a warning naming the applies that can
+    /// no longer be rolled back.
+    pub(super) fn record(&self, answer: &mut Value, earlier: Option<&Value>) {
+        attach_recoveries(answer, earlier, self.recovered.as_ref());
+        record_evicted(answer, &self.evicted);
+    }
+}
+
+/// Adds `evicted` and the `UNDO_EVICTED` warning to an answer — an `APPLIED` one, or a failure
+/// whose commit failed after room was made: the undo of those applies is gone either way, and a
+/// failure that says only "Nothing was written" must not hide it.
+fn record_evicted(answer: &mut Value, evicted: &[Value]) {
+    if evicted.is_empty() {
+        return;
+    }
+    let named = evicted
+        .iter()
+        .filter_map(|entry| entry.get("undoId").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let applied = answer.get("status").and_then(Value::as_str) == Some("APPLIED");
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("evicted".to_owned(), Value::Array(evicted.to_vec()));
+        if !applied && let Some(reason) = object.get("reason").and_then(Value::as_str) {
+            let reason = format!(
+                "{reason} The source files are unchanged, but to make room in the full undo \
+                 store the undo of {} older apply(es) was discarded first (evicted).",
+                evicted.len()
+            );
+            object.insert("reason".to_owned(), reason.into());
+        }
+    }
+    push_warning(
+        answer,
+        &format!(
+            "UNDO_EVICTED: the undo store was full, so the undo of the {} oldest retained \
+             apply(es) was discarded to make room: {named}. They stay applied; \
+             rollback_last_apply can no longer undo them.",
+            evicted.len()
+        ),
+    );
+}
+
+/// How a retained commit failed before the apply order was recorded, with what was evicted
+/// for it first.
+enum RetainFailure {
+    Tree(Box<WorktreeError>, Vec<Value>),
+    /// The plan cannot keep an undo, or a file it replaces is held open elsewhere.
+    Refused(Value, Vec<Value>),
+}
+
+/// A retained commit that did not happen.
+pub(super) enum CommitFailure {
+    /// weavatrix-worktree refused, after any recovery it asked for (`Option`) ran; the
+    /// retained applies evicted for it first.
+    Tree(Box<WorktreeError>, Option<Value>, Vec<Value>),
+    /// A complete refusal: a recovery that stopped, or no room; the applies evicted first.
+    Refused(Value, Vec<Value>),
+}
+
+impl CommitFailure {
+    /// The refusal, `describe` turning a worktree failure into its answer.
+    pub(super) fn answer(
+        self,
+        describe: impl FnOnce(&WorktreeError) -> Value,
+        earlier: Option<&Value>,
+    ) -> Value {
+        match self {
+            Self::Tree(error, recovered, evicted) => {
+                let mut answer = describe(error.as_ref());
+                attach_recoveries(&mut answer, earlier, recovered.as_ref());
+                record_evicted(&mut answer, &evicted);
+                answer
+            }
+            Self::Refused(mut refusal, evicted) => {
+                attach_recoveries(&mut refusal, earlier, None);
+                record_evicted(&mut refusal, &evicted);
+                refusal
+            }
+        }
+    }
+}
+
+/// `recovered`: one recovery as an object, two (one before the confirmation was spent, one
+/// during the commit) as a list.
+fn attach_recoveries(answer: &mut Value, earlier: Option<&Value>, during: Option<&Value>) {
+    let value = match (earlier, during) {
+        (Some(earlier), Some(during)) => json!([earlier, during]),
+        (Some(one), None) | (None, Some(one)) => one.clone(),
+        (None, None) => return,
+    };
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("recovered".to_owned(), value);
+    }
+}
+
+/// Commits `operations` keeping an undo receipt, and records the apply's place in the order.
+///
+/// Every writer goes through here. When weavatrix-worktree says an interrupted transaction must
+/// be recovered, it is recovered under the exclusive repository lock the caller holds; a
+/// journal that was pending before this commit began is followed by the commit once more, while
+/// one this commit left (a failure it could not roll back itself) is recovered and the failure
+/// reported. `dirs` are the directories made for the plan's destinations.
+///
+/// # Errors
+///
+/// [`CommitFailure`]: the worktree's refusal, or a recovery that stopped.
+pub(super) fn commit_retained(
+    root: &Path,
+    tree: &Worktree,
+    operations: &WorktreePlan,
+    dirs: &[String],
+) -> Result<Committed, CommitFailure> {
+    let (result, recovered) = match retain(root, tree, operations, dirs) {
+        Err(RetainFailure::Tree(error, evicted))
+            if super::apply_recovery::needs_recovery(&error) =>
+        {
+            match super::apply_recovery::recover(root, tree) {
+                Err(refusal) => return Err(CommitFailure::Refused(refusal, evicted)),
+                Ok(recovery) => {
+                    let recovered = recovery.map(|recovery| recovery.value);
+                    if error.phase() == TransactionPhase::Lock && evicted.is_empty() {
+                        (retain(root, tree, operations, dirs), recovered)
+                    } else {
+                        (Err(RetainFailure::Tree(error, evicted)), recovered)
+                    }
+                }
+            }
+        }
+        other => (other, None),
+    };
+    match result {
+        Ok((report, evicted)) => {
+            // Recorded before the commit; repeated so the order is right whatever happened
+            // to the file between (it rewrites nothing that is already there).
+            super::journal::note_apply(root, report.undo_id().as_str(), dirs);
+            Ok(Committed {
+                report,
+                recovered,
+                evicted,
+            })
+        }
+        Err(RetainFailure::Tree(error, evicted)) => {
+            Err(CommitFailure::Tree(error, recovered, evicted))
+        }
+        Err(RetainFailure::Refused(mut refusal, evicted)) => {
+            super::apply_recovery::attach(&mut refusal, recovered.as_ref());
+            Err(CommitFailure::Refused(refusal, evicted))
+        }
+    }
+}
+
+/// Commits with a retained undo, evicting the oldest retained applies when the store is full.
+///
+/// weavatrix-worktree refuses a retained commit once its undo store holds its receipt or byte
+/// budget, at commit time and before any target changes, which is what makes a retry safe.
+/// Before anything is evicted for it, [`super::apply_capacity::make_room`] checks that no file
+/// the plan replaces is held open elsewhere (the commit would fail after history was evicted),
+/// drops receipts whose changes were already undone, and decides whether the plan can keep an
+/// undo at all: one larger than the whole store, or one that does not fit even with every
+/// evictable apply gone, is refused and evicts nothing. Otherwise the applies it names go,
+/// oldest first, then one more at a time should its estimate fall short. A receipt the worktree
+/// refuses to discard is skipped (and remembered), never retried in a loop; when none is left
+/// the answer says so, with the one way out.
+fn retain(
+    root: &Path,
+    tree: &Worktree,
+    operations: &WorktreePlan,
+    dirs: &[String],
+) -> Result<(weavatrix_worktree::RetainedApplyReport, Vec<Value>), RetainFailure> {
+    let retention = UndoRetention::default();
+    let mut evicted = Vec::new();
+    let mut tried = BTreeSet::new();
+    let mut planned = false;
+    let mut attempts = super::apply_capacity::limits().0.saturating_add(1);
+    loop {
+        let error = match commit_recorded(root, tree, operations, dirs, retention) {
+            Ok(report) => return Ok((report, evicted)),
+            Err(error) => error,
+        };
+        if error.code() != WorktreeErrorCode::UndoStoreFull || attempts == 0 {
+            return Err(RetainFailure::Tree(Box::new(error), evicted));
+        }
+        attempts -= 1;
+        if !planned {
+            planned = true;
+            if let Err(refusal) =
+                super::apply_capacity::make_room(root, tree, operations, &mut evicted, &mut tried)
+            {
+                return Err(RetainFailure::Refused(refusal, evicted));
+            }
+            continue;
+        }
+        let Some(entry) = super::apply_capacity::evict_next(root, tree, &mut tried) else {
+            let refusal = super::apply_capacity::no_room(root, tree, operations);
+            return Err(RetainFailure::Refused(refusal, evicted));
+        };
+        evicted.push(entry);
+    }
+}
+
+/// Prepares `operations`, records the apply's place in the order and its content ledger under
+/// the transaction's id — which is the undo id the retained commit will carry — and returns the
+/// prepared transaction for the commit.
+///
+/// Everything this crate keeps about an apply is written before the commit, so a process
+/// killed at any point after the commit leaves the order and the ledger in place; nothing is
+/// decided later from the apply-order file alone. A commit that does not happen drops them
+/// again: [`commit_recorded`] when it fails cleanly, recovery's reconcile when it was
+/// interrupted.
+fn begin_recorded(
+    root: &Path,
+    tree: &Worktree,
+    operations: &WorktreePlan,
+    dirs: &[String],
+) -> Result<weavatrix_worktree::PreparedWorktreeTransaction, WorktreeError> {
+    let prepared = tree.prepare_plan(operations)?;
+    let undo = prepared.transaction_id().to_owned();
+    // The bytes each path holds now, under the worktree's lock: the apply replaces them.
+    let capture = super::apply_ledger::capture(root, operations);
+    super::apply_ledger::record(
+        root,
+        &undo,
+        prepared.preview().operation(),
+        prepared.preview().files(),
+        capture,
+        dirs,
+    );
+    super::journal::note_apply(root, &undo, dirs);
+    Ok(prepared)
+}
+
+/// One retained commit with its bookkeeping written first ([`begin_recorded`]).
+fn commit_recorded(
+    root: &Path,
+    tree: &Worktree,
+    operations: &WorktreePlan,
+    dirs: &[String],
+    retention: UndoRetention,
+) -> Result<weavatrix_worktree::RetainedApplyReport, WorktreeError> {
+    let prepared = begin_recorded(root, tree, operations, dirs)?;
+    let undo = prepared.transaction_id().to_owned();
+    prepared.commit_retained(retention).inspect_err(|error| {
+        // A refusal that needs no recovery left no receipt: the apply never happened. Its
+        // directories are the caller's to remove.
+        if !super::apply_recovery::needs_recovery(error) {
+            super::journal::forget_undo(root, &undo);
+        }
+    })
 }
 
 /// The `APPLIED` answer: what was written, how to undo it, and the directories made for it.
@@ -746,61 +1195,56 @@ fn applied_answer(
             );
         }
     }
+    record_path_changes(&mut answer, report.apply());
     answer
 }
 
-/// Commits with a retained undo, evicting the oldest retained apply while the store is full.
+/// Names what a transaction did to paths, read from the worktree's own report rather than the
+/// plan: `renamed` (`{from, to}`), `created` and `deleted`, and one `pathChanges` sentence.
 ///
-/// `weavatrix-worktree` refuses a retained commit once its undo store holds its receipt or byte
-/// budget, and it does so at commit time, after a preview already said the plan was fine. Only
-/// the newest applies can be rolled back, newest first, so the oldest receipt (by this crate's
-/// journal) is discarded to make room. The refusal is raised before any target changes, which is
-/// what makes the retry safe; when nothing can be evicted the refusal stands.
-fn apply_retained_evicting(
-    root: &Path,
-    tree: &Worktree,
-    operations: &WorktreePlan,
-) -> Result<weavatrix_worktree::RetainedApplyReport, WorktreeError> {
-    let retention = UndoRetention::default();
-    let mut attempts = retention.max_receipts().saturating_add(1);
-    loop {
-        match tree.apply_plan_retained(operations, retention) {
-            Err(error)
-                if error.code() == WorktreeErrorCode::UndoStoreFull
-                    && attempts > 0
-                    && evict_oldest_undo(root, tree) =>
-            {
-                attempts -= 1;
+/// A plan that only moves, creates or deletes files has no text edits to count; without these an
+/// `APPLIED` for it said "0 edits" and nothing about which file went where.
+pub(super) fn record_path_changes(answer: &mut Value, report: &WorktreeApplyReport) {
+    let mut renamed = Vec::new();
+    let mut created = Vec::new();
+    let mut deleted = Vec::new();
+    let mut sentence = Vec::new();
+    for change in report.files() {
+        match (
+            change.kind(),
+            change.source_path(),
+            change.destination_path(),
+        ) {
+            (OperationKind::Rename, Some(from), Some(to)) => {
+                renamed.push(json!({"from": from, "to": to}));
+                sentence.push(format!("renamed {from} -> {to}"));
             }
-            other => return other,
+            (OperationKind::Create, _, Some(path)) => {
+                created.push(Value::from(path));
+                sentence.push(format!("created {path}"));
+            }
+            (OperationKind::Delete, Some(path), _) => {
+                deleted.push(Value::from(path));
+                sentence.push(format!("deleted {path}"));
+            }
+            _ => {}
         }
     }
-}
-
-/// Discards the oldest retained undo that the journal can date. A receipt the journal does not
-/// name has no known age, so it is never chosen.
-fn evict_oldest_undo(root: &Path, tree: &Worktree) -> bool {
-    let Ok(receipts) = tree.undo_receipts() else {
-        return false;
+    let Some(object) = answer.as_object_mut() else {
+        return;
     };
-    let ids = receipts
-        .iter()
-        .map(|receipt| receipt.id().to_string())
-        .collect::<Vec<_>>();
-    let Some(oldest) = super::journal::oldest_undo(root, &ids) else {
-        return false;
-    };
-    let Some(receipt) = receipts
-        .iter()
-        .find(|receipt| receipt.id().to_string() == oldest)
-    else {
-        return false;
-    };
-    if tree.discard_undo(receipt.id()).is_err() {
-        return false;
+    for (key, list) in [
+        ("renamed", renamed),
+        ("created", created),
+        ("deleted", deleted),
+    ] {
+        if !list.is_empty() {
+            object.insert(key.to_owned(), Value::Array(list));
+        }
     }
-    super::journal::forget_undo(root, &oldest);
-    true
+    if !sentence.is_empty() {
+        object.insert("pathChanges".to_owned(), sentence.join("; ").into());
+    }
 }
 
 /// What a passing preview reports: the files, the edit count, and the directories apply will
@@ -1054,64 +1498,161 @@ fn reject_linked_ancestor(root: &Path, parent: &Path) -> Result<(), Value> {
     Ok(())
 }
 
-/// `rollback_last_apply`: restores the most recent retained transaction.
-pub(super) fn rollback_last_apply(root: &std::path::Path, write_allowed: bool) -> Value {
-    if !write_allowed {
-        return json!({
-            "status": "WRITE_GATE_CLOSED",
-            "reason": "the server was started without source edits enabled",
-        });
+#[cfg(test)]
+mod tests {
+    use super::{begin_recorded, commit_retained};
+    use blazingly_json::Value;
+    use std::path::Path;
+    use weavatrix_refactor_plan::{Position, TextEdit, TextRange};
+    use weavatrix_worktree::{
+        FileEdit, RenameFile, Sha256Hash, UndoRetention, Worktree, WorktreeOperation, WorktreePlan,
+    };
+
+    const TOKEN: &str = "pub const TTL: u64 = 5 * 60;\n";
+    const OTHER: &str = "pub fn other() -> u32 {\n    2\n}\n";
+
+    fn sha(text: &str) -> String {
+        Sha256Hash::compute(text.as_bytes()).to_string()
     }
-    let _lock = match super::journal::acquire(root, true) {
-        Ok(lock) => lock,
-        Err(refusal) => return refusal,
-    };
-    let tree = match worktree(root) {
-        Ok(tree) => tree,
-        Err(refusal) => return refusal,
-    };
-    let receipts = match tree.undo_receipts() {
-        Ok(receipts) => receipts,
-        Err(error) => return failure(&error),
-    };
-    let ids = receipts
-        .iter()
-        .map(|receipt| receipt.id().as_str().to_owned())
-        .collect::<Vec<_>>();
-    let Some(latest) = super::journal::latest_undo(root, &ids) else {
-        return json!({
-            "status": "NO_CHANGE",
-            "reason": "no retained apply exists for this repository; there is nothing to roll back",
-        });
-    };
-    let Some(receipt) = receipts
-        .iter()
-        .find(|receipt| receipt.id().as_str() == latest)
-    else {
-        return json!({
-            "status": "NO_CHANGE",
-            "reason": "no retained apply exists for this repository; there is nothing to roll back",
-        });
-    };
-    match tree.rollback_undo(receipt.id()) {
-        Ok(report) => {
-            let dirs = super::journal::forget_undo(root, receipt.id().as_str());
-            super::journal::prune_empty(root, &dirs);
-            json!({
-                "status": "ROLLED_BACK",
-                "restored": report.restored_paths(),
-                "rollbackTransactionId": report.rollback_transaction_id(),
-                "next": "run verified_change phase=verify if the refactor is being retried.",
-            })
+
+    fn read(root: &Path, path: &str) -> String {
+        std::fs::read_to_string(root.join(path)).expect("readable")
+    }
+
+    /// Replaces `before` with `after` on the first line of `path` holding it.
+    fn modify(root: &Path, path: &str, before: &str, after: &str) -> WorktreePlan {
+        let text = read(root, path);
+        let (line, column) = text
+            .lines()
+            .enumerate()
+            .find_map(|(index, line)| line.find(before).map(|column| (index, column)))
+            .expect("before text present");
+        let line = u32::try_from(line + 1).expect("line");
+        let start = u32::try_from(column).expect("column");
+        let end = start + u32::try_from(before.len()).expect("width");
+        WorktreePlan::new(
+            "hand_edit",
+            vec![WorktreeOperation::Modify(FileEdit::new(
+                path,
+                sha(&text),
+                vec![TextEdit::replace(
+                    TextRange::new(Position::new(line, start), Position::new(line, end)),
+                    before,
+                    after,
+                    "EXACT_LSP",
+                )],
+            ))],
+        )
+    }
+
+    fn committed(root: &Path, tree: &Worktree, plan: &WorktreePlan) -> String {
+        match commit_retained(root, tree, plan, &[]) {
+            Ok(committed) => committed.report.undo_id().as_str().to_owned(),
+            Err(failure) => panic!(
+                "the apply commits: {:?}",
+                failure.answer(super::failure, None)
+            ),
         }
-        Err(error) => {
-            let text = error.to_string();
-            json!({
-                "status": "ROLLBACK_INCOMPLETE",
-                "reason": format!(
-                    "the retained contents are kept and the rollback can be retried: {text}"
-                ),
-            })
+    }
+
+    fn rollback(root: &Path) -> Value {
+        super::super::apply_rollback::rollback_last_apply(root, true)
+    }
+
+    fn field<'value>(answer: &'value Value, key: &str) -> &'value str {
+        answer.get(key).and_then(Value::as_str).unwrap_or_default()
+    }
+
+    /// The kill point right after weavatrix-worktree's retained commit returned: everything this
+    /// crate keeps about the apply was written before the commit, so the newest apply is still
+    /// the first rolled back — on the same file (where undoing the older one first could never
+    /// succeed) and on another.
+    #[test]
+    fn a_kill_right_after_the_retained_commit_leaves_the_newest_apply_first_in_line() {
+        for same_file in [true, false] {
+            let root = crate::test_support::fixture_repository(
+                "kill-after-commit",
+                &[("src/token.rs", TOKEN), ("src/other.rs", OTHER)],
+            );
+            let tree = Worktree::open(&root).expect("worktree");
+            let older_path = if same_file {
+                "src/token.rs"
+            } else {
+                "src/other.rs"
+            };
+            let (before, after) = if same_file {
+                ("5 * 60", "6 * 60")
+            } else {
+                ("    2", "    3")
+            };
+            let older = committed(&root, &tree, &modify(&root, older_path, before, after));
+            let newer_plan = if same_file {
+                modify(&root, "src/token.rs", "6 * 60", "7 * 60")
+            } else {
+                modify(&root, "src/token.rs", "5 * 60", "7 * 60")
+            };
+            let prepared = begin_recorded(&root, &tree, &newer_plan, &[]).expect("prepared");
+            let newer = prepared
+                .commit_retained(UndoRetention::default())
+                .expect("committed")
+                .undo_id()
+                .as_str()
+                .to_owned();
+            // The process dies here: nothing after the commit runs.
+            drop(tree);
+
+            let first = rollback(&root);
+            assert_eq!(field(&first, "status"), "ROLLED_BACK", "{first:?}");
+            assert_eq!(field(&first, "undoId"), newer, "{first:?}");
+            let second = rollback(&root);
+            assert_eq!(field(&second, "status"), "ROLLED_BACK", "{second:?}");
+            assert_eq!(field(&second, "undoId"), older, "{second:?}");
+            assert_eq!(read(&root, "src/token.rs"), TOKEN);
+            assert_eq!(read(&root, "src/other.rs"), OTHER);
         }
+    }
+
+    /// The kill point after the bookkeeping and before the commit: recovery discards the staging
+    /// and its reconcile forgets the apply that never happened, its ledger and the directory made
+    /// for it; the completed apply before it is the one rolled back.
+    #[test]
+    fn a_kill_before_the_commit_leaves_no_trace_of_the_apply_after_recovery() {
+        let root = crate::test_support::fixture_repository(
+            "kill-before-commit",
+            &[("src/token.rs", TOKEN), ("src/other.rs", OTHER)],
+        );
+        let tree = Worktree::open(&root).expect("worktree");
+        let older = committed(
+            &root,
+            &tree,
+            &modify(&root, "src/token.rs", "5 * 60", "6 * 60"),
+        );
+        std::fs::create_dir_all(root.join("moved/deep")).expect("made for the rename");
+        let dirs = ["moved".to_owned(), "moved/deep".to_owned()];
+        let rename = WorktreePlan::new(
+            "move_file",
+            vec![WorktreeOperation::Rename(RenameFile::new(
+                "src/other.rs",
+                "moved/deep/other.rs",
+                sha(OTHER),
+            ))],
+        );
+        let prepared = begin_recorded(&root, &tree, &rename, &dirs).expect("prepared");
+        let abandoned = prepared.transaction_id().to_owned();
+        // The process dies here, before the commit.
+        drop(prepared);
+        drop(tree);
+
+        let rolled = rollback(&root);
+        assert_eq!(field(&rolled, "status"), "ROLLED_BACK", "{rolled:?}");
+        assert_eq!(field(&rolled, "undoId"), older, "{rolled:?}");
+        assert_eq!(read(&root, "src/token.rs"), TOKEN);
+        assert_eq!(read(&root, "src/other.rs"), OTHER);
+        assert!(!root.join("moved").exists(), "the directory made for it");
+        assert!(super::super::journal::ledger(&root, &abandoned).is_none());
+        assert!(
+            !super::super::journal::recorded_undos(&root).contains(&abandoned),
+            "the apply that never happened is not in the order"
+        );
     }
 }

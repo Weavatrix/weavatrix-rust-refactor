@@ -1271,12 +1271,25 @@ pub(super) fn rename_symbol(
     // this answer. The agent then applies with the token alone — it never has to echo back the
     // plan bytes it just received, which the benchmark measured as the largest single cost of
     // the whole flow.
-    if let Some(preview) = preview_plan(state, tokens, answer.get("plan"))
-        && let (Some(object), Some(extra)) = (answer.as_object_mut(), preview.as_object())
-    {
-        for (key, value) in extra {
+    let preview = preview_plan(state, tokens, answer.get("plan"));
+    if let (Some(object), Some(extra)) = (
+        answer.as_object_mut(),
+        preview.as_ref().and_then(Value::as_object),
+    ) {
+        // The preview's own warnings (an undo eviction) join the planner's below.
+        for (key, value) in extra.iter().filter(|(key, _)| key.as_str() != "warnings") {
             object.insert(key.clone(), value.clone());
         }
+    }
+    for warning in preview
+        .as_ref()
+        .and_then(|preview| preview.get("warnings"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        super::apply::push_warning(&mut answer, warning);
     }
     answer
 }
@@ -1305,12 +1318,24 @@ fn preview_plan(
                         .unwrap_or_default(),
                 }));
             }
+            let (capacity, pending) = super::apply::store_outlook(state.root(), &tree, &envelope);
+            if let Some(refusal) = capacity
+                .as_ref()
+                .and_then(|outlook| outlook.refusal("PREVIEW_BLOCKED"))
+            {
+                return Some(super::apply::planner_store_refusal(&refusal));
+            }
             let token = tokens.issue(&envelope, state.root());
-            Some(json!({
+            let mut previewed = json!({
                 "previewed": true,
                 "confirmToken": token.value,
                 "expiresAt": token.expires_at,
-            }))
+            });
+            super::apply::record_eviction(&mut previewed, capacity.as_ref());
+            if pending {
+                super::apply::record_pending(state.root(), &mut previewed);
+            }
+            Some(previewed)
         }
         Err(error) => Some(json!({
             "previewed": false,

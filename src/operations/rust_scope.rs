@@ -377,6 +377,9 @@ fn rust_files(state: &RepositoryState, directory: &str) -> Vec<String> {
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if super::is_tool_state_name(&name) {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
             let main = format!("{directory}/{name}/main.rs");

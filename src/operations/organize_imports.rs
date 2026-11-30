@@ -189,6 +189,15 @@ pub(super) fn organize_imports(state: &RepositoryState, arguments: &Value) -> Va
     let Some(path) = arguments.get("file").and_then(Value::as_str) else {
         return super::invalid_args("organize_imports", &["file"]);
     };
+    if super::is_tool_state_path(path) {
+        return json!({
+            "status": "INVALID_ARGS",
+            "reason": format!(
+                "file {path} is inside version-control or tool state (.git, .hg, .svn or \
+                 .weavatrix), which no tool reads or edits"
+            ),
+        });
+    }
     let Some(source) = read_source(state.root(), path) else {
         return json!({
             "status": "SOURCE_UNAVAILABLE",

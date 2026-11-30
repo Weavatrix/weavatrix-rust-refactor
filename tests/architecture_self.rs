@@ -80,8 +80,13 @@ fn the_catalog_has_exactly_one_source() {
 }
 
 /// Source bytes go through weavatrix-worktree. `journal.rs` is the one exception: it writes the
-/// apply-order file and the cross-process lock under `.weavatrix`, and it removes an empty
-/// directory a rename created. Worktree 0.2.1 records neither.
+/// apply-order file, the cross-process lock, the entries of `.weavatrix/.gitignore` that keep this
+/// crate's own state (never the rest of the shared namespace) out of version control and the
+/// indexer, and each retained apply's content ledger
+/// (`refactor-ledger/<undo id>/`, the bytes before the apply, which let a rollback go by content
+/// when only a file's identity changed) — all under `.weavatrix` — and it removes an empty
+/// directory a rename created. Worktree 0.2.1 records none of them. A source file is never
+/// written here: a rollback by content is itself a weavatrix-worktree transaction.
 #[test]
 fn no_engine_writes_to_the_filesystem() {
     for (path, text) in rust_sources() {
@@ -106,8 +111,21 @@ fn no_engine_writes_to_the_filesystem() {
     assert!(
         production.contains(".weavatrix")
             && production.contains("refactor-journal.json")
-            && production.contains("refactor-write.lock"),
-        "journal.rs may write only the apply-order file and the write lock under .weavatrix"
+            && production.contains("refactor-write.lock")
+            && production.contains(".gitignore")
+            && production.contains("refactor-ledger"),
+        "journal.rs may write only the apply-order file, the write lock, the self-ignore file \
+         and the content ledgers under .weavatrix"
+    );
+    // A ledger directory is named by an undo id it has checked, so it cannot leave the ledger.
+    assert!(
+        production.contains("fn valid_id") && production.contains("valid_id(id).then"),
+        "journal.rs must build a ledger path only from a validated undo id"
+    );
+    // The self-ignore file is created, never replaced: a `.gitignore` someone wrote stays theirs.
+    assert!(
+        production.contains("create_new(true)"),
+        "journal.rs must create .weavatrix/.gitignore only when it does not exist"
     );
 }
 

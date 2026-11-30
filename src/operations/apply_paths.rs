@@ -57,6 +57,148 @@ pub(super) fn check(root: &Path, plan: &EditPlan, stale: &str) -> Result<(), Val
     Ok(())
 }
 
+/// Every path a plan reads or writes, with the entry that names it: text edits, rename sources
+/// and destinations, deletes and creates.
+fn named_paths(plan: &EditPlan) -> Vec<(String, &str)> {
+    let mut named = plan
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (format!("files[{index}]"), file.path.as_str()))
+        .collect::<Vec<_>>();
+    for (key, fields) in [
+        ("renames", &["from", "to"][..]),
+        ("deletes", &["path"][..]),
+        ("creates", &["path"][..]),
+    ] {
+        for (index, entry) in entries(plan, key).iter().enumerate() {
+            for field in fields {
+                if let Some(path) = entry.get(*field).and_then(Value::as_str) {
+                    named.push((format!("{key}[{index}].{field}"), path));
+                }
+            }
+        }
+    }
+    named
+}
+
+/// Refuses a plan that names a path under `.git`, `.hg`, `.svn` or `.weavatrix`, at the root or
+/// in a child repository.
+///
+/// Those directories hold version-control and tool state — pre-edit backups, undo receipts, the
+/// apply order — that no refactor writes. weavatrix-worktree reserves only its own
+/// `.weavatrix/worktree`; a graph built before `.weavatrix` ignored itself can still name a file
+/// elsewhere in it, so every writer checks here, at preview and again at apply.
+///
+/// # Errors
+///
+/// `INVALID_PLAN` naming the entry and the path.
+pub(super) fn reserved(plan: &EditPlan) -> Result<(), Value> {
+    let Some((entry, path)) = named_paths(plan)
+        .into_iter()
+        .find(|(_, path)| crate::operations::is_tool_state_path(path))
+    else {
+        return Ok(());
+    };
+    let mut refusal = invalid(format!(
+        "{entry}: {path} is version-control or tool state (under .git, .hg, .svn or \
+         .weavatrix), which no plan reads or writes. Nothing was written."
+    ));
+    refusal["file"] = Value::from(path);
+    // A client that branches on `cause` met this refusal with one before; it keeps it.
+    refusal["cause"] = Value::from("UNSAFE_PATH");
+    refusal["detail"] = Value::from("RESERVED_PATH");
+    if let Some(index) = entry
+        .strip_prefix("files[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|index| index.parse::<usize>().ok())
+    {
+        refusal["fileIndex"] = Value::from(index);
+    }
+    Err(refusal)
+}
+
+/// The spelling `path` has on disk when it differs from `path` only by case, component by
+/// component. `None` when every component is spelled as listed, or one is not there at all
+/// (a missing path is the worktree's to refuse).
+fn disk_spelling(root: &Path, path: &str) -> Option<String> {
+    let mut cursor = root.to_path_buf();
+    let mut spelled = Vec::new();
+    let mut differs = false;
+    for component in path
+        .split(['/', '\\'])
+        .filter(|component| !component.is_empty() && *component != ".")
+    {
+        let wanted = portable_path_key(component);
+        let mut variant = None;
+        let mut exact = false;
+        for entry in std::fs::read_dir(&cursor).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == component {
+                exact = true;
+                break;
+            }
+            if variant.is_none() && portable_path_key(&name) == wanted {
+                variant = Some(name);
+            }
+        }
+        let name = if exact {
+            component.to_owned()
+        } else {
+            differs = true;
+            variant?
+        };
+        cursor.push(&name);
+        spelled.push(name);
+    }
+    differs.then(|| spelled.join("/"))
+}
+
+/// Refuses a plan that names an existing file — a text edit's path, a rename source, a delete
+/// target — in a spelling that differs from the one on disk only by case.
+///
+/// On a case-insensitive file system both spellings open the same file, so the worktree accepts
+/// the plan; but a rename then leaves the file, and a rollback restores it, under the plan's
+/// spelling rather than its own, which a case-sensitive checkout sees as a different file. The
+/// plan is refused rather than silently respelled: `stale` is the status (`PREVIEW_BLOCKED` at
+/// preview, `STALE` at apply), and the refusal names the on-disk spelling in `onDisk`.
+///
+/// # Errors
+///
+/// The refusal naming the entry, the plan's spelling and the disk's.
+pub(super) fn case_variants(root: &Path, plan: &EditPlan, stale: &str) -> Result<(), Value> {
+    let mut existing = plan
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (format!("files[{index}].path"), file.path.as_str()))
+        .collect::<Vec<_>>();
+    for (key, field) in [("renames", "from"), ("deletes", "path")] {
+        for (index, entry) in entries(plan, key).iter().enumerate() {
+            if let Some(path) = entry.get(field).and_then(Value::as_str) {
+                existing.push((format!("{key}[{index}].{field}"), path));
+            }
+        }
+    }
+    for (entry, path) in existing {
+        let Some(on_disk) = disk_spelling(root, path) else {
+            continue;
+        };
+        return Err(json!({
+            "status": stale,
+            "reason": format!(
+                "{entry}: {path} differs only in case from the file on disk, {on_disk}. On a \
+                 case-insensitive file system both name one file, so the plan would rename, or \
+                 a rollback would restore, it as {path}. The plan was refused, not respelled, \
+                 and nothing was written: produce it again with the path spelled {on_disk}."
+            ),
+            "file": path,
+            "onDisk": on_disk,
+        }));
+    }
+    Ok(())
+}
+
 /// Repository-relative directories apply will create for the plan's destinations, shallowest
 /// first.
 pub(super) fn planned_directories(root: &Path, plan: &EditPlan) -> Vec<String> {
