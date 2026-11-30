@@ -710,3 +710,50 @@ fn an_unreadable_file_outside_the_index_is_no_not_indexed_match() {
     assert!(!warned.contains(&"UNREADABLE_FILES"), "{planned:?}");
     remove_fixture_path(&root);
 }
+
+const PYTHON_GROUPED: &str = r#"def nwidget(n):
+    return n
+
+
+a = ("{nwidget} "
+     "x").format(nwidget=1)
+b = "{nwidget}" " y".format(nwidget=2)
+c = (
+    "{nwidget}"  # the field
+    "{n}"
+).format_map({'nwidget': 3, 'n': 4})
+d = "{nwidget}"
+print(a, b, c, d)
+"#;
+
+#[test]
+fn a_python_format_string_of_adjacent_or_grouped_literals_lists_its_fields() {
+    // The literals of `("{nwidget} " "x")` are one string at run time, and `.format` fills all
+    // of it: renaming the keyword alone raised KeyError under a COMPLETE plan.
+    for (name, source) in [
+        ("bulk-format-group", PYTHON_GROUPED.to_owned()),
+        (
+            "bulk-format-group-crlf",
+            PYTHON_GROUPED.replace('\n', "\r\n"),
+        ),
+    ] {
+        let root = repository(name, &[("scripts/fx_group.py", source.as_str())]);
+        let arguments = replace("\\bnwidget\\b", "ngadget", "scripts/");
+        let planned = plan_everything(&root, &arguments);
+        assert_eq!(
+            text(&planned, "completeness"),
+            "PARTIAL",
+            "{name}: {planned:?}"
+        );
+        assert_eq!(
+            uncertain(&planned),
+            [
+                "scripts/fx_group.py:5 MAYBE_INTERPOLATION",
+                "scripts/fx_group.py:7 MAYBE_INTERPOLATION",
+                "scripts/fx_group.py:9 MAYBE_INTERPOLATION",
+            ],
+            "{name}: {planned:?}"
+        );
+        remove_fixture_path(&root);
+    }
+}
