@@ -2175,6 +2175,40 @@ mod tests {
         assert_eq!(kept_reason(&answer), super::UNTYPED, "{answer:?}");
     }
 
+    /// A repeated run inside a `const` or `static` initializer, or inside a `const { .. }` block
+    /// of a function, is in const context, where a plain helper could not be called. It is never
+    /// a window: windows are runs of a function body's own statements.
+    #[test]
+    fn a_run_in_a_const_initializer_or_a_const_block_is_never_a_window() {
+        let block = |tail: &str| {
+            format!(
+                "{{\n    let base: u32 = 1 + 1;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n    {tail}\n}}"
+            )
+        };
+        let source = format!(
+            "pub const A: u32 = {};\n\npub static B: u32 = {};\n\npub fn pc(x: u32) -> u32 {{\n    let tag: u32 = const {};\n    tag + x\n}}\n\npub fn pd(x: u32) -> u32 {{\n    let tag: u32 = const {};\n    tag * x\n}}\n",
+            block("total + 1"),
+            block("total * 2"),
+            block("total - 1").replace('\n', "\n    "),
+            block("total - 2").replace('\n', "\n    "),
+        );
+        for (name, text) in [
+            ("win-const-context", source.clone()),
+            ("win-const-context-crlf", source.replace('\n', "\r\n")),
+        ] {
+            let answer = answer_for(
+                name,
+                &[("src/lib.rs", "pub mod cc;\n"), ("src/cc.rs", &text)],
+            );
+            assert_eq!(
+                answer.get("status").and_then(Value::as_str),
+                Some("NO_EDITS"),
+                "{answer:?}"
+            );
+            assert!(answer.get("plan").is_none(), "{answer:?}");
+        }
+    }
+
     #[test]
     fn a_window_in_a_target_feature_fn_stays() {
         let source = format!(
