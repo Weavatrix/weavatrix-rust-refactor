@@ -86,6 +86,38 @@ impl PlanNotes {
         self.completeness == Some("PARTIAL")
     }
 
+    /// A preview's `next`: a `PARTIAL` plan first says what applying it leaves open, naming only
+    /// the notes it carries — uncertain references, warnings, or both.
+    pub(super) fn preview_next(&self, next: &str) -> String {
+        if !self.partial() {
+            return next.to_owned();
+        }
+        let open = match (self.uncertain_total > 0, !self.warnings.is_empty()) {
+            (true, true) => "its uncertainReferences and what its warnings name",
+            (true, false) => "its uncertainReferences",
+            (false, true) => "what its warnings name",
+            (false, false) => "what it does not say",
+        };
+        format!("the plan is PARTIAL: applying it leaves {open} open. To apply anyway, {next}")
+    }
+
+    /// An apply's `next`: after a `PARTIAL` plan, what it left as it was, then `next`.
+    pub(super) fn applied_next(&self, next: &str) -> String {
+        if !self.partial() {
+            return next.to_owned();
+        }
+        let left = if self.uncertain_total > 0 {
+            "the uncertainReferences it lists were not changed and may still need it"
+        } else if self.warnings.is_empty() {
+            "it did not say what it left open"
+        } else {
+            "what its warnings name is still open"
+        };
+        format!("the plan was PARTIAL: {left}; build and test. {next}")
+            .trim_end()
+            .to_owned()
+    }
+
     /// Writes the notes into an answer: `completeness`, `uncertainReferences` (capped),
     /// `uncertainReferenceCount`, `uncertainReferencesTruncated`, and `warnings` — the plan's
     /// own first, then `own`, which are the applier's.
@@ -284,15 +316,7 @@ pub(super) fn repeat_on_apply(answer: &mut Value, notes: &Value) {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        object.insert(
-            "next".to_owned(),
-            format!(
-                "the plan was PARTIAL: the uncertainReferences it lists were not changed and may \
-                 still need it; build and test. {next}"
-            )
-            .trim_end()
-            .into(),
-        );
+        object.insert("next".to_owned(), read.applied_next(&next).into());
     }
 }
 
@@ -397,5 +421,53 @@ mod tests {
         let mut refused = json!({"status": "STALE"});
         repeat_on_apply(&mut refused, &json!({"completeness": "PARTIAL"}));
         assert!(refused.get("completeness").is_none());
+    }
+
+    #[test]
+    fn a_partial_plans_next_names_only_the_notes_it_carries() {
+        let read = |plan: Value| PlanNotes::read(&plan);
+        let warned = read(json!({"completeness": "PARTIAL",
+                                 "warnings": ["SYNTAX_CHECK_LEXICAL_ONLY"]}));
+        assert!(!warned.preview_next("go").contains("uncertainReferences"));
+        assert!(warned.preview_next("go").contains("what its warnings name"));
+        assert!(!warned.applied_next("go").contains("uncertainReferences"));
+        let listed = read(json!({"completeness": "PARTIAL", "uncertainReferences": [{"line": 1}]}));
+        assert!(
+            listed
+                .preview_next("go")
+                .contains("leaves its uncertainReferences open")
+        );
+        assert!(
+            listed
+                .applied_next("go")
+                .contains("the uncertainReferences it lists")
+        );
+        let both = read(
+            json!({"completeness": "PARTIAL", "uncertainReferences": [{"line": 1}],
+                               "warnings": ["SIGNATURE_CHANGED"]}),
+        );
+        assert!(
+            both.preview_next("go")
+                .contains("its uncertainReferences and what its warnings name")
+        );
+        let bare = read(json!({"completeness": "PARTIAL"}));
+        assert!(!bare.preview_next("go").contains("uncertainReferences"));
+        assert!(!bare.applied_next("go").contains("uncertainReferences"));
+        let complete = read(json!({"completeness": "COMPLETE"}));
+        assert_eq!(complete.preview_next("go"), "go");
+        assert_eq!(complete.applied_next("go"), "go");
+        let mut applied = json!({"status": "APPLIED", "next": "undo."});
+        repeat_on_apply(
+            &mut applied,
+            &json!({"completeness": "PARTIAL", "warnings": ["SYNTAX_CHECK_LEXICAL_ONLY"]}),
+        );
+        let next = applied
+            .get("next")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            next.starts_with("the plan was PARTIAL") && !next.contains("uncertainReferences"),
+            "{next}"
+        );
     }
 }
