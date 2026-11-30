@@ -54,7 +54,127 @@ pub(crate) fn rust(source: &str, comments: &[(usize, usize)]) -> Vec<DocTest> {
             .filter(|&&(start, end)| is_block_doc(source.get(start..end).unwrap_or_default()))
             .flat_map(|&(start, end)| block_doc_tests(source, start, end)),
     );
+    tests.extend(indented_tests(source));
     tests
+}
+
+/// One line of a `///` or `//!` doc comment, for [`indented_tests`].
+struct DocLine {
+    start: usize,
+    end: usize,
+    /// Its leading blanks after the marker (a tab counts four), `None` for a blank line.
+    indent: Option<usize>,
+    /// The text after those blanks.
+    text: (usize, usize),
+}
+
+/// The indented code blocks of the line doc comments. Markdown makes four spaces of indent after
+/// a blank line a code block, and rustdoc compiles such a block as Rust just like a fenced one:
+/// `///     assert_eq!(f(1), 2);` is a doc test.
+///
+/// The indent is counted from the least indented line of the comment, as rustdoc strips it. A
+/// block opens after a blank line, never inside a list item, and ends at the first line less
+/// indented than that; a fenced block is never read as indented code.
+fn indented_tests(source: &str) -> Vec<DocTest> {
+    let mut tests = Vec::new();
+    let mut comment: Vec<DocLine> = Vec::new();
+    for (start, end) in lines(source, 0, source.len()) {
+        if let Some(line) = doc_line(source, start, end) {
+            comment.push(line);
+        } else if !comment.is_empty() {
+            indented_in(source, &comment, &mut tests);
+            comment.clear();
+        }
+    }
+    indented_in(source, &comment, &mut tests);
+    tests
+}
+
+/// The marker-stripped reading of a `///` or `//!` line, `None` for any other line.
+fn doc_line(source: &str, start: usize, end: usize) -> Option<DocLine> {
+    let line = source.get(start..end)?;
+    let at = line.len() - line.trim_start().len();
+    let after = &line[at..];
+    if !((after.starts_with("///") && !after.starts_with("////")) || after.starts_with("//!")) {
+        return None;
+    }
+    let content = start + at + 3;
+    let text = source.get(content..end)?;
+    let mut indent = 0;
+    let mut offset = 0;
+    for byte in text.bytes() {
+        match byte {
+            b' ' => indent += 1,
+            b'\t' => indent += 4,
+            _ => break,
+        }
+        offset += 1;
+    }
+    let blank = offset == text.len();
+    Some(DocLine {
+        start,
+        end,
+        indent: (!blank).then_some(indent),
+        text: (content + offset, end),
+    })
+}
+
+/// The indented code blocks of one doc comment's lines, added to `tests`.
+fn indented_in(source: &str, comment: &[DocLine], tests: &mut Vec<DocTest>) {
+    let least = comment.iter().filter_map(|line| line.indent).min();
+    let Some(least) = least else {
+        return;
+    };
+    let mut current = DocTest::default();
+    let mut fence: Option<&str> = None;
+    let mut after_blank = true;
+    let mut in_list = false;
+    for line in comment {
+        let Some(indent) = line.indent else {
+            after_blank = true;
+            continue;
+        };
+        let text = source.get(line.text.0..line.text.1).unwrap_or_default();
+        if let Some(open) = fence {
+            if text.starts_with(open) {
+                fence = None;
+            }
+        } else if indent - least >= 4 && (after_blank || !current.code.is_empty()) {
+            if !in_list && let Some(range) = line_doc_code(source, line.start, line.end) {
+                current.code.push(range);
+            }
+        } else {
+            if !current.code.is_empty() {
+                tests.push(std::mem::take(&mut current));
+            }
+            if let Some(open) = ["```", "~~~"]
+                .into_iter()
+                .find(|open| text.starts_with(open))
+            {
+                fence = Some(open);
+            } else if list_item(text) {
+                in_list = true;
+            } else if after_blank && indent == least {
+                in_list = false;
+            }
+        }
+        after_blank = false;
+    }
+    if !current.code.is_empty() {
+        tests.push(current);
+    }
+}
+
+/// Whether a line of Markdown opens a list item: `- `, `* `, `+ `, `1. ` or `1) `.
+fn list_item(text: &str) -> bool {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = &text[digits..];
+    if digits > 0 {
+        return rest.starts_with(". ") || rest.starts_with(") ");
+    }
+    ["- ", "* ", "+ "]
+        .iter()
+        .any(|marker| rest.starts_with(marker))
 }
 
 /// The code of one `///` or `//!` line of a doc test: after the marker, and after the `#` of a
@@ -253,6 +373,18 @@ mod tests {
                 " assert_eq!(dwidget(1), 2);",
                 "#[derive(Debug)] struct S;"
             ]
+        );
+    }
+
+    #[test]
+    fn an_indented_block_is_a_doc_test_unless_a_paragraph_a_list_or_a_fence_holds_it() {
+        let source = "/// Adds one.\r\n///\r\n///     dwidget(1);\r\n///     # use dwidget;\r\n///\r\n///     dwidget(2);\r\n/// text\r\n///     dwidget(3) goes on with the paragraph\r\n///\r\n/// - item\r\n///\r\n///     dwidget(4) is in the item\r\n///\r\n/// ```text\r\n///\r\n///     dwidget(5)\r\n/// ```\r\n//! \tdwidget(6) is not after a blank line\r\npub fn dwidget() {}\r\n///\r\n///     dwidget(7); // the least indent is this block's own\r\nfn other() {}\r\n";
+        let tests = rust(source, &[]);
+        // (the last comment's only line sets its own least indent: a paragraph, no code)
+        assert_eq!(tests.len(), 1, "{tests:?}");
+        assert_eq!(
+            texts(source, &tests[0].code),
+            ["     dwidget(1);", " use dwidget;", "     dwidget(2);"]
         );
     }
 

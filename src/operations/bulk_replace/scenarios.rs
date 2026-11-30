@@ -757,3 +757,57 @@ fn a_python_format_string_of_adjacent_or_grouped_literals_lists_its_fields() {
         remove_fixture_path(&root);
     }
 }
+
+const RUST_INDENTED: &str = r"/// Adds one.
+///
+///     assert_eq!(fixture::fx_ind::dwidget(1), 2);
+///
+/// - an item
+///
+///     dwidget(7) goes on with the item, and is no code.
+pub fn dwidget(n: u32) -> u32 {
+    n + 1
+}
+";
+
+#[test]
+fn an_indented_rust_doc_block_is_a_doc_test_too() {
+    // rustdoc compiles four spaces of indent after a blank line as Rust, like a fenced block.
+    for (name, source) in [
+        ("bulk-doc-indented", RUST_INDENTED.to_owned()),
+        (
+            "bulk-doc-indented-crlf",
+            RUST_INDENTED.replace('\n', "\r\n"),
+        ),
+    ] {
+        let root = fixture_repository(
+            name,
+            &[
+                ("Cargo.toml", MANIFEST),
+                ("src/lib.rs", "pub mod fx_ind;\n"),
+                ("src/fx_ind.rs", source.as_str()),
+            ],
+        );
+        let arguments = replace("\\bdwidget\\b", "dgadget", "src/fx_ind.rs");
+        let found = call(&root, &arguments);
+        assert_eq!(
+            lines(&found),
+            ["src/fx_ind.rs:3 DOC_TEST", "src/fx_ind.rs:8 CODE"],
+            "{name}: {found:?}"
+        );
+        let planned = plan_everything(&root, &arguments);
+        assert_eq!(
+            text(&planned, "completeness"),
+            "COMPLETE",
+            "{name}: {planned:?}"
+        );
+        apply(&root, &planned);
+        let after = read(&root, "src/fx_ind.rs");
+        assert!(
+            after.contains("///     assert_eq!(fixture::fx_ind::dgadget(1), 2);"),
+            "{after}"
+        );
+        assert!(after.contains("///     dwidget(7) goes on"), "{after}");
+        remove_fixture_path(&root);
+    }
+}
