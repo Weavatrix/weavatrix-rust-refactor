@@ -20,7 +20,7 @@ use blazingly_json::{Value, json};
 use weavatrix_refactor_plan::weavatrix_edit::LineIndex;
 use weavatrix_refactor_plan::{LineIndexLimits, PositionEncoding, TextEdit, TextRange};
 use weavatrix_worktree::{
-    CreateFile, DeleteFile, FileEdit, OperationKind, RenameFile, RetainedApplyReport, Sha256Hash,
+    CreateFile, DeleteFile, FileEdit, OperationChange, OperationKind, RenameFile, Sha256Hash,
     WorktreeOperation, WorktreePlan,
 };
 
@@ -87,13 +87,13 @@ type States = (
     Vec<Value>,
 );
 
-/// The before and after state of every path, from the worktree's own report: a source's old
-/// hash, a destination's new one; a rename source or a delete ends absent unless another
-/// operation writes it.
-fn states(report: &RetainedApplyReport) -> States {
+/// The before and after state of every path, from the worktree's own projection of the prepared
+/// transaction (the same changes its commit reports): a source's old hash, a destination's new
+/// one; a rename source or a delete ends absent unless another operation writes it.
+fn states(changes: &[OperationChange]) -> States {
     let mut paths: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     let mut renames = Vec::new();
-    for change in report.apply().files() {
+    for change in changes {
         let old = change.old_sha256().map(|hash| hash.to_string());
         let new = change.new_sha256().map(|hash| hash.to_string());
         match (
@@ -121,21 +121,30 @@ fn states(report: &RetainedApplyReport) -> States {
     (paths, renames)
 }
 
-/// Writes the ledger of a commit that succeeded, with `dirs` the directories made for it.
+/// Writes the ledger of the prepared transaction `undo` (the undo id of a retained commit is its
+/// transaction id) before it commits, with `changes` the worktree's projection of it and `dirs`
+/// the directories made for it.
 ///
-/// A path's before bytes are kept only when they hash to what the worktree says it replaced, so
+/// Written before the commit so that whenever the retained commit exists, its ledger — its
+/// sequence number, every path's before and after state — exists too: a process killed right
+/// after the commit leaves nothing for the next call to guess. A commit that then fails drops
+/// it again ([`super::journal::forget_undo`]); one that recovery rolls back is forgotten by
+/// recovery's reconcile.
+///
+/// A path's before bytes are kept only when they hash to what the worktree says it replaces, so
 /// a file changed between the capture and the commit is never "restored" to the wrong bytes;
 /// such a ledger is marked incomplete. Best effort: a ledger that cannot be written leaves the
 /// apply with the worktree's exact, identity-bound rollback only. Returns whether it was
 /// written.
 pub(super) fn record(
     root: &Path,
-    report: &RetainedApplyReport,
+    undo: &str,
+    operation: &str,
+    changes: &[OperationChange],
     capture: Capture,
     dirs: &[String],
 ) -> bool {
-    let undo = report.undo_id().as_str();
-    let (states, renames) = states(report);
+    let (states, renames) = states(changes);
     let mut captured = capture.0;
     let mut blobs = Vec::new();
     let mut complete = true;
@@ -167,8 +176,8 @@ pub(super) fn record(
         "schema": SCHEMA,
         "undoId": undo,
         "sequence": sequence,
-        "operation": report.apply().operation(),
-        "transactionId": report.apply().transaction_id(),
+        "operation": operation,
+        "transactionId": undo,
         "createdDirectories": dirs,
         "complete": complete,
         "paths": paths,

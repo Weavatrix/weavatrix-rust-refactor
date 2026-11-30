@@ -186,3 +186,50 @@ fn applies_no_ledger_or_journal_can_order_are_reported_not_hidden() {
         "{refused:?}"
     );
 }
+
+/// A retained apply that neither the apply-order file nor a ledger names was not made through
+/// this crate (it records both before every commit). The file alone cannot say whether it came
+/// before or after the applies it records, so no older apply is rolled back in its place.
+#[test]
+fn a_receipt_neither_the_journal_nor_a_ledger_names_is_never_skipped() {
+    let root = repository("unrecorded");
+    let older = apply(&root, &edit_plan("src/other.rs", OTHER, "2", "20"));
+    let tree = weavatrix_worktree::Worktree::open(&root).expect("worktree");
+    let edit = weavatrix_worktree::FileEdit::new(
+        "src/token.rs",
+        weavatrix_worktree::Sha256Hash::compute(TOKEN.as_bytes()).to_string(),
+        vec![weavatrix_refactor_plan::TextEdit::replace(
+            weavatrix_refactor_plan::TextRange::new(
+                weavatrix_refactor_plan::Position::new(1, 21),
+                weavatrix_refactor_plan::Position::new(1, 27),
+            ),
+            "5 * 60",
+            "7 * 60",
+            "EXACT_LSP",
+        )],
+    );
+    let newer = tree
+        .apply_plan_retained(
+            &weavatrix_worktree::WorktreePlan::new(
+                "hand_edit",
+                vec![weavatrix_worktree::WorktreeOperation::Modify(edit)],
+            ),
+            weavatrix_worktree::UndoRetention::default(),
+        )
+        .expect("a commit made outside this crate")
+        .undo_id()
+        .as_str()
+        .to_owned();
+    drop(tree);
+
+    let refused = rollback(&root);
+    assert_eq!(status(&refused), "ROLLBACK_INCOMPLETE", "{refused:?}");
+    assert_eq!(refused.get("undated"), Some(&json!([newer])), "{refused:?}");
+    assert_eq!(refused.get("dated"), Some(&json!([older])), "{refused:?}");
+    assert!(refused.get("manualStep").is_some(), "{refused:?}");
+    assert!(
+        read(&root, "src/other.rs").contains("20"),
+        "nothing rolled back"
+    );
+    assert!(read(&root, "src/token.rs").contains("7 * 60"));
+}

@@ -134,7 +134,7 @@ fn unprovable(order: &super::journal::ApplyOrder) -> Value {
              None was rolled back: rolling back the wrong one would undo an older change \
              underneath a newer one. Their changes are still applied.",
             if order.journal == super::journal::JournalState::Present {
-                "present but records none of them"
+                "present but does not record those"
             } else {
                 order.journal.describe()
             },

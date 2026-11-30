@@ -456,11 +456,12 @@ pub(super) struct ApplyOrder {
 
 impl ApplyOrder {
     /// The apply to roll back: the newest whose place is proven. An apply of unknown age could
-    /// be newer than all of them, so none is chosen while one exists — unless the apply-order
-    /// file is readable, in which case the newest it records is (an apply it does not record
-    /// was made before it was kept).
+    /// be newer than all of them, so none is chosen while one exists — even when the apply-order
+    /// file is readable: this crate records an apply's place and ledger before its commit, so a
+    /// retained apply neither of them names was not made through it, and the file alone cannot
+    /// say whether it came before or after the applies it records.
     pub(super) fn latest(&self) -> Option<&String> {
-        if self.unordered.is_empty() || self.journal == JournalState::Present {
+        if self.unordered.is_empty() {
             self.ordered.last()
         } else {
             None
@@ -470,7 +471,7 @@ impl ApplyOrder {
     /// The receipts that may be evicted, first to last: spent ones, then the oldest proven.
     pub(super) fn evictable(&self) -> Vec<String> {
         let mut evictable = self.spent.clone();
-        if self.unordered.is_empty() || self.journal == JournalState::Present {
+        if self.unordered.is_empty() {
             evictable.extend(self.ordered.iter().cloned());
         }
         evictable
@@ -481,7 +482,8 @@ impl ApplyOrder {
 ///
 /// The content ledgers' sequence numbers decide when every retained apply has one; they survive
 /// a lost or damaged `refactor-journal.json`. Otherwise the journal's order decides for the
-/// applies it records. A single retained apply is its own order. Spent receipts take no place.
+/// applies it records, and one neither names is unordered. A single retained apply is its own
+/// order. Spent receipts take no place.
 pub(super) fn apply_order(root: &Path, receipt_ids: &[String]) -> ApplyOrder {
     let (journal, state) = load_state(root);
     let sequences = ledgers(root)
@@ -815,8 +817,9 @@ mod tests {
         );
         let dirs = forget_undo(&root, &newer);
         assert_eq!(dirs, vec!["src/deep".to_owned()]);
+        // Its receipt went with it.
         assert_eq!(
-            latest_undo(&root, &receipts).as_deref(),
+            latest_undo(&root, &receipts[..1]).as_deref(),
             Some(older.as_str())
         );
     }
@@ -845,6 +848,20 @@ mod tests {
         assert!(!root.join(".weavatrix/refactor-ledger").join(&id).exists());
         let ignore = std::fs::read_to_string(root.join(".weavatrix/.gitignore")).expect("ignore");
         assert!(ignore.contains("/refactor-ledger/") && !ignore.contains("\n*\n"));
+    }
+
+    /// The apply-order file alone never places a receipt it does not name: such a receipt could
+    /// be newer than every apply it records.
+    #[test]
+    fn a_receipt_the_journal_does_not_name_leaves_no_apply_provably_newest() {
+        let root = root("unrecorded");
+        let (recorded, unrecorded) = ("1".repeat(32), "2".repeat(32));
+        note_apply(&root, &recorded, &[]);
+        let order = apply_order(&root, &[recorded, unrecorded.clone()]);
+        assert_eq!(order.journal, JournalState::Present);
+        assert_eq!(order.unordered, vec![unrecorded]);
+        assert!(order.latest().is_none());
+        assert!(order.evictable().is_empty());
     }
 
     #[test]

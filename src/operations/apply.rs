@@ -972,17 +972,14 @@ pub(super) fn commit_retained(
     operations: &WorktreePlan,
     dirs: &[String],
 ) -> Result<Committed, CommitFailure> {
-    // The bytes each path holds now, for the content ledger: the apply replaces them.
-    let mut capture = super::apply_ledger::capture(root, operations);
-    let (result, recovered) = match retain(root, tree, operations) {
+    let (result, recovered) = match retain(root, tree, operations, dirs) {
         Err(RetainFailure::Tree(error)) if super::apply_recovery::needs_recovery(&error) => {
             match super::apply_recovery::recover(root, tree) {
                 Err(refusal) => return Err(CommitFailure::Refused(refusal)),
                 Ok(recovery) => {
                     let recovered = recovery.map(|recovery| recovery.value);
                     if error.phase() == TransactionPhase::Lock {
-                        capture = super::apply_ledger::capture(root, operations);
-                        (retain(root, tree, operations), recovered)
+                        (retain(root, tree, operations, dirs), recovered)
                     } else {
                         (Err(RetainFailure::Tree(error)), recovered)
                     }
@@ -993,8 +990,9 @@ pub(super) fn commit_retained(
     };
     match result {
         Ok((report, evicted)) => {
+            // Recorded before the commit; repeated so the order is right whatever happened
+            // to the file between (it rewrites nothing that is already there).
             super::journal::note_apply(root, report.undo_id().as_str(), dirs);
-            super::apply_ledger::record(root, &report, capture, dirs);
             Ok(Committed {
                 report,
                 recovered,
@@ -1021,13 +1019,14 @@ fn retain(
     root: &Path,
     tree: &Worktree,
     operations: &WorktreePlan,
+    dirs: &[String],
 ) -> Result<(weavatrix_worktree::RetainedApplyReport, Vec<Value>), RetainFailure> {
     let retention = UndoRetention::default();
     let mut evicted = Vec::new();
     let mut planned = false;
     let mut attempts = super::apply_capacity::limits().0.saturating_add(1);
     loop {
-        let error = match tree.apply_plan_retained(operations, retention) {
+        let error = match commit_recorded(root, tree, operations, dirs, retention) {
             Ok(report) => return Ok((report, evicted)),
             Err(error) => error,
         };
@@ -1056,6 +1055,56 @@ fn retain(
             None => return Err(RetainFailure::Tree(error)),
         }
     }
+}
+
+/// Prepares `operations`, records the apply's place in the order and its content ledger under
+/// the transaction's id — which is the undo id the retained commit will carry — and returns the
+/// prepared transaction for the commit.
+///
+/// Everything this crate keeps about an apply is written before the commit, so a process
+/// killed at any point after the commit leaves the order and the ledger in place; nothing is
+/// decided later from the apply-order file alone. A commit that does not happen drops them
+/// again: [`commit_recorded`] when it fails cleanly, recovery's reconcile when it was
+/// interrupted.
+fn begin_recorded(
+    root: &Path,
+    tree: &Worktree,
+    operations: &WorktreePlan,
+    dirs: &[String],
+) -> Result<weavatrix_worktree::PreparedWorktreeTransaction, WorktreeError> {
+    let prepared = tree.prepare_plan(operations)?;
+    let undo = prepared.transaction_id().to_owned();
+    // The bytes each path holds now, under the worktree's lock: the apply replaces them.
+    let capture = super::apply_ledger::capture(root, operations);
+    super::apply_ledger::record(
+        root,
+        &undo,
+        prepared.preview().operation(),
+        prepared.preview().files(),
+        capture,
+        dirs,
+    );
+    super::journal::note_apply(root, &undo, dirs);
+    Ok(prepared)
+}
+
+/// One retained commit with its bookkeeping written first ([`begin_recorded`]).
+fn commit_recorded(
+    root: &Path,
+    tree: &Worktree,
+    operations: &WorktreePlan,
+    dirs: &[String],
+    retention: UndoRetention,
+) -> Result<weavatrix_worktree::RetainedApplyReport, WorktreeError> {
+    let prepared = begin_recorded(root, tree, operations, dirs)?;
+    let undo = prepared.transaction_id().to_owned();
+    prepared.commit_retained(retention).inspect_err(|error| {
+        // A refusal that needs no recovery left no receipt: the apply never happened. Its
+        // directories are the caller's to remove.
+        if !super::apply_recovery::needs_recovery(error) {
+            super::journal::forget_undo(root, &undo);
+        }
+    })
 }
 
 /// The `APPLIED` answer: what was written, how to undo it, and the directories made for it.
@@ -1435,4 +1484,163 @@ fn reject_linked_ancestor(root: &Path, parent: &Path) -> Result<(), Value> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{begin_recorded, commit_retained};
+    use blazingly_json::Value;
+    use std::path::Path;
+    use weavatrix_refactor_plan::{Position, TextEdit, TextRange};
+    use weavatrix_worktree::{
+        FileEdit, RenameFile, Sha256Hash, UndoRetention, Worktree, WorktreeOperation, WorktreePlan,
+    };
+
+    const TOKEN: &str = "pub const TTL: u64 = 5 * 60;\n";
+    const OTHER: &str = "pub fn other() -> u32 {\n    2\n}\n";
+
+    fn sha(text: &str) -> String {
+        Sha256Hash::compute(text.as_bytes()).to_string()
+    }
+
+    fn read(root: &Path, path: &str) -> String {
+        std::fs::read_to_string(root.join(path)).expect("readable")
+    }
+
+    /// Replaces `before` with `after` on the first line of `path` holding it.
+    fn modify(root: &Path, path: &str, before: &str, after: &str) -> WorktreePlan {
+        let text = read(root, path);
+        let (line, column) = text
+            .lines()
+            .enumerate()
+            .find_map(|(index, line)| line.find(before).map(|column| (index, column)))
+            .expect("before text present");
+        let line = u32::try_from(line + 1).expect("line");
+        let start = u32::try_from(column).expect("column");
+        let end = start + u32::try_from(before.len()).expect("width");
+        WorktreePlan::new(
+            "hand_edit",
+            vec![WorktreeOperation::Modify(FileEdit::new(
+                path,
+                sha(&text),
+                vec![TextEdit::replace(
+                    TextRange::new(Position::new(line, start), Position::new(line, end)),
+                    before,
+                    after,
+                    "EXACT_LSP",
+                )],
+            ))],
+        )
+    }
+
+    fn committed(root: &Path, tree: &Worktree, plan: &WorktreePlan) -> String {
+        match commit_retained(root, tree, plan, &[]) {
+            Ok(committed) => committed.report.undo_id().as_str().to_owned(),
+            Err(failure) => panic!(
+                "the apply commits: {:?}",
+                failure.answer(super::failure, None)
+            ),
+        }
+    }
+
+    fn rollback(root: &Path) -> Value {
+        super::super::apply_rollback::rollback_last_apply(root, true)
+    }
+
+    fn field<'value>(answer: &'value Value, key: &str) -> &'value str {
+        answer.get(key).and_then(Value::as_str).unwrap_or_default()
+    }
+
+    /// The kill point right after weavatrix-worktree's retained commit returned: everything this
+    /// crate keeps about the apply was written before the commit, so the newest apply is still
+    /// the first rolled back — on the same file (where undoing the older one first could never
+    /// succeed) and on another.
+    #[test]
+    fn a_kill_right_after_the_retained_commit_leaves_the_newest_apply_first_in_line() {
+        for same_file in [true, false] {
+            let root = crate::test_support::fixture_repository(
+                "kill-after-commit",
+                &[("src/token.rs", TOKEN), ("src/other.rs", OTHER)],
+            );
+            let tree = Worktree::open(&root).expect("worktree");
+            let older_path = if same_file {
+                "src/token.rs"
+            } else {
+                "src/other.rs"
+            };
+            let (before, after) = if same_file {
+                ("5 * 60", "6 * 60")
+            } else {
+                ("    2", "    3")
+            };
+            let older = committed(&root, &tree, &modify(&root, older_path, before, after));
+            let newer_plan = if same_file {
+                modify(&root, "src/token.rs", "6 * 60", "7 * 60")
+            } else {
+                modify(&root, "src/token.rs", "5 * 60", "7 * 60")
+            };
+            let prepared = begin_recorded(&root, &tree, &newer_plan, &[]).expect("prepared");
+            let newer = prepared
+                .commit_retained(UndoRetention::default())
+                .expect("committed")
+                .undo_id()
+                .as_str()
+                .to_owned();
+            // The process dies here: nothing after the commit runs.
+            drop(tree);
+
+            let first = rollback(&root);
+            assert_eq!(field(&first, "status"), "ROLLED_BACK", "{first:?}");
+            assert_eq!(field(&first, "undoId"), newer, "{first:?}");
+            let second = rollback(&root);
+            assert_eq!(field(&second, "status"), "ROLLED_BACK", "{second:?}");
+            assert_eq!(field(&second, "undoId"), older, "{second:?}");
+            assert_eq!(read(&root, "src/token.rs"), TOKEN);
+            assert_eq!(read(&root, "src/other.rs"), OTHER);
+        }
+    }
+
+    /// The kill point after the bookkeeping and before the commit: recovery discards the staging
+    /// and its reconcile forgets the apply that never happened, its ledger and the directory made
+    /// for it; the completed apply before it is the one rolled back.
+    #[test]
+    fn a_kill_before_the_commit_leaves_no_trace_of_the_apply_after_recovery() {
+        let root = crate::test_support::fixture_repository(
+            "kill-before-commit",
+            &[("src/token.rs", TOKEN), ("src/other.rs", OTHER)],
+        );
+        let tree = Worktree::open(&root).expect("worktree");
+        let older = committed(
+            &root,
+            &tree,
+            &modify(&root, "src/token.rs", "5 * 60", "6 * 60"),
+        );
+        std::fs::create_dir_all(root.join("moved/deep")).expect("made for the rename");
+        let dirs = ["moved".to_owned(), "moved/deep".to_owned()];
+        let rename = WorktreePlan::new(
+            "move_file",
+            vec![WorktreeOperation::Rename(RenameFile::new(
+                "src/other.rs",
+                "moved/deep/other.rs",
+                sha(OTHER),
+            ))],
+        );
+        let prepared = begin_recorded(&root, &tree, &rename, &dirs).expect("prepared");
+        let abandoned = prepared.transaction_id().to_owned();
+        // The process dies here, before the commit.
+        drop(prepared);
+        drop(tree);
+
+        let rolled = rollback(&root);
+        assert_eq!(field(&rolled, "status"), "ROLLED_BACK", "{rolled:?}");
+        assert_eq!(field(&rolled, "undoId"), older, "{rolled:?}");
+        assert_eq!(read(&root, "src/token.rs"), TOKEN);
+        assert_eq!(read(&root, "src/other.rs"), OTHER);
+        assert!(!root.join("moved").exists(), "the directory made for it");
+        assert!(super::super::journal::ledger(&root, &abandoned).is_none());
+        assert!(
+            !super::super::journal::recorded_undos(&root).contains(&abandoned),
+            "the apply that never happened is not in the order"
+        );
+    }
 }
