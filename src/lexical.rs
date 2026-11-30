@@ -267,6 +267,22 @@ pub fn reading(path: &str, source: &str) -> Reading {
     }
 }
 
+/// Where the JSX of a script file is — its tags and its `{...}` expression containers — or
+/// `None` for a file that cannot hold JSX (`.ts`, `.py`, ...). A tag's names (the element's, its
+/// attributes') are code no binding is read through, unless the element is a component; a
+/// container is an expression, never an object literal.
+#[must_use]
+pub(crate) fn jsx_layout(path: &str, source: &str) -> Option<JsxLayout> {
+    match language_of(path) {
+        Some(language @ (Language::JavaScript | Language::TypeScript))
+            if jsx::allowed(extension(path).unwrap_or_default()) =>
+        {
+            Some(jsx::layout(source, language))
+        }
+        _ => None,
+    }
+}
+
 /// The regions of `source` as the language of `path`; Rust through `proc_macro2` on a thread of
 /// its own, the tokenizer when that lexer refuses the file.
 fn classify(path: &str, source: &str) -> Vec<Region> {
@@ -1486,6 +1502,8 @@ fn trivia_fields(
 
 mod jsx;
 mod markup;
+
+pub(crate) use jsx::Layout as JsxLayout;
 
 #[cfg(test)]
 mod tests;

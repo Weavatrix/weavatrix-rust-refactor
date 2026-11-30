@@ -309,9 +309,10 @@ fn rename_symbol_a_name_only_graph_edge_is_not_resolved() {
 
 #[test]
 fn rename_symbol_a_site_only_a_name_match_places_is_lexical_and_keeps_the_plan_partial() {
-    // The call in main.py reaches the function through the package's re-export: the graph's
-    // edge only matched the name, and the bare value use beside it means no scope proves the
-    // call either. It is renamed with its import, labelled for what it is, and listed.
+    // The call in main.py reaches the function as a member of a package that re-exports it:
+    // the graph's edge only matched the name, and the package's name is also passed as a value,
+    // so nothing proves `pkg` is still that package where the member is read. It is renamed,
+    // labelled for what it is, and listed.
     let root = repository(
         "rename-name-match",
         &[
@@ -322,7 +323,7 @@ fn rename_symbol_a_site_only_a_name_match_places_is_lexical_and_keeps_the_plan_p
             ),
             (
                 "main.py",
-                "from pkg import resolve_target\n\nprint(resolve_target(2))\nhandler = resolve_target\n",
+                "import pkg\n\nprint(pkg.resolve_target(2))\nprint(pkg)\n",
             ),
         ],
     );
@@ -340,9 +341,9 @@ fn rename_symbol_a_site_only_a_name_match_places_is_lexical_and_keeps_the_plan_p
         "a name match is never RESOLVED or EXTRACTED: {answer:?}"
     );
     assert_eq!(
-        provenance_at(&answer, "main.py", 1),
+        provenance_at(&answer, "pkg/__init__.py", 1),
         ["EXTRACTED"],
-        "the import is parsed: {answer:?}"
+        "the re-export is parsed: {answer:?}"
     );
     let open = assert_partial(&answer);
     assert!(

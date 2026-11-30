@@ -19,7 +19,7 @@ use crate::token::TokenStore;
 use blazingly_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use weavatrix_rust::RepositoryState;
-use weavatrix_worktree::{Worktree, WorktreeOperation, WorktreePlan};
+use weavatrix_worktree::Worktree;
 
 /// One requested rename, as the agent wrote it.
 struct Request {
@@ -113,6 +113,54 @@ fn chains(renames: &[Rename]) -> Vec<Value> {
     found
 }
 
+/// The refusal of the whole batch for one sub-rename that cannot be planned, carrying its cause.
+fn blocked(request: &Request, count: usize, cause: &Value) -> Value {
+    json!({
+        "status": "BLOCKED",
+        "reason": format!(
+            "{} could not be renamed, so none of the {count} renames were planned",
+            request.symbol
+        ),
+        "failed": {"symbol": request.symbol, "newName": request.new_name},
+        "cause": cause.clone(),
+    })
+}
+
+/// A Rust trait method the batch renames whole — the trait's declaration and every
+/// implementation, to one new name — has its `.name(..)` calls attributed once the whole batch
+/// is known: every `fn` such a call could reach in the repository is renamed with it. The first
+/// rename of each such trait method is planned again with its calls; the others keep theirs
+/// out, so no call is edited twice.
+fn attribute_trait_calls(
+    state: &RepositoryState,
+    requested: &[Request],
+    renames: &mut [Rename],
+) -> Result<(), Value> {
+    let groups = renames
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rename)| {
+            super::rename_calls::trait_group(state, rename, renames).map(|group| (index, group))
+        })
+        .collect::<Vec<_>>();
+    let mut done = BTreeSet::new();
+    for (index, group) in groups {
+        let (Some(request), Some(rename)) = (requested.get(index), renames.get(index)) else {
+            continue;
+        };
+        if !done.insert((rename.old_name.clone(), rename.new_name.clone())) {
+            continue;
+        }
+        let found =
+            super::rename_symbol::sites_in(state, &request.symbol, &request.new_name, Some(&group))
+                .map_err(|refusal| blocked(request, requested.len(), &refusal))?;
+        if let Some(slot) = renames.get_mut(index) {
+            *slot = found;
+        }
+    }
+    Ok(())
+}
+
 /// `rename_related_symbols`: one plan, one token, all or nothing.
 pub(super) fn rename_related_symbols(
     state: &RepositoryState,
@@ -131,19 +179,11 @@ pub(super) fn rename_related_symbols(
     for request in &requested {
         match sites(state, &request.symbol, &request.new_name) {
             Ok(found) => renames.push(found),
-            Err(refusal) => {
-                return json!({
-                    "status": "BLOCKED",
-                    "reason": format!(
-                        "{} could not be renamed, so none of the {} renames were planned",
-                        request.symbol,
-                        requested.len()
-                    ),
-                    "failed": {"symbol": request.symbol, "newName": request.new_name},
-                    "cause": refusal,
-                });
-            }
+            Err(refusal) => return blocked(request, requested.len(), &refusal),
         }
+    }
+    if let Err(refusal) = attribute_trait_calls(state, &requested, &mut renames) {
+        return refusal;
     }
 
     // Contradictions inside the batch, then clashes with what the tree already declares,
@@ -172,18 +212,9 @@ pub(super) fn rename_related_symbols(
         // it, so a batch never renames a declaration out from under its own call sites.
         for (rename, request) in renames.iter().zip(&requested) {
             if let Some(cause) = super::rename_calls::left_calls(state, rename, &renames)
-                .or_else(|| rename_checks::left_dangling(rename))
+                .or_else(|| rename_checks::left_unrenamed(rename, &renames))
             {
-                return json!({
-                    "status": "BLOCKED",
-                    "reason": format!(
-                        "{} could not be renamed, so none of the {} renames were planned",
-                        request.symbol,
-                        requested.len()
-                    ),
-                    "failed": {"symbol": request.symbol, "newName": request.new_name},
-                    "cause": cause,
-                });
+                return blocked(request, requested.len(), &cause);
             }
         }
     }
@@ -311,6 +342,10 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
 }
 
 /// Writes the batch atomically, keeping the previous contents for `rollback_last_apply`.
+///
+/// The write goes through the same writer as `rename_symbol`'s and `apply_edit_plan`'s, so the
+/// answer carries the same `syntaxGate`, line-ending report and notes of what the previewed
+/// batch left open.
 fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: &Batch) -> Value {
     let envelope = match read_envelope(&batch.plan) {
         Ok(envelope) => envelope,
@@ -333,6 +368,8 @@ fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: 
         Ok(recovery) => recovery.map(|recovery| recovery.value),
         Err(refusal) => return refusal,
     };
+    // What the preview said it left open rides beside its token; read before the token is spent.
+    let previewed = tokens.notes(presented);
     // The token is bound to the plan, and the plan was just recomputed from the current graph.
     // A batch whose sites moved therefore fails here rather than writing something else.
     // The lock is already held, so a busy repository does not spend the token, and neither do
@@ -341,41 +378,26 @@ fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: 
         super::apply_recovery::attach(&mut refusal, recovered.as_ref());
         return refusal;
     }
-    let worktree_plan = WorktreePlan::new(
-        envelope.operation.clone(),
-        envelope
-            .files
-            .iter()
-            .cloned()
-            .map(WorktreeOperation::Modify)
-            .collect(),
-    );
-    // The same writer as apply_edit_plan's: recovery, undo capacity, the apply order.
-    match super::apply::commit_retained(root, &tree, &worktree_plan, &[]) {
-        Ok(committed) => {
-            let mut answer = json!({
-                "status": "APPLIED",
-                "transactionId": committed.report.apply().transaction_id(),
-                "undoId": committed.report.undo_id().as_str(),
-                "renames": batch.names.clone(),
-                "renamedEdits": batch.total,
-                "files": envelope.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
-                "next": "every rename landed in one transaction; rollback_last_apply undoes all \
-                         of them.",
-            });
-            committed.record(&mut answer, recovered.as_ref());
-            answer
-        }
-        Err(failure) => failure.answer(
-            |error| {
-                json!({
-                    "status": super::apply::failure_status(error),
-                    "reason": format!(
-                        "nothing was written; the batch is unchanged on disk: {error}"
-                    ),
-                })
-            },
-            recovered.as_ref(),
-        ),
+    // The same writer as apply_edit_plan's: syntax gate, recovery, undo capacity, the apply order.
+    let mut answer =
+        super::apply::write_confirmed(root, &tree, &envelope, &previewed, recovered.as_ref());
+    if answer.get("status").and_then(Value::as_str) == Some("APPLIED")
+        && let Some(object) = answer.as_object_mut()
+    {
+        object.insert("renames".to_owned(), Value::Array(batch.names.clone()));
+        object.insert("renamedEdits".to_owned(), json!(batch.total));
+        let next = object
+            .get("next")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        object.insert(
+            "next".to_owned(),
+            Value::from(format!(
+                "every rename landed in one transaction; rollback_last_apply undoes all of them. \
+                 {next}"
+            )),
+        );
     }
+    answer
 }

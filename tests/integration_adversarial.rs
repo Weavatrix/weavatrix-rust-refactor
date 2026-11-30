@@ -331,9 +331,10 @@ fn a_free_function_s_doc_test_keeps_the_rename_partial() {
 }
 
 /// p0b/lex reads JSX text as string text: `Card text // not a comment` is a text occurrence that
-/// keeps nothing `PARTIAL`. The element's tags, which no edge renames, stay open (p1/honestA).
+/// keeps nothing `PARTIAL`. The element's tags read the imported binding the plan renames, so
+/// they are renamed with it: leaving them would render a component nothing binds.
 #[test]
-fn jsx_text_is_reported_as_text_while_the_tags_stay_open() {
+fn jsx_text_is_reported_as_text_while_the_tags_are_renamed() {
     let root = repository(
         "jsx-card",
         &[
@@ -350,7 +351,7 @@ fn jsx_text_is_reported_as_text_while_the_tags_stay_open() {
     );
     let answer = rename(&root, "Card", "src/card.jsx", "Panel");
     assert_eq!(text(&answer, "status"), "PLANNED", "{answer:?}");
-    assert_eq!(text(&answer, "completeness"), "PARTIAL", "{answer:?}");
+    assert_eq!(text(&answer, "completeness"), "COMPLETE", "{answer:?}");
     let lines = |key: &str| {
         list(&answer, key)
             .iter()
@@ -358,8 +359,24 @@ fn jsx_text_is_reported_as_text_while_the_tags_stay_open() {
             .filter_map(|entry| entry.get("line").and_then(Value::as_u64))
             .collect::<Vec<_>>()
     };
-    assert_eq!(lines("uncertainReferences"), [5, 7], "{answer:?}");
+    assert!(lines("uncertainReferences").is_empty(), "{answer:?}");
     assert_eq!(lines("textOccurrences"), [6], "{answer:?}");
+    let edited = answer
+        .get("plan")
+        .and_then(|plan| plan.get("files"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|file| text(file, "path") == "src/app.jsx")
+        .flat_map(|file| {
+            file.get("edits")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|edit| edit.get("startLine").and_then(Value::as_u64))
+        .collect::<Vec<_>>();
+    assert_eq!(edited, [1, 5, 7], "{answer:?}");
     let _ = fs::remove_dir_all(&root);
 }
 

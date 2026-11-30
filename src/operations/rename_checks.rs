@@ -22,12 +22,13 @@
 //!   name is reported apart, as text: it keeps nothing `PARTIAL`. So is code in a file of another
 //!   language, unless the symbol can be called across languages (a C, Solidity or SQL symbol, a
 //!   file with an FFI or binding marker). A method whose call sites stay unproven, and a script
-//!   symbol a shorthand property would leave dangling, are refused rather than planned.
+//!   symbol with a bare use the scopes cannot prove in a file whose binding of it is renamed
+//!   (see [`super::rename_bound`]), are refused rather than planned.
 //! * **Imports are the declaring module's.** An `import` or re-export line is a site only when
 //!   it imports from the declaring file or a module proven to re-export it — a graph import edge
 //!   on that statement, or a Python module path that names the file — never because the line
 //!   merely contains the name. A renamed call is kept only in a file whose own binding of the
-//!   name is renamed with it.
+//!   name is renamed with it, and in such a file every bare use of that binding is renamed too.
 
 use super::name_net::{Completeness, Explained, NameNet};
 use super::rename_symbol::{Rename, Role, Scope};
@@ -419,9 +420,68 @@ pub(super) fn import_sites(
             }
         }
         if !grew {
-            return found;
+            break;
         }
     }
+    python_modules(&scripts, &python_files, &mut found);
+    found
+}
+
+/// Python statements that bind a target module to a name — `from package import module`,
+/// `import package.module as alias`, `import module` — so the name is a namespace whose
+/// `module.name` members are the symbol (like JavaScript's `import * as ns`).
+fn python_modules(scripts: &[ScriptSource<'_>], python_files: &[String], found: &mut ImportSites) {
+    for script in scripts.iter().filter(|script| is_python(script.path)) {
+        let mut bound = Vec::new();
+        for import in &script.imports {
+            for (imported, local) in &import.bindings {
+                if imported == "*" || local.is_empty() {
+                    continue;
+                }
+                let module = if import.specifier.ends_with('.') {
+                    format!("{}{imported}", import.specifier)
+                } else {
+                    format!("{}.{imported}", import.specifier)
+                };
+                bound.push((module, local.clone()));
+            }
+        }
+        bound.extend(plain_imports(script.path, script.source));
+        for (module, local) in bound {
+            let names_target = found
+                .targets
+                .iter()
+                .any(|target| python_names(&module, script.path, target, python_files));
+            let namespace = (script.path.to_owned(), local);
+            if names_target && !found.namespaces.contains(&namespace) {
+                found.namespaces.push(namespace);
+            }
+        }
+    }
+}
+
+/// The modules plain Python `import` statements bind to one name: `import a.b as c` binds `a.b`
+/// to `c`, `import a` binds `a` to `a`. (`import a.b` binds the package `a`, whose `a.b.x`
+/// members are no single namespace.)
+fn plain_imports(path: &str, source: &str) -> Vec<(String, String)> {
+    let code = crate::lexical::code_only(path, source);
+    let mut found = Vec::new();
+    for line in code.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("import ") else {
+            continue;
+        };
+        for part in rest.split(';').next().unwrap_or_default().split(',') {
+            let words = part.split_whitespace().collect::<Vec<_>>();
+            match words.as_slice() {
+                [module, "as", alias] => found.push(((*module).to_owned(), (*alias).to_owned())),
+                [module] if !module.contains('.') => {
+                    found.push(((*module).to_owned(), (*module).to_owned()));
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 /// Whether the JavaScript or TypeScript module a relative `specifier` written in `from` resolves
@@ -562,10 +622,11 @@ fn record_import(
     grew
 }
 
-/// The `namespace.name` members in a script file whose `import * as namespace` is proven to
-/// import the symbol's module. Nothing is claimed when the namespace's name is used in the file
-/// other than as `namespace.x` (a parameter, a local, a reassignment), since that binding could
-/// shadow the import where the member is read.
+/// The `namespace.name` members in a script file whose `import * as namespace` (Python:
+/// `from package import namespace`) is proven to import the symbol's module. Nothing is claimed
+/// when the namespace's name is used in the file other than as `namespace.x` (a parameter, a
+/// local, a reassignment), since that binding could shadow the import where the member is read,
+/// or when more than one import binds it.
 pub(super) fn namespace_members(
     path: &str,
     source: &str,
@@ -573,17 +634,34 @@ pub(super) fn namespace_members(
     name: &str,
 ) -> Vec<usize> {
     let code = crate::lexical::code_only(path, source);
-    let only_a_namespace = occurrences(path, source, namespace)
-        .iter()
-        .filter(|occurrence| occurrence.context.is_code())
-        .all(|occurrence| {
-            let tail = code[occurrence.end..].trim_start();
-            let head = code[..occurrence.start].trim_end();
-            // `ns.x`, another object's member `y.ns`, or the import's own `as ns`.
-            (tail.starts_with('.') && !tail.starts_with(".."))
-                || (head.ends_with('.') && !head.ends_with(".."))
-                || word_before(&code, occurrence.start) == "as"
-        });
+    let statements = if is_python(path) {
+        weavatrix_parse::extract_path(path, source)
+            .map(|facts| super::rename_scripts::imports(path, source, &facts))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|import| import.bindings.iter().any(|(_, local)| local == namespace))
+            .map(|import| (import.start, import.end))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let only_a_namespace = statements.len() <= 1
+        && occurrences(path, source, namespace)
+            .iter()
+            .filter(|occurrence| occurrence.context.is_code())
+            .all(|occurrence| {
+                let tail = code[occurrence.end..].trim_start();
+                let head = code[..occurrence.start].trim_end();
+                // `ns.x`, another object's member `y.ns`, the import's own `as ns`, or a Python
+                // `from package import ns` / `import ns`.
+                (tail.starts_with('.') && !tail.starts_with(".."))
+                    || (head.ends_with('.') && !head.ends_with(".."))
+                    || word_before(&code, occurrence.start) == "as"
+                    || (is_python(path) && word_before(&code, occurrence.start) == "import")
+                    || statements
+                        .iter()
+                        .any(|(start, end)| (*start..*end).contains(&occurrence.start))
+            });
     if !only_a_namespace {
         return Vec::new();
     }
@@ -640,142 +718,6 @@ pub(super) fn unbound_references(
         );
     }
     found
-}
-
-/// Bare calls of `name` in JavaScript, TypeScript and Python files whose only binding of the
-/// name is the renamed symbol: its own declaration, or an import proven to be of it.
-///
-/// Both languages resolve a bare name lexically, so in a file that binds `name` once, a call
-/// `name(...)` anywhere in it is the symbol — unless some function rebinds it. A rebinding is a
-/// parameter, an assignment, a loop variable, a nested `def`: never a plain call. So the file's
-/// bare uses are claimed only when every one of them is a call; a single other bare use and
-/// none is, because that one could be the binding that shadows the rest.
-///
-/// References a graph edge already claimed are returned too when every one of them is a call:
-/// the scope proves them as well, so they are parsed sites rather than an edge's name match.
-pub(super) fn scope_sites(
-    declaring: &str,
-    name: &str,
-    declaring_binds: bool,
-    sources: &BTreeMap<String, String>,
-    planned: &BTreeMap<String, BTreeMap<usize, Role>>,
-) -> Vec<(String, usize)> {
-    let mut found = Vec::new();
-    for (path, source) in sources {
-        if !is_script(path) {
-            continue;
-        }
-        let sites = planned.get(path);
-        let with_role = |wanted: Role| {
-            sites.map_or_else(Vec::new, |sites| {
-                sites
-                    .iter()
-                    .filter(|(_, role)| **role == wanted)
-                    .map(|(offset, _)| *offset)
-                    .collect::<Vec<_>>()
-            })
-        };
-        let own = with_role(Role::Declaration);
-        let imported = with_role(Role::Import { binds: true });
-        if (path != declaring || !declaring_binds || own.is_empty()) && imported.is_empty() {
-            continue;
-        }
-        let Some(facts) = weavatrix_parse::extract_path(path, source) else {
-            continue;
-        };
-        let inside = |offsets: &[usize], start: usize, end: usize| {
-            offsets.iter().any(|offset| (start..end).contains(offset))
-        };
-        let rival_declaration = facts.declarations.iter().any(|declaration| {
-            declaration.name == name && !inside(&own, declaration.span.start, declaration.span.end)
-        });
-        let rival_import = super::rename_scripts::imports(path, source, &facts)
-            .iter()
-            .any(|import| {
-                import.bindings.iter().any(|(_, local)| local == name)
-                    && !inside(&imported, import.start, import.end)
-            });
-        if rival_declaration || rival_import {
-            continue;
-        }
-        let code = crate::lexical::code_only(path, source);
-        let python = is_python(path);
-        let bare = occurrences(path, source, name)
-            .into_iter()
-            .filter(|occurrence| {
-                occurrence.context.is_code() && !qualified(source, occurrence.start)
-            })
-            .collect::<Vec<_>>();
-        let (claimed, candidates): (Vec<_>, Vec<_>) = bare.iter().partition(|occurrence| {
-            sites.is_some_and(|sites| sites.contains_key(&occurrence.start))
-        });
-        let calls = |list: &[&crate::lexical::Occurrence]| {
-            list.iter()
-                .all(|occurrence| script_call(&code, occurrence.start, occurrence.end, python))
-        };
-        if !calls(&candidates) {
-            continue;
-        }
-        found.extend(
-            candidates
-                .iter()
-                .map(|occurrence| (path.clone(), occurrence.start)),
-        );
-        // The references an edge already claimed are proven by the same scope when every one of
-        // them is a call too: returned as well, so their proof is the scope's, not an edge's
-        // name match. The binding sites themselves (the declaration, the import) are not uses.
-        let references = claimed
-            .into_iter()
-            .filter(|occurrence| {
-                sites.and_then(|sites| sites.get(&occurrence.start)) == Some(&Role::Reference)
-            })
-            .collect::<Vec<_>>();
-        if calls(&references) {
-            found.extend(
-                references
-                    .iter()
-                    .map(|occurrence| (path.clone(), occurrence.start)),
-            );
-        }
-    }
-    found
-}
-
-/// Keywords after which a script name is declared or bound, never called.
-const SCRIPT_DECLARING: [&str; 10] = [
-    "def", "class", "function", "let", "const", "var", "as", "import", "lambda", "async",
-];
-
-/// `name(...)` as a call: not after a declaring keyword, and — in JavaScript and TypeScript —
-/// not followed by a body or a type, which makes it a method definition or a signature.
-fn script_call(code: &str, start: usize, end: usize, python: bool) -> bool {
-    if SCRIPT_DECLARING.contains(&word_before(code, start)) {
-        return false;
-    }
-    let tail = &code[end..];
-    let trimmed = tail.trim_start();
-    if !trimmed.starts_with('(') {
-        return false;
-    }
-    if python {
-        return true;
-    }
-    let open = end + (tail.len() - trimmed.len());
-    let mut depth = 0_usize;
-    for (index, byte) in code.bytes().enumerate().skip(open) {
-        match byte {
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let after = code[index + 1..].trim_start();
-                    return !(after.starts_with('{') || after.starts_with(':'));
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Whether a Python import `specifier`, written in `from`, names the module file `declaring`.
@@ -1669,7 +1611,6 @@ fn settle_symbols(state: &RepositoryState, renames: &mut [Rename]) {
                 if rename.scope.as_ref().is_some_and(|scope| scope.method) {
                     rename.call_sites = calls;
                 }
-                rename.dangling = dangling(state, rename, &net);
             }
         }
     }
@@ -1796,129 +1737,76 @@ fn attribute_path(path: &str, source: &str, occurrence: &Occurrence) -> bool {
     false
 }
 
-/// The refusal for a rename that would leave a shorthand property of the symbol reading a name
-/// that no longer exists (see [`dangling`]).
-pub(super) fn left_dangling(rename: &Rename) -> Option<Value> {
-    let (file, line) = rename.dangling.first()?;
+/// The refusal for a rename that would leave a bare use of a binding it renames — in the
+/// symbol's own file, or a file whose import of it the plan renames — reading a name that no
+/// longer exists (see [`super::rename_bound`]). A use another rename of the batch plans is not
+/// left.
+pub(super) fn left_unrenamed(rename: &Rename, renames: &[Rename]) -> Option<Value> {
+    let planned_elsewhere = |file: &str, offset: usize| {
+        renames.iter().any(|other| {
+            !std::ptr::eq(other, rename)
+                && other
+                    .planned
+                    .get(file)
+                    .is_some_and(|sites| sites.iter().any(|(at, _)| *at == offset))
+        })
+    };
+    let left = rename
+        .stranded
+        .iter()
+        .filter(|found| !planned_elsewhere(&found.file, found.offset))
+        .collect::<Vec<_>>();
+    let first = left.first()?;
+    let shorthand = left
+        .iter()
+        .filter(|found| found.kind == super::rename_bound::Open::Shorthand)
+        .map(|found| json!({"file": found.file, "line": found.line}))
+        .collect::<Vec<_>>();
+    let reason = if first.kind == super::rename_bound::Open::Shorthand {
+        format!(
+            "renaming `{old}` would leave the shorthand property `{{ {old} }}` at {}:{} reading a \
+             name that no longer exists. Its object is not a module's public shape \
+             (module.exports, export default, an exported const), so whether its key is read by \
+             name cannot be proven: `{{ {new} }}` may break a reader of the key, and \
+             `{{ {old}: {new} }}` keeps a key that no longer names anything here",
+            first.file,
+            first.line,
+            old = rename.old_name,
+            new = rename.new_name,
+        )
+    } else {
+        format!(
+            "renaming `{}` renames its binding in {}, but the use at line {} cannot be proven to \
+             be that binding or another one ({}), so the plan would leave the file reading a name \
+             that no longer exists",
+            rename.old_name,
+            first.file,
+            first.line,
+            first.kind.as_str()
+        )
+    };
     Some(json!({
         "status": "BLOCKED",
-        "reason": format!(
-            "renaming `{}` would leave the shorthand property `{{ {} }}` at {file}:{line} reading \
-             a name that no longer exists; a shorthand property is both the object's key and a \
-             reference, and rename_symbol does not split it into `{}: {}`",
-            rename.old_name, rename.old_name, rename.old_name, rename.new_name
-        ),
+        "reason": reason,
         "oldName": rename.old_name,
         "newName": rename.new_name,
-        "shorthandProperties": rename
-            .dangling
+        "unrenamedUses": left
             .iter()
-            .map(|(file, line)| json!({"file": file, "line": line}))
+            .map(|found| json!({
+                "file": found.file,
+                "line": found.line,
+                "kind": found.kind.as_str(),
+                "excerpt": found.excerpt,
+            }))
             .collect::<Vec<_>>(),
+        "shorthandProperties": shorthand,
         "uncertainReferences": rename.uncertain,
         "uncertainCount": rename.uncertain_count,
-        "next": "nothing was planned. Write each shorthand property out as `name: name` first, \
-                 then rename again; the key is then a property name and stays.",
+        "next": "nothing was planned. Rename each listed use by hand together with the symbol, or \
+                 first rewrite it so its binding is plain (a shorthand property written out as \
+                 `name: name` if its key must stay, a destructuring written as separate \
+                 assignments), then rename again.",
     }))
-}
-
-/// For a JavaScript or TypeScript symbol bound at module level: unexplained shorthand properties
-/// of it (`module.exports = { name }`, `export default { name }`) outside every function of a
-/// file the rename binds the name in. Nothing there can shadow the binding, so each is the
-/// symbol, and renaming the declaration without it leaves the object reading a name that no
-/// longer exists.
-fn dangling(state: &RepositoryState, rename: &Rename, net: &NameNet) -> Vec<(String, u32)> {
-    let Some(scope) = rename.scope.as_ref() else {
-        return Vec::new();
-    };
-    if scope.method || !scope.module_level || !is_script(&scope.declaring) {
-        return Vec::new();
-    }
-    let bound = binding_files(rename, scope);
-    let mut files: BTreeMap<&str, Option<(String, String, Facts)>> = BTreeMap::new();
-    let mut found = Vec::new();
-    for occurrence in &net.unexplained {
-        if !bound.contains(&occurrence.file)
-            || !is_script(&occurrence.file)
-            || is_python(&occurrence.file)
-        {
-            continue;
-        }
-        let read = files.entry(occurrence.file.as_str()).or_insert_with(|| {
-            let source = read_source(state.root(), &occurrence.file)?;
-            let code = crate::lexical::code_only(&occurrence.file, &source);
-            let facts =
-                weavatrix_parse::extract_path(&occurrence.file, &source).unwrap_or_default();
-            Some((source, code, facts))
-        });
-        let Some((source, code, facts)) = read.as_ref() else {
-            continue;
-        };
-        let (start, end) = (occurrence.occurrence.start, occurrence.occurrence.end);
-        if shorthand_property(code, start, end)
-            && enclosing(&occurrence.file, source, facts, start).is_none()
-        {
-            found.push((occurrence.file.clone(), occurrence.occurrence.line));
-        }
-    }
-    found
-}
-
-/// `{ name }` or `{ a, name, b }` in an object literal, not a destructuring pattern.
-fn shorthand_property(code: &str, start: usize, end: usize) -> bool {
-    let head = code[..start].trim_end();
-    let tail = code[end..].trim_start();
-    if !(head.ends_with('{') || head.ends_with(','))
-        || !(tail.starts_with('}') || tail.starts_with(','))
-    {
-        return false;
-    }
-    let mut depth = 0_usize;
-    let mut open = None;
-    for (index, byte) in code.as_bytes()[..start].iter().enumerate().rev() {
-        match byte {
-            b'}' | b')' | b']' => depth += 1,
-            b'{' if depth == 0 => {
-                open = Some(index);
-                break;
-            }
-            b'{' | b'(' | b'[' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    let Some(open) = open else {
-        return false;
-    };
-    let before = code[..open].trim_end();
-    let pattern = ["const", "let", "var", "import", "export"]
-        .contains(&word_before(code, before.len()))
-        && !before.ends_with('=');
-    let close = open + block_close(&code[open..]);
-    let assigned = code[close..].trim_start().starts_with('=')
-        && !code[close..].trim_start().starts_with("==")
-        && !code[close..].trim_start().starts_with("=>");
-    let literal = before.ends_with(['=', '(', ',', ':', '[', '?'])
-        || before.ends_with("return")
-        || before.ends_with("default");
-    literal && !pattern && !assigned
-}
-
-/// The offset one past the brace closing the one `text` opens with.
-fn block_close(text: &str) -> usize {
-    let mut depth = 0_usize;
-    for (index, byte) in text.bytes().enumerate() {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return index + 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    text.len()
 }
 
 /// How many unexplained code occurrences are written the way a method is called or named:

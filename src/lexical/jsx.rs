@@ -52,19 +52,43 @@ pub(super) fn allowed(extension: &str) -> bool {
 
 /// The regions of a script file that may hold JSX, sorted.
 pub(super) fn regions(source: &str, language: Language) -> Vec<Region> {
+    read(source, language).0
+}
+
+/// Where a script file's JSX is: the tags (`<Name attr={x}>`, `</Name>`, `<a />`, each from its
+/// `<` to the end of its `>`) and the expression containers (`{...}`, each from its `{` to the
+/// end of its `}`) the reader read with certainty, each list sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Layout {
+    pub tags: Vec<(usize, usize)>,
+    pub containers: Vec<(usize, usize)>,
+}
+
+/// The JSX [`Layout`] of a script file that may hold JSX.
+pub(super) fn layout(source: &str, language: Language) -> Layout {
+    read(source, language).1
+}
+
+/// Reads a script file for its regions and its JSX layout.
+fn read(source: &str, language: Language) -> (Vec<Region>, Layout) {
     let mut reader = Reader {
         source,
         language,
         out: Vec::new(),
         budget: source.len().saturating_mul(4).saturating_add(4096),
         closers: closers(source),
+        layout: Layout::default(),
     };
     if let Err(from) = reader.code(0, 0, false) {
         reader.out.retain(|region| region.end <= from);
         push(&mut reader.out, from, source.len(), Kind::Unread);
+        reader.layout.tags.retain(|(_, end)| *end <= from);
+        reader.layout.containers.retain(|(_, end)| *end <= from);
     }
     reader.out.sort_unstable_by_key(|region| region.start);
-    reader.out
+    reader.layout.tags.sort_unstable();
+    reader.layout.containers.sort_unstable();
+    (reader.out, reader.layout)
 }
 
 /// What a `<` that may open an element turned out to be.
@@ -98,6 +122,8 @@ struct Reader<'s> {
     budget: usize,
     /// Every name a closing tag spells (empty for `</>`), with the offset of the last one.
     closers: BTreeMap<&'s str, usize>,
+    /// The tags and containers read so far; an element that does not read takes its own back.
+    layout: Layout,
 }
 
 impl Reader<'_> {
@@ -214,10 +240,14 @@ impl Reader<'_> {
             return Opening::TypeSyntax;
         }
         let mark = self.out.len();
+        let tags = self.layout.tags.len();
+        let containers = self.layout.containers.len();
         if let Some(after) = self.element(start, depth + 1) {
             return Opening::Element(after);
         }
         self.out.truncate(mark);
+        self.layout.tags.truncate(tags);
+        self.layout.containers.truncate(containers);
         if self.budget == 0 {
             return Opening::Unread;
         }
@@ -258,6 +288,7 @@ impl Reader<'_> {
         let bytes = source.as_bytes();
         let open = at + 1;
         if bytes.get(open) == Some(&b'>') {
+            self.layout.tags.push((at, open + 1));
             return self.children(open + 1, "", depth);
         }
         let name_end = name_end(source, open)?;
@@ -269,8 +300,17 @@ impl Reader<'_> {
             }
             index = self.tag_trivia(index)?;
             match *bytes.get(index)? {
-                b'/' => return (bytes.get(index + 1) == Some(&b'>')).then_some(index + 2),
-                b'>' => return self.children(index + 1, name, depth),
+                b'/' => {
+                    let closed = bytes.get(index + 1) == Some(&b'>');
+                    if closed {
+                        self.layout.tags.push((at, index + 2));
+                    }
+                    return closed.then_some(index + 2);
+                }
+                b'>' => {
+                    self.layout.tags.push((at, index + 1));
+                    return self.children(index + 1, name, depth);
+                }
                 b'{' => index = self.container(index, depth)?,
                 _ => index = self.attribute(index, depth)?,
             }
@@ -343,7 +383,9 @@ impl Reader<'_> {
             }
             match *bytes.get(index)? {
                 b'<' if bytes.get(index + 1) == Some(&b'/') => {
-                    return closing_tag(source, index + 2, name);
+                    let after = closing_tag(source, index + 2, name)?;
+                    self.layout.tags.push((index, after));
+                    return Some(after);
                 }
                 b'<' => index = self.element(index, depth + 1)?,
                 b'{' => index = self.container(index, depth + 1)?,
@@ -366,7 +408,9 @@ impl Reader<'_> {
         if depth > MAX_DEPTH {
             return None;
         }
-        self.code(at + 1, depth, true).ok().map(|close| close + 1)
+        let after = self.code(at + 1, depth, true).ok().map(|close| close + 1)?;
+        self.layout.containers.push((at, after));
+        Some(after)
     }
 }
 

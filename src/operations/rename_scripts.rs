@@ -314,7 +314,7 @@ fn parameter_list(code: &str, open: usize, python: bool) -> bool {
 
 /// Whether the occurrence of a name at `start..end` binds nothing: a member (`x.name`), an
 /// object key (`{ name: x }`), or a keyword argument (`f(name=x)`).
-fn inert(code: &str, start: usize, end: usize, python: bool) -> bool {
+pub(super) fn inert(code: &str, start: usize, end: usize, python: bool) -> bool {
     let head = code[..start].trim_end();
     if head.ends_with('.') && !head.ends_with("..") {
         return true;

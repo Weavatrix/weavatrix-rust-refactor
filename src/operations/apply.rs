@@ -389,7 +389,7 @@ pub(super) fn failure(error: &WorktreeError) -> Value {
 
 /// `REPO_BUSY` is kept for a lock another process really holds. An interrupted transaction is
 /// recovered before this is reached; one still unresolved after that is `ROLLBACK_INCOMPLETE`.
-pub(super) fn failure_status(error: &WorktreeError) -> &'static str {
+fn failure_status(error: &WorktreeError) -> &'static str {
     use WorktreeErrorCode as Code;
     match error.code() {
         Code::SourceHashMismatch | Code::ConcurrentModification => "STALE",
@@ -477,6 +477,22 @@ pub(super) fn apply_generated_plan(
         PlanNotes::read(&previewed)
     };
     write_plan(root, &tree, &plan, &notes, recovered.as_ref())
+}
+
+/// Writes a plan a producing tool recomputed and whose confirmation it has already consumed,
+/// through the same writer as every other apply: the syntax gate (`syntaxGate` and its
+/// warnings), line endings, a retained undo, and the notes the previewed plan carried
+/// (`previewed`, as stored beside its token). `tree` is the worktree the caller opened, and
+/// `recovered` what recovering an interrupted transaction did before the confirmation was spent;
+/// the answer repeats it.
+pub(super) fn write_confirmed(
+    root: &Path,
+    tree: &Worktree,
+    plan: &EditPlan,
+    previewed: &Value,
+    recovered: Option<&Value>,
+) -> Value {
+    write_plan(root, tree, plan, &PlanNotes::read(previewed), recovered)
 }
 
 /// `apply_edit_plan`: preview verifies, apply writes.

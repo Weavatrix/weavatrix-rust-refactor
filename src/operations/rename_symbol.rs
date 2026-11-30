@@ -13,7 +13,18 @@
 //! block-level `use` of another module's item) is not renamed whatever edge lands on it, and a
 //! script call — or a component's (`.vue`, `.svelte`, a module `<script>`) — is renamed only in
 //! a file whose import or declaration of the name is renamed with it, so a file never ends up
-//! calling a name nothing binds. A member (`receiver.name`) binds by its receiver's type, which
+//! calling a name nothing binds. Nor is an edge needed: in a JavaScript, TypeScript or Python file
+//! whose binding of the name the rename renames — its declaring file, a file whose import of it
+//! is renamed, a Python file whose one star import brings it in — every bare use of that binding
+//! the file's scopes prove is renamed with it, a value use (`xs.map(name)`, `key=name`,
+//! `{ run: name }`, `const g = name`, `export { name }`, a JSX component tag) as much as a call
+//! (see [`super::rename_bound`]). A shorthand property in a module's public shape keeps its key
+//! (`name: newName`). A use the scopes cannot prove to be that binding or another one refuses the
+//! rename (`BLOCKED`): renaming the binding on one side only leaves a file that fails at load. A
+//! module namespace (`import * as ns`, Python `from pkg import module`, `import a.b as ns`) read
+//! only as `ns.x` proves its `ns.name` members.
+//!
+//! A member (`receiver.name`) binds by its receiver's type, which
 //! no edge proves: the Rust resolver binds `self.name()` to the file's one method of that name
 //! whatever `impl` the call is in, and the Python resolver looks a member up by name alone. So a
 //! member of a type is renamed only on `self` / `this` / `cls` inside one of that type's
@@ -41,7 +52,8 @@
 //! statement, an `__all__` entry, a path or scope this crate reads from the syntax, or a member
 //! whose receiver is the owning type. `LEXICAL_EXACT`: only the spelling places it — an edge
 //! that matched the name "through an import of the defining module", a member reached through a
-//! module alias, an edge with no position of its own, a route literal found on its endpoint's
+//! module alias nothing proves (one the file also uses as a value), an edge with no position of
+//! its own, a route literal found on its endpoint's
 //! line, a method call proven by the method's name alone. Such a site is renamed but keeps the
 //! plan `PARTIAL`. No language server runs here, so no edit claims `EXACT_LSP`.
 //!
@@ -299,12 +311,51 @@ pub(super) struct Rename {
     /// For a method: how many unexplained occurrences are written as calls or paths, each a
     /// caller the plan would leave calling the old name. Set by the repository net.
     pub call_sites: usize,
-    /// Shorthand properties (`{ name }`) of a script symbol the plan would leave reading a name
-    /// that no longer exists, by file and line. Set by the repository net.
-    pub dangling: Vec<(String, u32)>,
+    /// Shorthand properties (`{ name }`) in a module's public shape whose edit keeps the key:
+    /// `name: newName` (see [`super::rename_bound`]).
+    pub expanded: BTreeSet<(String, Site)>,
+    /// Bare uses of a binding this rename renames — in its declaring file, or a file whose
+    /// import of it is renamed — that the plan cannot rename with it. Any one of them refuses
+    /// the rename: the file would read a name that no longer exists.
+    pub stranded: Vec<Stranded>,
+}
+
+/// A bare use of a binding the rename renames that the plan cannot rename with it.
+#[derive(Debug, Clone)]
+pub(super) struct Stranded {
+    pub file: String,
+    pub offset: usize,
+    pub line: u32,
+    pub kind: super::rename_bound::Open,
+    pub excerpt: String,
 }
 
 impl Rename {
+    /// A rename from `old_name` to `new_name` that has proven nothing yet: no site, `PARTIAL`.
+    fn new(old_name: String, new_name: String) -> Self {
+        Self {
+            old_name,
+            new_name,
+            files: BTreeMap::new(),
+            planned: BTreeMap::new(),
+            provenance: BTreeMap::new(),
+            unbacked: Vec::new(),
+            beyond: Vec::new(),
+            uncertain: Vec::new(),
+            uncertain_count: 0,
+            text: Vec::new(),
+            text_count: 0,
+            completeness: Completeness::Partial,
+            explained: BTreeSet::new(),
+            scope: None,
+            lexical: BTreeSet::new(),
+            call_proof: None,
+            call_sites: 0,
+            expanded: BTreeSet::new(),
+            stranded: Vec::new(),
+        }
+    }
+
     /// How many identifiers this rename rewrites.
     pub fn edits(&self) -> usize {
         self.files.values().map(|(_, sites)| sites.len()).sum()
@@ -442,24 +493,11 @@ fn placed(
     }
     let path = file.to_owned();
     Ok(Rename {
-        old_name: before.to_owned(),
-        new_name: after,
         files: BTreeMap::from([(path.clone(), (sha256_of(&source), vec![site]))]),
         planned: BTreeMap::from([(path.clone(), vec![(offset, Role::Declaration)])]),
         provenance: BTreeMap::from([(path, BTreeMap::from([(site, provenance)]))]),
         unbacked,
-        beyond: Vec::new(),
-        uncertain: Vec::new(),
-        uncertain_count: 0,
-        text: Vec::new(),
-        text_count: 0,
-        completeness: Completeness::Partial,
-        explained: BTreeSet::new(),
-        scope: None,
-        lexical: BTreeSet::new(),
-        call_proof: None,
-        call_sites: 0,
-        dangling: Vec::new(),
+        ..Rename::new(before.to_owned(), after)
     })
 }
 
@@ -543,6 +581,17 @@ pub(super) fn sites(
     symbol: &str,
     new_name: &str,
 ) -> Result<Rename, Value> {
+    sites_in(state, symbol, new_name, None)
+}
+
+/// [`sites`] for a rename in a batch that renames its Rust trait method whole (`group`): the
+/// method's `.name(..)` calls are then attributed as an inherent method's are.
+pub(super) fn sites_in(
+    state: &RepositoryState,
+    symbol: &str,
+    new_name: &str,
+    group: Option<&super::rename_calls::TraitGroup>,
+) -> Result<Rename, Value> {
     let Some(index) = resolve_symbol(state.graph(), symbol) else {
         return Err(rename_checks::unresolved(state.graph(), symbol));
     };
@@ -590,7 +639,7 @@ pub(super) fn sites(
         line: span.start.line,
         column: span.start.column,
     };
-    symbol_sites(state, target, old_name, new_name)
+    symbol_sites(state, target, old_name, new_name, group)
 }
 
 /// The refusal for a Rust module: its name is its file's name (`x.rs`, `x/mod.rs`) and the first
@@ -630,6 +679,7 @@ fn symbol_sites(
     target: Target,
     old_name: String,
     new_name: &str,
+    group: Option<&super::rename_calls::TraitGroup>,
 ) -> Result<Rename, Value> {
     let Target {
         id,
@@ -671,6 +721,7 @@ fn symbol_sites(
             id: &id,
             file: &file,
             name: &old_name,
+            group,
         };
         let calls = super::rename_calls::prove(state, &target, &occurrences, &mut proven);
         call_proof = calls.unproven;
@@ -689,18 +740,7 @@ fn symbol_sites(
         prove_by_scope(state, &proving, sources, &mut proven)
     };
     let mut found = Rename {
-        old_name,
-        new_name: new_name.to_owned(),
-        files: BTreeMap::new(),
-        planned: BTreeMap::new(),
-        provenance: BTreeMap::new(),
-        unbacked: Vec::new(),
-        beyond: Vec::new(),
-        uncertain: Vec::new(),
-        uncertain_count: 0,
-        text: Vec::new(),
-        text_count: 0,
-        completeness: Completeness::Partial,
+        stranded: binds.stranded,
         explained: binds.other,
         scope: Some(Scope {
             id,
@@ -714,10 +754,8 @@ fn symbol_sites(
             explicit: binds.explicit,
             globbed: binds.globbed,
         }),
-        lexical: BTreeSet::new(),
         call_proof,
-        call_sites: 0,
-        dangling: Vec::new(),
+        ..Rename::new(old_name, new_name.to_owned())
     };
     proven.settle_into(&occurrences, &mut found);
     if found.edits() == 0 {
@@ -802,6 +840,8 @@ struct Binds {
     explicit: BTreeSet<rename_paths::ModuleKey>,
     globbed: BTreeSet<rename_paths::ModuleKey>,
     other: BTreeSet<(String, usize)>,
+    /// Uses of a binding the rename renames that it cannot rename with it.
+    stranded: Vec<Stranded>,
 }
 
 /// The sites one rename proved, by file and byte offset: the strongest role and the strongest
@@ -810,6 +850,8 @@ struct Binds {
 pub(super) struct Proven {
     roles: BTreeMap<String, BTreeMap<usize, Role>>,
     proofs: BTreeMap<String, BTreeMap<usize, Provenance>>,
+    /// Shorthand properties whose edit keeps the key: `name: newName`.
+    expand: BTreeSet<(String, usize)>,
 }
 
 impl Proven {
@@ -879,6 +921,9 @@ impl Proven {
                 let by_name = roles.get(offset) == Some(&Role::MethodCall);
                 if by_name {
                     found.lexical.insert((path.clone(), site));
+                }
+                if self.expand.contains(&(path.clone(), *offset)) {
+                    found.expanded.insert((path.clone(), site));
                 }
                 if !provenance.is_backed() {
                     let context = code
@@ -985,6 +1030,7 @@ fn prove_by_scope(
         }
         proven.add(path, offset, Role::Import { binds: bound }, parsed);
     }
+    let stars = imported.stars.clone();
     binds
         .globbed
         .extend(imported.stars.into_iter().map(|path| (path, Vec::new())));
@@ -1026,11 +1072,7 @@ fn prove_by_scope(
         binds.globbed.extend(paths.globbed);
         binds.other.extend(paths.other);
     }
-    for (path, offset) in
-        rename_checks::scope_sites(file, name, module_level, sources, &proven.roles)
-    {
-        proven.add(path, offset, Role::Reference, parsed);
-    }
+    bound_uses(proving, &stars, sources, proven, &mut binds);
     let bound = binds
         .explicit
         .iter()
@@ -1043,6 +1085,144 @@ fn prove_by_scope(
         proven.drop_reference(&path, offset);
     }
     binds
+}
+
+/// Proves the bare uses of the renamed binding in every JavaScript, TypeScript and Python file
+/// that binds it (see [`super::rename_bound`]): each read is a site, each occurrence the scopes
+/// show to be something else is explained, a bare reference an edge claimed that the scopes do
+/// not prove is dropped, and each use the plan cannot rename is recorded for the refusal.
+///
+/// Every site proven here is read from the syntax, so it is `EXTRACTED`.
+fn bound_uses(
+    proving: &Proving<'_>,
+    stars: &[String],
+    sources: &BTreeMap<String, String>,
+    proven: &mut Proven,
+    binds: &mut Binds,
+) {
+    for (path, binder) in bound_files(proving, stars, sources, proven) {
+        let Some(source) = sources.get(&path) else {
+            continue;
+        };
+        let sites = proven.roles.get(&path);
+        let placed = sites
+            .into_iter()
+            .flatten()
+            .filter(|(_, role)| **role != Role::Reference)
+            .map(|(offset, _)| *offset)
+            .collect::<BTreeSet<_>>();
+        let file = super::rename_bound::BoundFile {
+            path: &path,
+            source,
+            name: proving.name,
+            placed: &placed,
+            binder,
+        };
+        let Some(found) = super::rename_bound::uses(&file) else {
+            continue;
+        };
+        let renamed = found
+            .reads
+            .iter()
+            .chain(&found.expanded)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let unproven = sites
+            .into_iter()
+            .flatten()
+            .filter(|(offset, role)| {
+                **role == Role::Reference
+                    && !rename_checks::qualified(source, **offset)
+                    && !renamed.contains(offset)
+            })
+            .map(|(offset, _)| *offset)
+            .collect::<Vec<_>>();
+        for offset in unproven {
+            proven.drop_reference(&path, offset);
+        }
+        for offset in renamed {
+            proven.add(path.clone(), offset, Role::Reference, Provenance::Extracted);
+        }
+        proven
+            .expand
+            .extend(found.expanded.iter().map(|offset| (path.clone(), *offset)));
+        binds
+            .other
+            .extend(found.other.iter().map(|offset| (path.clone(), *offset)));
+        binds
+            .stranded
+            .extend(found.open.into_iter().map(|(offset, kind)| Stranded {
+                file: path.clone(),
+                offset,
+                line: u32::try_from(source[..offset].matches('\n').count() + 1).unwrap_or(0),
+                kind,
+                excerpt: excerpt(source, offset),
+            }));
+    }
+}
+
+/// The line holding `offset`, trimmed and capped, for a listing.
+fn excerpt(source: &str, offset: usize) -> String {
+    let start = source[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let end = source[offset..]
+        .find('\n')
+        .map_or(source.len(), |index| offset + index);
+    source[start..end].trim().chars().take(160).collect()
+}
+
+/// The script files in which the rename renames the binding of the name, each with where that
+/// binding is written: the declaring file (its declaration), every file whose unaliased import
+/// of the symbol is renamed (that import), and every Python file whose one star import brings
+/// the symbol in (that statement; `None` when several star imports may).
+fn bound_files(
+    proving: &Proving<'_>,
+    stars: &[String],
+    sources: &BTreeMap<String, String>,
+    proven: &Proven,
+) -> Vec<(String, Option<usize>)> {
+    let mut found = Vec::new();
+    for (path, sites) in &proven.roles {
+        if !super::rename_bound::readable(path) {
+            continue;
+        }
+        let declared = sites
+            .iter()
+            .find(|(_, role)| **role == Role::Declaration)
+            .filter(|_| path == proving.file);
+        let imported = sites
+            .iter()
+            .find(|(_, role)| **role == Role::Import { binds: true });
+        if let Some((offset, _)) = declared.or(imported) {
+            found.push((path.clone(), Some(*offset)));
+        }
+    }
+    let exported = sources.get(proving.file).is_none_or(|source| {
+        !source.contains("__all__")
+            || !super::rename_scripts::dunder_all(proving.file, source, proving.name).is_empty()
+    });
+    if !exported || proving.name.starts_with('_') {
+        return found;
+    }
+    for path in stars {
+        if found.iter().any(|(known, _)| known == path) {
+            continue;
+        }
+        let Some(source) = sources.get(path) else {
+            continue;
+        };
+        let facts = weavatrix_parse::extract_path(path, source).unwrap_or_default();
+        let starred = super::rename_scripts::imports(path, source, &facts)
+            .into_iter()
+            .filter(|import| import.star)
+            .map(|import| import.start)
+            .collect::<Vec<_>>();
+        let binder = match starred.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        };
+        found.push((path.clone(), binder));
+    }
+    found
 }
 
 /// Code occurrences of a name by file, and the text of each file that has one.
@@ -1131,7 +1311,7 @@ fn site_at(source: &str, offset: usize, length: usize) -> Option<Site> {
 
 /// One site with the names it rewrites and what placed it, kept together while several renames
 /// are merged.
-type PlacedEdit<'a> = (Site, &'a str, &'a str, Provenance);
+type PlacedEdit<'a> = (Site, &'a str, String, Provenance);
 
 /// A file's content hash and every edit landing in it, from however many renames.
 type FileEdits<'a> = (&'a str, Vec<PlacedEdit<'a>>);
@@ -1139,7 +1319,8 @@ type FileEdits<'a> = (&'a str, Vec<PlacedEdit<'a>>);
 /// Folds one or more renames into a single envelope, ordered by file and then by position.
 ///
 /// Each edit carries the provenance of the proof that placed its site; a site with no recorded
-/// proof is labelled a text match, never more.
+/// proof is labelled a text match, never more. A shorthand property in a public shape keeps its
+/// key: its edit writes `old: new`.
 pub(super) fn build_plan(operation: &str, renames: &[Rename]) -> Value {
     let mut by_file: BTreeMap<&str, FileEdits<'_>> = BTreeMap::new();
     for rename in renames {
@@ -1151,12 +1332,14 @@ pub(super) fn build_plan(operation: &str, renames: &[Rename]) -> Value {
                     .and_then(|proofs| proofs.get(site))
                     .copied()
                     .unwrap_or(Provenance::LexicalExact);
-                entry.1.push((
-                    *site,
-                    rename.old_name.as_str(),
-                    rename.new_name.as_str(),
-                    provenance,
-                ));
+                let after = if rename.expanded.contains(&(path.clone(), *site)) {
+                    format!("{}: {}", rename.old_name, rename.new_name)
+                } else {
+                    rename.new_name.clone()
+                };
+                entry
+                    .1
+                    .push((*site, rename.old_name.as_str(), after, provenance));
             }
         }
     }
@@ -1242,7 +1425,7 @@ pub(super) fn rename_symbol(
         return json!({"status": "NO_EDITS", "reason": "nothing was resolved to rename"});
     };
     if let Some(refusal) = super::rename_calls::left_calls(state, found, &renames)
-        .or_else(|| rename_checks::left_dangling(found))
+        .or_else(|| rename_checks::left_unrenamed(found, &renames))
     {
         return refusal;
     }

@@ -37,6 +37,7 @@ pub(crate) mod name_net;
 mod organize_imports;
 mod python_imports;
 mod remove_duplicates;
+mod rename_bound;
 mod rename_calls;
 mod rename_checks;
 mod rename_locals;
@@ -155,12 +156,14 @@ impl RefactorSession {
         // A planner that previewed its own plan issued the token before it knew its notes.
         apply_notes::attach_to_token(&answer, &self.tokens);
         // An apply that wrote outside apply_edit_plan's writer still repeats what the
-        // previewed plan left open. apply_edit_plan and rename_symbol write through that
-        // writer, which repeats the notes itself.
+        // previewed plan left open. apply_edit_plan, rename_symbol and rename_related_symbols
+        // write through that writer, which repeats the notes itself.
         if let Some(notes) = presented_notes
             && !matches!(
                 operation,
-                Operation::ApplyEditPlan | Operation::RenameSymbol
+                Operation::ApplyEditPlan
+                    | Operation::RenameSymbol
+                    | Operation::RenameRelatedSymbols
             )
         {
             apply_notes::repeat_on_apply(&mut answer, &notes);
