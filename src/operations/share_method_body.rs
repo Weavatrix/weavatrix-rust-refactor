@@ -32,6 +32,10 @@
 //! wrapper keeps the body's own surrounding whitespace, and the helper is written in the file's
 //! line endings.
 //!
+//! The helper is `const fn` when one method is, since a `const fn` may call nothing else, and
+//! `unsafe fn`, called inside `unsafe { .. }`, when every method is; a method that enables a
+//! target feature keeps its body ([`super::helper_qualifiers`]).
+//!
 //! The plan is `COMPLETE` when `syn` parses every edited file and no shared body calls a method
 //! from a wrapper in another file than the helper. A body that does is resolved, in the helper,
 //! through the helper file's traits, which were matched with the wrapper's by the names it
@@ -43,6 +47,7 @@ mod placement;
 mod rust_module;
 
 use super::edits::{self, ByteEdit, with_line_endings_of};
+use super::helper_qualifiers::Qualifiers;
 use super::name_net::{
     Explained, NameNet, OpenPoints, TRAIT_IMPORTS_MATCHED_BY_NAME, trait_match_reference,
 };
@@ -113,6 +118,8 @@ struct Shape {
     cfgs: Vec<String>,
     /// The helper declares `<'a>` and ties its borrowed fields and its returned borrow to it.
     lifetime: bool,
+    /// `const` and `unsafe`, as the methods need them.
+    qualifiers: Qualifiers,
 }
 
 /// One field the body reads: whether every read, and whether any read, is a method call on it.
@@ -129,13 +136,14 @@ struct BodyUse {
 }
 
 /// What the members share: how each borrows `self`, the `cfg` conditions all of them are
-/// compiled under (module-level ones included), the subset the helper must carry itself, and
-/// the generic parameters any of their signatures may name.
+/// compiled under (module-level ones included), the subset the helper must carry itself, the
+/// generic parameters any of their signatures may name, and the qualifiers the helper needs.
 struct Context {
     receivers: Vec<Receiver>,
     cfgs: Vec<String>,
     emitted: Vec<String>,
     generics: Vec<String>,
+    qualifiers: Qualifiers,
 }
 
 /// A field's type as the helper writes it, what it resolves to, and the type itself.
@@ -567,6 +575,7 @@ fn shared_context(
     };
     let mut receivers = Vec::new();
     let mut generics = Vec::new();
+    let mut enclosing = Vec::new();
     let mut shared: Option<Vec<String>> = None;
     for index in members {
         let copy = &copies[*index];
@@ -592,7 +601,9 @@ fn shared_context(
         shared = Some(cfgs);
         receivers.push(context.receiver);
         generics.extend(context.generics.iter().cloned());
+        enclosing.push(context.enclosing);
     }
+    let qualifiers = Qualifiers::of(enclosing)?;
     let cfgs = shared.unwrap_or_default();
     // What the helper's own file is already compiled under needs no attribute of its own.
     let emitted = cfgs
@@ -605,6 +616,7 @@ fn shared_context(
         cfgs,
         emitted,
         generics,
+        qualifiers,
     })
 }
 
@@ -751,6 +763,7 @@ fn shape(
         ret,
         cfgs: context.emitted.clone(),
         lifetime,
+        qualifiers: context.qualifiers,
     })
 }
 
@@ -1078,7 +1091,12 @@ fn build_family(
             &ByteEdit::new(
                 copy.body_start,
                 copy.body_end,
-                invocation(&callee, &arguments, &copy.interior),
+                invocation(
+                    &shape
+                        .qualifiers
+                        .call(&format!("{callee}({})", arguments.join(", "))),
+                    &copy.interior,
+                ),
             ),
         );
     }
@@ -1122,8 +1140,7 @@ fn callee(helper_file: &str, method_file: &str, name: &str) -> Result<String, &'
 
 /// The call that replaces a body, inside the body's own leading and trailing whitespace, so the
 /// closing brace stays where it was and the file keeps its line endings.
-fn invocation(callee: &str, arguments: &[String], interior: &str) -> String {
-    let call = format!("{callee}({})", arguments.join(", "));
+fn invocation(call: &str, interior: &str) -> String {
     let code = interior.trim();
     let lead_end = interior.len() - interior.trim_start().len();
     let lead = interior.get(..lead_end).unwrap_or_default();
@@ -1161,8 +1178,9 @@ fn helper_source(source: &str, shape: &Shape, public: bool, name: &str, body: &s
         attributes.push_str("]\n");
     }
     let separator = if source.ends_with('\n') { "\n" } else { "\n\n" };
+    let qualifiers = shape.qualifiers.keywords();
     format!(
-        "{separator}{attributes}{visibility}fn {name}{generics}({params}){arrow} {{\n{body}\n}}\n"
+        "{separator}{attributes}{visibility}{qualifiers}fn {name}{generics}({params}){arrow} {{\n{body}\n}}\n"
     )
 }
 
@@ -1377,8 +1395,111 @@ fn helper_row(copies: &[Copy], family: &Family) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{indent_body, invocation, share_method_body};
-    use crate::test_support::fixture_state;
+    use crate::test_support::{fixture_repository, fixture_state, remove_fixture_path};
     use blazingly_json::{Value, json};
+
+    /// Two shapes in `src/shapes.rs` whose `area` methods are `rect` and `square` (`pub const
+    /// fn`, `pub unsafe fn`, ...), each `self.w * self.h`, with `extra` after them.
+    fn shapes(rect: &str, square: &str, extra: &str) -> Value {
+        let method = |head: &str| {
+            format!("    {head} area(&self) -> u32 {{\n        self.w * self.h\n    }}\n")
+        };
+        let source = format!(
+            "pub struct Rect {{\n    pub w: u32,\n    pub h: u32,\n}}\n\nimpl Rect {{\n{}}}\n\npub struct Square {{\n    pub w: u32,\n    pub h: u32,\n}}\n\nimpl Square {{\n{}}}\n{extra}",
+            method(rect),
+            method(square)
+        );
+        let root = fixture_repository(
+            "share-qualifiers",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+                ),
+                ("src/lib.rs", "pub mod shapes;\n"),
+                ("src/shapes.rs", &source),
+            ],
+        );
+        let engine = weavatrix_rust::Weavatrix::open(&root).expect("open");
+        let answer = share_method_body(engine.state(), &json!({}));
+        remove_fixture_path(&root);
+        answer
+    }
+
+    /// The text the plan's edits write, one edit per line of the result.
+    fn written(answer: &Value) -> String {
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("PLANNED"),
+            "{answer:?}"
+        );
+        let files = answer
+            .get("plan")
+            .and_then(|plan| plan.get("files"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        files
+            .iter()
+            .filter_map(|file| file.get("edits").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|edit| edit.get("after").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_const_method_shares_a_const_helper_its_constants_can_call() {
+        let answer = shapes(
+            "pub const fn",
+            "pub fn",
+            "\npub const AREA: u32 = Rect { w: 2, h: 3 }.area();\n",
+        );
+        let text = written(&answer);
+        assert!(
+            text.contains("\nconst fn area_of(w: u32, h: u32) -> u32 {"),
+            "{text}"
+        );
+        assert_eq!(text.matches("area_of(self.w, self.h)").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn unsafe_methods_share_an_unsafe_helper_called_in_unsafe_blocks() {
+        let text = written(&shapes("pub unsafe fn", "pub const unsafe fn", ""));
+        assert!(
+            text.contains("\nconst unsafe fn area_of(w: u32, h: u32) -> u32 {"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("unsafe { area_of(self.w, self.h) }").count(),
+            2,
+            "{text}"
+        );
+        let mixed = written(&shapes("pub unsafe fn", "pub fn", ""));
+        assert!(
+            mixed.contains("\nfn area_of(w: u32, h: u32) -> u32 {"),
+            "{mixed}"
+        );
+        assert!(!mixed.contains("unsafe {"), "{mixed}");
+    }
+
+    #[test]
+    fn a_method_that_enables_a_target_feature_keeps_its_body() {
+        let answer = shapes(
+            "#[target_feature(enable = \"avx2\")]\n    pub fn",
+            "pub fn",
+            "",
+        );
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("NO_EDITS"),
+            "{answer:?}"
+        );
+        assert!(
+            format!("{answer:?}").contains("target feature"),
+            "{answer:?}"
+        );
+    }
 
     #[test]
     fn a_repository_without_shared_methods_plans_nothing() {
@@ -1403,13 +1524,13 @@ mod tests {
 
     #[test]
     fn the_call_keeps_the_body_whitespace_around_it() {
-        let arguments = ["self.w".to_owned(), "self.h".to_owned()];
+        let call = "area_of(self.w, self.h)";
         assert_eq!(
-            invocation("area_of", &arguments, "\r\n        self.w * self.h\r\n    "),
+            invocation(call, "\r\n        self.w * self.h\r\n    "),
             "\r\n        area_of(self.w, self.h)\r\n    "
         );
         assert_eq!(
-            invocation("area_of", &arguments, " self.w * self.h "),
+            invocation(call, " self.w * self.h "),
             " area_of(self.w, self.h) "
         );
     }

@@ -27,6 +27,7 @@ mod edits;
 mod exposure;
 mod extract_duplicate;
 mod extract_window;
+mod helper_qualifiers;
 mod import_syntax;
 mod import_usage;
 mod journal;

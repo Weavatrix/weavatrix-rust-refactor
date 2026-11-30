@@ -17,23 +17,33 @@
 //! * a binding the window creates and does not hand back must be free of an observable `Drop`
 //!   (a guard would be released when the helper returns), and the function's tail expression is
 //!   never part of a window;
-//! * a free name with no written type — a parameter or `let` shadowed by a destructuring or
-//!   `let .. else` pattern, or by a macro statement, counts — a type that names the function's
-//!   generics, lifetimes or `Self`, an item declared inside the function, a `self` read, and a
-//!   borrowed output keep the window;
+//! * a binding with no written type — a parameter or `let` shadowed by a destructuring or
+//!   `let .. else` pattern, or a name a macro statement may bind, counts — a type that names the
+//!   function's generics, lifetimes or `Self`, an item declared inside the function, a `self`
+//!   read, and a borrowed output keep the window; a name no binding in scope has is an item of
+//!   the module (a constant, a static), which the helper names too;
 //! * the helper carries the `cfg` of the function and of its `impl`, and goes at the end of the
 //!   first copy's file that every other copy's module can reach, where every name in the window
 //!   must mean the same item, and every trait a method call may resolve through must be in scope
-//!   alike.
+//!   alike;
+//! * the helper is `const fn` when a copy sits in a `const fn`, which may call nothing else, and
+//!   `unsafe fn`, called inside `unsafe { .. }`, when every copy sits in an `unsafe fn`, whose
+//!   body may read a union field or call `get_unchecked` without a block; a copy in a
+//!   `#[target_feature]` function stays ([`helper_qualifiers`]). A window is a run of a function
+//!   body's own statements: a `const` or `static` initializer, a `const { .. }` block and an item
+//!   in a body are never part of one.
 //!
 //! A window kept for want of proof is marked `unproven`, and a call scoped to a function whose
 //! window stays with one of those answers `UNPROVEN`. The plan is `COMPLETE` when `syn` parses
-//! every edited file and no extracted window calls a method from a module other than the
-//! helper's; whether an import there names a trait is read from its name, so such a plan is
-//! `PARTIAL`, warns `TRAIT_IMPORTS_MATCHED_BY_NAME`, and lists each such file under
+//! every edited file and every window that calls a method from a module other than the helper's
+//! was compared through exactly the traits each module brings into scope. Whether an import
+//! names a trait is read from its name, so when one of those modules imports a `lower_case` or
+//! `UPPER_CASE` name from outside the standard library, taken for no trait by its case alone,
+//! the plan is `PARTIAL`, warns `TRAIT_IMPORTS_MATCHED_BY_NAME`, and lists each such file under
 //! `uncertainReferences` with what to check.
 
 use super::edits::{self, ByteEdit};
+use super::helper_qualifiers::{self, Enclosing, Qualifiers};
 use super::name_net::{OpenPoints, TRAIT_IMPORTS_MATCHED_BY_NAME, trait_match_reference};
 use super::rust_scope::{self, Place, Scope};
 use super::rust_type::render_type;
@@ -50,7 +60,7 @@ const NEXT: &str = "apply with apply_edit_plan (preview -> confirm).";
 /// How many kept rows an unscoped answer lists before it only counts them.
 const KEPT_LISTED: usize = 20;
 /// Reasons that put a window outside this tool's shape; every other reason is a proof gap.
-const OUT_OF_SHAPE: [&str; 7] = [
+const OUT_OF_SHAPE: [&str; 8] = [
     "the window is not straight-line",
     "the window leaves the function",
     "the window reads self",
@@ -58,6 +68,7 @@ const OUT_OF_SHAPE: [&str; 7] = [
     "cfg-split copies stay separate",
     "the span overlaps another copy",
     "the edit does not parse",
+    helper_qualifiers::TARGET_FEATURE,
 ];
 const UNTYPED: &str = "a binding has no written type";
 /// Types whose values are copied, never moved or mutated through a call.
@@ -125,6 +136,9 @@ struct Fun {
     cfg: String,
     source: String,
     signature: syn::Signature,
+    /// Whether it is `const` or `unsafe`, or enables a target feature: what its body may do
+    /// that a plain helper's may not.
+    enclosing: Enclosing,
     /// Type and const parameters of the function and its `impl`, and lifetimes as `'a`.
     generics: BTreeSet<String>,
     /// Names of the items the body declares; a helper outside the function cannot see them.
@@ -243,8 +257,8 @@ struct Window {
     helper: String,
     edits: BTreeMap<String, Vec<ByteEdit>>,
     sites: usize,
-    /// The window calls a method and a copy sits in another module than the helper: the traits
-    /// in scope there were matched with the helper's by name.
+    /// The window calls a method, a copy sits in another module than the helper, and one of
+    /// the modules imports a name that was taken for no trait by its case alone.
     traits_by_name: bool,
 }
 
@@ -347,8 +361,8 @@ fn trait_matches(windows: &[Window]) -> Vec<Value> {
 /// The plan's completeness. Every extracted window already stands on its evidence: a written
 /// type for every binding that crosses, a pass mode its uses prove, every name meaning the same
 /// item where the helper goes. Open points: an edited file `syn` does not parse, and a window
-/// that calls a method from another module than the helper's, where the traits in scope were
-/// matched by name. A window kept for want of proof is not one: it is not edited.
+/// that calls a method from another module than the helper's, where an import was taken for no
+/// trait by its name alone. A window kept for want of proof is not one: it is not edited.
 fn completeness(state: &RepositoryState, windows: &[Window]) -> OpenPoints {
     let mut completeness = OpenPoints::new();
     for (file, file_edits) in merged(windows) {
@@ -595,6 +609,7 @@ fn push_fun(
         cfg,
         source: source.to_owned(),
         signature: signature.clone(),
+        enclosing: Enclosing::of(signature, attrs),
         generics,
         body_items,
         body_uses,
@@ -785,6 +800,8 @@ fn prepare(
     if overlaps_itself(funs, &sites) {
         return Err("the span overlaps another copy".to_owned());
     }
+    let qualifiers =
+        Qualifiers::of(sites.iter().map(|site| funs[site.fun].enclosing)).map_err(str::to_owned)?;
     let mut facts = Vec::new();
     let mut early_drop = None;
     for site in &sites {
@@ -811,15 +828,24 @@ fn prepare(
     if let Some(reason) = early_drop {
         return Err(reason);
     }
-    build_window(
+    let mut window = build_window(
         state,
         funs,
         text,
         &ordered,
         &facts[0],
-        (&helper_file, prefix.as_deref()),
+        (&helper_file, prefix.as_deref(), qualifiers),
         taken,
-    )
+    )?;
+    // The traits of the modules were compared exactly unless one imports a name that was taken
+    // for no trait by its case alone.
+    window.traits_by_name &= ordered.iter().any(|site| {
+        modules
+            .get(&funs[site.fun].file)
+            .and_then(Option::as_ref)
+            .is_none_or(|module| module.scope.reads_traits_by_name())
+    });
+    Ok(window)
 }
 
 fn dedup(sites: &[Site]) -> Vec<Site> {
@@ -1105,25 +1131,23 @@ fn outputs(fun: &Fun, walk: &Walk<'_>, later: &str) -> Result<Vec<Output>, Strin
     Ok(outputs)
 }
 
-/// The typed parameters and the simple `let` bindings before the window. A name a destructuring
-/// or `let .. else` pattern binds, or a macro statement may bind, loses its type: it may no
-/// longer be the parameter or `let` that wrote one.
+/// Every binding in scope where the window starts: the typed parameters and the simple `let`s
+/// before it with their written types. A name a destructuring or `let .. else` pattern binds,
+/// or a macro statement may bind, is there without a type: it may no longer be the parameter or
+/// `let` that wrote one, or it is no item. A name that is not here is no binding at all.
 fn outer_bindings(fun: &Fun, from: usize) -> BTreeMap<String, Outer> {
     let mut env = BTreeMap::new();
     for input in &fun.signature.inputs {
         let syn::FnArg::Typed(typed) = input else {
             continue;
         };
-        let Some((name, inner, mutable)) = binding(&typed.pat) else {
-            continue;
-        };
-        env.insert(
-            name,
-            Outer {
-                ty: render_type(&typed.ty).or(inner),
-                mutable,
-            },
-        );
+        match binding(&typed.pat) {
+            Some((name, inner, mutable)) => {
+                let ty = render_type(&typed.ty).or(inner);
+                env.insert(name, Outer { ty, mutable });
+            }
+            None => untyped(&typed.pat, &mut env),
+        }
     }
     for piece in fun.stmts.iter().take(from) {
         match &piece.stmt {
@@ -1131,31 +1155,38 @@ fn outer_bindings(fun: &Fun, from: usize) -> BTreeMap<String, Outer> {
                 if let Some((name, ty, mutable)) = simple_let(&piece.stmt) {
                     env.insert(name, Outer { ty, mutable });
                 } else {
-                    let mut names = BTreeSet::new();
-                    rust_scope::pattern_names(&local.pat, &mut names);
-                    for name in names {
-                        env.insert(
-                            name,
-                            Outer {
-                                ty: None,
-                                mutable: false,
-                            },
-                        );
-                    }
+                    untyped(&local.pat, &mut env);
                 }
             }
             syn::Stmt::Macro(statement) if !plain_macro(&statement.mac) => {
                 let words = rust_scope::words(&fun.file, &piece.text);
                 for name in words.free.iter().chain(words.bound.iter()) {
-                    if let Some(outer) = env.get_mut(name) {
-                        outer.ty = None;
-                    }
+                    let outer = env.entry(name.clone()).or_insert(Outer {
+                        ty: None,
+                        mutable: false,
+                    });
+                    outer.ty = None;
                 }
             }
             _ => {}
         }
     }
     env
+}
+
+/// Records every name `pattern` binds as a binding without a written type.
+fn untyped(pattern: &syn::Pat, env: &mut BTreeMap<String, Outer>) {
+    let mut names = BTreeSet::new();
+    rust_scope::pattern_names(pattern, &mut names);
+    for name in names {
+        env.insert(
+            name,
+            Outer {
+                ty: None,
+                mutable: false,
+            },
+        );
+    }
 }
 
 fn plain_macro(mac: &syn::Macro) -> bool {
@@ -1564,7 +1595,11 @@ impl Walk<'_> {
                 self.uses.entry(name).or_default().push(how);
                 Ok(())
             }
-            _ => Err(UNTYPED.to_owned()),
+            Some(_) => Err(UNTYPED.to_owned()),
+            // No binding in scope has this name, so it names an item: a constant, a static, a
+            // function or a unit value. The helper names it too, where `foreign_names` and the
+            // placement check that it means the same item.
+            None => Ok(()),
         }
     }
 
@@ -1626,13 +1661,15 @@ const fn assigns(op: &syn::BinOp) -> bool {
     )
 }
 
+/// The edits of one window: each copy becomes a call, and the helper — in `helper_file`, named
+/// from the other files through `prefix`, with the `qualifiers` its sources need — is appended.
 fn build_window(
     state: &RepositoryState,
     funs: &[Fun],
     body: &str,
     ordered: &[Site],
     facts: &Facts,
-    (helper_file, prefix): (&str, Option<&str>),
+    (helper_file, prefix, qualifiers): (&str, Option<&str>, Qualifiers),
     taken: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Window, String> {
     let helper_file = helper_file.to_owned();
@@ -1661,14 +1698,25 @@ fn build_window(
         edits
             .entry(fun.file.clone())
             .or_default()
-            .push(ByteEdit::new(start, end, call_text(&callee, facts)));
+            .push(ByteEdit::new(
+                start,
+                end,
+                call_text(&callee, facts, qualifiers),
+            ));
     }
     let cfg = if funs[ordered[0].fun].cfg.is_empty() {
         String::new()
     } else {
         format!("{}\n", funs[ordered[0].fun].cfg)
     };
-    let mut appended = helper_text(&cfg, files.len() > 1, &helper, facts, body);
+    let visibility = if files.len() > 1 { "pub(crate) " } else { "" };
+    let mut appended = helper_text(
+        &cfg,
+        &format!("{visibility}{}", qualifiers.keywords()),
+        &helper,
+        facts,
+        body,
+    );
     if source.contains("\r\n") {
         appended = appended.replace('\n', "\r\n");
     }
@@ -1721,7 +1769,7 @@ fn fresh_name(
         .ok_or_else(|| format!("no free helper name near `{base}`"))
 }
 
-fn call_text(callee: &str, facts: &Facts) -> String {
+fn call_text(callee: &str, facts: &Facts, qualifiers: Qualifiers) -> String {
     let args = facts
         .params
         .iter()
@@ -1732,7 +1780,7 @@ fn call_text(callee: &str, facts: &Facts) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let call = format!("{callee}({args})");
+    let call = qualifiers.call(&format!("{callee}({args})"));
     let bound = |output: &Output| {
         if output.mutable {
             format!("mut {}", output.name)
@@ -1750,8 +1798,9 @@ fn call_text(callee: &str, facts: &Facts) -> String {
     }
 }
 
-fn helper_text(cfg: &str, public: bool, name: &str, facts: &Facts, body: &str) -> String {
-    let visibility = if public { "pub(crate) " } else { "" };
+/// The helper: its `cfg`, then `head` (visibility and qualifiers, each followed by a space),
+/// then `fn name(..)` with the window as its body.
+fn helper_text(cfg: &str, head: &str, name: &str, facts: &Facts, body: &str) -> String {
     let args = facts
         .params
         .iter()
@@ -1788,7 +1837,7 @@ fn helper_text(cfg: &str, public: bool, name: &str, facts: &Facts, body: &str) -
         }
     };
     format!(
-        "\n{cfg}{visibility}fn {name}({args}){ret} {{\n{}{tail}\n}}\n",
+        "\n{cfg}{head}fn {name}({args}){ret} {{\n{}{tail}\n}}\n",
         indent_body(body)
     )
 }
@@ -1891,8 +1940,319 @@ fn site_row(fun: &Fun, site: &Site, reason: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{Crossing, Kind, Pass, Use, extract_window, pass_for};
-    use crate::test_support::fixture_state;
+    use crate::test_support::{fixture_repository, fixture_state, remove_fixture_path};
     use blazingly_json::{Value, json};
+
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+    /// A four-line window over `x: u32` that defines `total`.
+    const WINDOW: &str = "    let base: u32 = x + 1;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n";
+
+    /// A function `head name(x: u32) -> u32` holding the window, then `total + tag`.
+    fn holder(head: &str, name: &str, tag: u32) -> String {
+        format!(
+            "{head} {name}(x: u32) -> u32 {{\n    let tag: u32 = {tag};\n{WINDOW}    total + tag\n}}\n"
+        )
+    }
+
+    /// The unscoped answer over `files` and a manifest.
+    fn answer_for(name: &str, files: &[(&str, &str)]) -> Value {
+        let mut all = vec![MANIFEST];
+        all.extend_from_slice(files);
+        let root = fixture_repository(name, &all);
+        let engine = weavatrix_rust::Weavatrix::open(&root).expect("open");
+        let answer = extract_window(engine.state(), &json!({}));
+        remove_fixture_path(&root);
+        answer
+    }
+
+    /// The text each edit of the plan writes, in order.
+    fn edits(answer: &Value) -> Vec<String> {
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("PLANNED"),
+            "{answer:?}"
+        );
+        let mut written = Vec::new();
+        for file in answer
+            .get("plan")
+            .and_then(|plan| plan.get("files"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for edit in file
+                .get("edits")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let after = edit.get("after").and_then(Value::as_str);
+                written.push(after.unwrap_or_default().to_owned());
+            }
+        }
+        written
+    }
+
+    fn written(answer: &Value) -> String {
+        edits(answer).join("\n")
+    }
+
+    #[test]
+    fn a_window_in_const_fns_becomes_a_const_helper_their_constants_can_call() {
+        let source = format!(
+            "{}\n{}\npub const A: u32 = pa(1);\npub const B: u32 = pb(1);\n",
+            holder("pub const fn", "pa", 1),
+            holder("pub const fn", "pb", 2)
+        );
+        let answer = answer_for(
+            "win-const-fn",
+            &[("src/lib.rs", "pub mod cf;\n"), ("src/cf.rs", &source)],
+        );
+        let text = written(&answer);
+        assert!(
+            text.contains("\nconst fn total_block(x: u32) -> u32 {"),
+            "{text}"
+        );
+        assert!(text.contains("let total = total_block(x);"), "{text}");
+    }
+
+    #[test]
+    fn a_window_in_a_const_method_beside_a_plain_one_is_a_const_helper_in_crlf() {
+        let indented = |text: String| {
+            text.lines()
+                .map(|line| ["    ", line, "\r\n"].concat())
+                .collect::<String>()
+        };
+        let source = format!(
+            "pub struct Calc;\r\n\r\nimpl Calc {{\r\n{}\r\n{}}}\r\n",
+            indented(holder("pub const fn", "pa", 1)),
+            indented(holder("pub fn", "pb", 2))
+        );
+        let answer = answer_for(
+            "win-const-method",
+            &[("src/lib.rs", "pub mod cm;\n"), ("src/cm.rs", &source)],
+        );
+        let text = written(&answer);
+        let helper = edits(&answer)
+            .into_iter()
+            .find(|edit| edit.contains("const fn total_block"))
+            .unwrap_or_default();
+        assert!(
+            helper.contains("\r\nconst fn total_block(x: u32) -> u32 {\r\n"),
+            "{text:?}"
+        );
+        assert!(!helper.replace("\r\n", "").contains('\n'), "{helper:?}");
+        assert_eq!(text.matches("total_block(x);").count(), 2, "{text:?}");
+    }
+
+    #[test]
+    fn a_window_in_const_fns_of_two_files_is_a_crate_visible_const_helper() {
+        let answer = answer_for(
+            "win-const-files",
+            &[
+                ("src/lib.rs", "pub mod p;\npub mod r;\n"),
+                ("src/p.rs", &holder("pub const fn", "first", 1)),
+                ("src/r.rs", &holder("pub const fn", "second", 2)),
+            ],
+        );
+        let text = written(&answer);
+        assert!(
+            text.contains("pub(crate) const fn total_block(x: u32) -> u32"),
+            "{text}"
+        );
+        assert!(text.contains("crate::p::total_block(x)"), "{text}");
+    }
+
+    #[test]
+    fn a_window_in_unsafe_fns_is_an_unsafe_helper_called_in_unsafe_blocks() {
+        let holder = |name: &str, tag: u32| {
+            format!(
+                "pub unsafe fn {name}(v: &[u32]) -> u32 {{\n    let tag: u32 = {tag};\n    let base: u32 = *v.get_unchecked(0) + 1;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n    total + tag\n}}\n"
+            )
+        };
+        let source = format!("{}\n{}", holder("pa", 1), holder("pb", 2));
+        let answer = answer_for(
+            "win-unsafe-fn",
+            &[("src/lib.rs", "pub mod us;\n"), ("src/us.rs", &source)],
+        );
+        let text = written(&answer);
+        assert!(
+            text.contains("\nunsafe fn total_block(v: &[u32]) -> u32 {"),
+            "{text}"
+        );
+        assert!(
+            text.contains("let total = unsafe { total_block(v) };"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_window_shared_with_a_safe_async_or_extern_fn_is_a_plain_helper() {
+        let source = format!(
+            "{}\n{}\n{}",
+            holder("pub unsafe fn", "pa", 1),
+            holder("pub async fn", "pb", 2),
+            holder("pub extern \"C\" fn", "pc", 3)
+        );
+        let answer = answer_for(
+            "win-plain-mix",
+            &[("src/lib.rs", "pub mod pm;\n"), ("src/pm.rs", &source)],
+        );
+        let text = written(&answer);
+        assert!(text.contains("\nfn total_block(x: u32) -> u32 {"), "{text}");
+        assert!(!text.contains("unsafe {"), "{text}");
+        assert_eq!(
+            text.matches("let total = total_block(x);").count(),
+            3,
+            "{text}"
+        );
+    }
+
+    /// A window reading `K` in `pa` and `pb`, each written `head pa(params) -> u32` with
+    /// `prelude` as its first statements.
+    fn reading_k(head: &str, params: &str, prelude: &str) -> String {
+        let one = |name: &str, tag: u32| {
+            format!(
+                "{head} {name}({params}) -> u32 {{\n{prelude}    let tag: u32 = {tag};\n    let base: u32 = x + K;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n    total + tag\n}}\n"
+            )
+        };
+        format!("{}\n{}", one("pa", 1), one("pb", 2))
+    }
+
+    /// The reason of the first kept row.
+    fn kept_reason(answer: &Value) -> String {
+        assert!(answer.get("plan").is_none(), "{answer:?}");
+        answer
+            .get("kept")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_module_constant_is_named_by_the_helper_and_not_taken_for_a_binding() {
+        let source = format!("const K: u32 = 2;\n\n{}", reading_k("pub fn", "x: u32", ""));
+        let answer = answer_for(
+            "win-module-const",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &source)],
+        );
+        let text = written(&answer);
+        assert!(text.contains("fn total_block(x: u32) -> u32 {"), "{text}");
+        assert!(text.contains("let base: u32 = x + K;"), "{text}");
+        let statics = format!(
+            "static K: u32 = 2;\n\n{}",
+            reading_k("pub fn", "x: u32", "")
+        )
+        .replace('\n', "\r\n");
+        let answer = answer_for(
+            "win-module-static",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &statics)],
+        );
+        assert!(
+            written(&answer).contains("\r\nfn total_block(x: u32) -> u32 {\r\n"),
+            "{answer:?}"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_no_module_item_keeps_its_own_reason() {
+        let in_body = reading_k("pub fn", "x: u32", "    const K: u32 = 3;\n");
+        let answer = answer_for(
+            "win-body-const",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &in_body)],
+        );
+        assert!(
+            kept_reason(&answer).contains("which `pa` declares inside its body"),
+            "{answer:?}"
+        );
+        let generic =
+            reading_k("pub fn", "x: u32", "").replace("(x: u32)", "<const K: u32>(x: u32)");
+        let answer = answer_for(
+            "win-const-generic",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &generic)],
+        );
+        assert!(
+            kept_reason(&answer).contains("a generic parameter"),
+            "{answer:?}"
+        );
+        let destructured = reading_k("pub fn", "(x, K): (u32, u32)", "");
+        let answer = answer_for(
+            "win-destructured",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &destructured)],
+        );
+        assert_eq!(kept_reason(&answer), super::UNTYPED, "{answer:?}");
+        let macro_bound = format!(
+            "macro_rules! bind {{\n    ($name:ident) => {{\n        let $name: u32 = 3;\n    }};\n}}\n\n{}",
+            reading_k("pub fn", "x: u32", "    bind!(K);\n")
+        );
+        let answer = answer_for(
+            "win-macro-bound",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &macro_bound)],
+        );
+        assert_eq!(kept_reason(&answer), super::UNTYPED, "{answer:?}");
+    }
+
+    /// A repeated run inside a `const` or `static` initializer, or inside a `const { .. }` block
+    /// of a function, is in const context, where a plain helper could not be called. It is never
+    /// a window: windows are runs of a function body's own statements.
+    #[test]
+    fn a_run_in_a_const_initializer_or_a_const_block_is_never_a_window() {
+        let block = |tail: &str| {
+            format!(
+                "{{\n    let base: u32 = 1 + 1;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n    {tail}\n}}"
+            )
+        };
+        let source = format!(
+            "pub const A: u32 = {};\n\npub static B: u32 = {};\n\npub fn pc(x: u32) -> u32 {{\n    let tag: u32 = const {};\n    tag + x\n}}\n\npub fn pd(x: u32) -> u32 {{\n    let tag: u32 = const {};\n    tag * x\n}}\n",
+            block("total + 1"),
+            block("total * 2"),
+            block("total - 1").replace('\n', "\n    "),
+            block("total - 2").replace('\n', "\n    "),
+        );
+        for (name, text) in [
+            ("win-const-context", source.clone()),
+            ("win-const-context-crlf", source.replace('\n', "\r\n")),
+        ] {
+            let answer = answer_for(
+                name,
+                &[("src/lib.rs", "pub mod cc;\n"), ("src/cc.rs", &text)],
+            );
+            assert_eq!(
+                answer.get("status").and_then(Value::as_str),
+                Some("NO_EDITS"),
+                "{answer:?}"
+            );
+            assert!(answer.get("plan").is_none(), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_in_a_target_feature_fn_stays() {
+        let source = format!(
+            "#[target_feature(enable = \"avx2\")]\n{}\n{}",
+            holder("pub fn", "pa", 1),
+            holder("pub fn", "pb", 2)
+        );
+        let answer = answer_for(
+            "win-target-feature",
+            &[("src/lib.rs", "pub mod tf;\n"), ("src/tf.rs", &source)],
+        );
+        assert_eq!(
+            answer.get("status").and_then(Value::as_str),
+            Some("NO_EDITS"),
+            "{answer:?}"
+        );
+        assert!(
+            format!("{answer:?}").contains("target feature"),
+            "{answer:?}"
+        );
+    }
 
     /// How a binding of a type that is `Copy`, inert, or neither, crosses into the helper.
     fn pass(ty: &str, mutable: bool, uses: &[Use], later: bool, before: bool) -> Option<Pass> {

@@ -18,7 +18,9 @@
 //! * the body calls a method and the two modules bring different traits into scope;
 //! * the body expands a macro that reads where it is compiled (`module_path!`, `file!`,
 //!   `line!`, `include_str!`), or a macro whose expansion this plan cannot see;
-//! * an attribute binds it (`#[test]`), it is exported, or its body can load code dynamically;
+//! * an attribute binds it (`#[test]`), its body can load code dynamically, or another crate may
+//!   call it: it is `pub` in the library on a path of `pub` modules, or a `pub use` there may
+//!   re-export it (a `pub fn` in a private module, or in a binary, is not exported);
 //! * no graph edge reaches it — unused copies stay for `remove_duplicates`.
 //!
 //! The kept copy is the first by place that the others can reach. Methods stay for
@@ -26,11 +28,14 @@
 //! behaviour is marked `unproven`, and a call scoped to a function whose copies all stay with one
 //! of those answers `UNPROVEN`.
 //!
-//! The plan is `COMPLETE` when `syn` parses every edited file and no replaced body calls a
-//! method. A body that does is resolved through the traits each module imports, and whether an
+//! The plan is `COMPLETE` when `syn` parses every edited file and every replaced body that calls
+//! a method was compared through exactly the traits each module brings into scope. Whether an
 //! import names a trait is read from its name (`UpperCamelCase` may, a well-known standard type
-//! does not), so such a plan is `PARTIAL`, warns `TRAIT_IMPORTS_MATCHED_BY_NAME`, and lists each
-//! replaced copy under `uncertainReferences` with what to check. The plan is not written here.
+//! or a `lower_case` standard path does not): when one of the modules imports a `lower_case` or
+//! `UPPER_CASE` name from outside the standard library, which is taken for no trait by its case
+//! alone, the plan is `PARTIAL`, warns `TRAIT_IMPORTS_MATCHED_BY_NAME`, and lists each replaced
+//! copy under `uncertainReferences` with what to check. Modules that import nothing that way are
+//! compared exactly. The plan is not written here.
 
 use super::edits::{self, ByteEdit};
 use super::name_net::{OpenPoints, TRAIT_IMPORTS_MATCHED_BY_NAME, binding, trait_match_reference};
@@ -48,6 +53,7 @@ const MAX_DELETIONS: usize = 200;
 const NEXT: &str = "apply with apply_edit_plan (preview -> confirm).";
 const UNUSED: &str = "no graph edge reaches this copy; remove_duplicates deletes unused copies";
 const METHODS: &str = "identical methods stay on their types; use share_method_body";
+const EXPORTED: &str = "exported symbol may have callers outside this repository";
 
 /// One copy of a duplicated declaration.
 #[derive(Clone)]
@@ -63,6 +69,9 @@ struct Twin {
     end: usize,
     text: String,
     used: bool,
+    /// The graph marks it exported: it is declared `pub`.
+    public: bool,
+    /// Its body can load code dynamically.
     blocked: Option<&'static str>,
 }
 
@@ -94,6 +103,9 @@ struct Site {
     newline: &'static str,
     /// The entry point or framework binding that calls this copy without naming it.
     binding: Option<String>,
+    /// Another crate may call it: `pub`, in the library, and reachable by a `pub` path or a
+    /// re-export. A `pub fn` in a private module of the library, or in a binary, is not.
+    exported: bool,
 }
 
 #[derive(Clone)]
@@ -102,7 +114,8 @@ struct Family {
     /// Each replaced copy and the path its import names.
     removed: Vec<(usize, String)>,
     edits: BTreeMap<String, Vec<ByteEdit>>,
-    /// The body calls a method, which the traits in scope resolve: they were matched by name.
+    /// The body calls a method, which the traits in scope resolve, and one of the modules has an
+    /// import that was taken for no trait by its name alone.
     methods: bool,
 }
 
@@ -198,8 +211,8 @@ fn trait_matches(twins: &[Twin], families: &[Family]) -> Vec<Value> {
 /// The plan's completeness. Every replacement already stands on its evidence: the same crate and
 /// `cfg`, the kept copy reachable, every free name meaning the same item in both modules, and
 /// every way the old copy was reached still resolving through the import. Open points: an edited
-/// file `syn` does not parse, and a body that calls a method, which the traits in scope resolve
-/// and which were matched by name.
+/// file `syn` does not parse, and a body that calls a method where one of the modules has an
+/// import taken for no trait by its name alone.
 fn completeness(state: &RepositoryState, families: &[Family]) -> OpenPoints {
     let mut completeness = OpenPoints::new();
     for (file, file_edits) in by_file(families) {
@@ -342,7 +355,8 @@ fn declarations(state: &RepositoryState) -> Vec<Twin> {
         let Some(index) = graph.node_index(node.id.as_str()) else {
             continue;
         };
-        let blocked = block_reason(node, text);
+        let blocking = Risk::assess(node, Some(text)).blocking();
+        let dynamic = blocking.contains(&"DYNAMIC_LOADING") || blocking.contains(&"REFLECTION");
         let used = graph
             .incoming_at(index)
             .any(|edge| edge.kind != EdgeKind::Contains);
@@ -357,21 +371,11 @@ fn declarations(state: &RepositoryState) -> Vec<Twin> {
             end: range.end,
             text: text.to_owned(),
             used,
-            blocked,
+            public: blocking.contains(&"EXTERNAL_CONSUMERS"),
+            blocked: dynamic.then_some("the body can load code dynamically"),
         });
     }
     drop_nested(&found)
-}
-
-fn block_reason(node: &weavatrix_graph::Node, text: &str) -> Option<&'static str> {
-    let blocking = Risk::assess(node, Some(text)).blocking();
-    if blocking.contains(&"EXTERNAL_CONSUMERS") {
-        return Some("exported symbol may have callers outside this repository");
-    }
-    if blocking.contains(&"DYNAMIC_LOADING") || blocking.contains(&"REFLECTION") {
-        return Some("the body can load code dynamically");
-    }
-    None
 }
 
 fn drop_nested(twins: &[Twin]) -> Vec<Twin> {
@@ -507,8 +511,12 @@ fn site_of(
         .unwrap_or_default()
         .to_owned();
     let leading = source.get(twin.leading..twin.start).unwrap_or_default();
+    let exported = twin.public
+        && matches!(function.vis, syn::Visibility::Public(_))
+        && place.exported(layout, &twin.label);
     Ok(Site {
         scope: Scope::of(place.path(), items).in_edition(layout.modern(&place)),
+        exported,
         place,
         cfg: cfg.join("\n"),
         cfg_lines,
@@ -566,7 +574,7 @@ fn plan_partition(
     let Some((keeper_at, verdicts)) = choose(twins, &partition, &words) else {
         for (index, site) in &partition {
             let twin = &twins[*index];
-            let reason = match (twin.blocked, &site.binding) {
+            let reason = match (stays(twin, site), &site.binding) {
                 (Some(reason), _) => reason.to_owned(),
                 (None, Some(bound)) => format!("stays: {bound}"),
                 (None, None) if !twin.used => UNUSED.to_owned(),
@@ -580,11 +588,13 @@ fn plan_partition(
     let path = format!("{}::{}", keeper_site.place.path_text(), twins[keeper].label);
     let mut edits = BTreeMap::<String, Vec<ByteEdit>>::new();
     let mut removed = Vec::new();
+    let mut by_name = keeper_site.scope.reads_traits_by_name();
     for (position, verdict) in verdicts {
         let (index, site) = &partition[position];
         let twin = &twins[*index];
         match verdict {
             Ok(()) => {
+                by_name |= site.scope.reads_traits_by_name();
                 edits
                     .entry(twin.file.clone())
                     .or_default()
@@ -617,7 +627,7 @@ fn plan_partition(
         keeper,
         removed,
         edits,
-        methods: words.methods,
+        methods: words.methods && by_name,
     })
 }
 
@@ -634,7 +644,7 @@ fn choose(twins: &[Twin], partition: &[(usize, Site)], words: &Words) -> Option<
     let mut fallback = None;
     for (position, (index, site)) in partition.iter().enumerate() {
         let twin = &twins[*index];
-        if !twin.used || twin.blocked.is_some() || site.binding.is_some() {
+        if !twin.used || stays(twin, site).is_some() || site.binding.is_some() {
             continue;
         }
         let verdicts = partition
@@ -669,7 +679,7 @@ fn replaceable(
     words: &Words,
 ) -> Result<(), Refusal> {
     let refuse = |reason: String, unproven: bool| Err(Refusal { reason, unproven });
-    if let Some(reason) = other.blocked {
+    if let Some(reason) = stays(other, other_site) {
         return refuse(reason.to_owned(), false);
     }
     if let Some(reason) = &other_site.binding {
@@ -696,6 +706,15 @@ fn replaceable(
         );
     }
     Ok(())
+}
+
+/// Why a copy may be neither kept for the others nor replaced: another crate may call it, or
+/// its body can load code dynamically.
+fn stays(twin: &Twin, site: &Site) -> Option<&'static str> {
+    if site.exported {
+        return Some(EXPORTED);
+    }
+    twin.blocked
 }
 
 /// The names a copy's text reads, with its parameters and generics bound.
@@ -965,6 +984,166 @@ mod tests {
             }),
             "{answer:?}"
         );
+    }
+
+    const PUB_TWICE: &str =
+        "pub fn twice(x: u32) -> u32 {\n    x * 2\n}\n\npub fn run() -> u32 {\n    twice(3)\n}\n";
+
+    /// `alpha` and `beta` each with a used `pub fn twice`, declared by `root` (`src/lib.rs` or
+    /// `src/main.rs`) as `declarations`.
+    fn pub_twins(name: &str, root: &str, declarations: &str) -> Value {
+        answer_for(
+            name,
+            &[
+                MANIFEST,
+                (root, declarations),
+                ("src/alpha.rs", PUB_TWICE),
+                ("src/beta.rs", PUB_TWICE),
+            ],
+            &json!({}),
+        )
+    }
+
+    fn says_exported(answer: &Value) -> bool {
+        answer.get("plan").is_none() && format!("{answer:?}").contains(super::EXPORTED)
+    }
+
+    #[test]
+    fn pub_copies_no_other_crate_can_reach_are_shared() {
+        for (name, root, declarations) in [
+            ("dup-pub-private", "src/lib.rs", "mod alpha;\nmod beta;\n"),
+            (
+                "dup-pub-crate",
+                "src/lib.rs",
+                "pub(crate) mod alpha;\npub(crate) mod beta;\n",
+            ),
+            (
+                "dup-pub-binary",
+                "src/main.rs",
+                "pub mod alpha;\npub mod beta;\n\nfn main() {}\n",
+            ),
+            (
+                "dup-pub-private-crlf",
+                "src/lib.rs",
+                "mod alpha;\r\nmod beta;\r\n\r\npub use alpha::run;\r\n",
+            ),
+        ] {
+            let answer = pub_twins(name, root, declarations);
+            assert_eq!(
+                answer.get("status").and_then(Value::as_str),
+                Some("PLANNED"),
+                "{name}: {answer:?}"
+            );
+            assert!(
+                format!("{:?}", answer.get("plan")).contains("pub use crate::alpha::twice;"),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pub_copies_another_crate_may_reach_stay() {
+        for (name, declarations) in [
+            ("dup-pub-path", "pub mod alpha;\npub mod beta;\n"),
+            (
+                "dup-pub-reexported",
+                "mod alpha;\nmod beta;\n\npub use beta::twice;\n",
+            ),
+            (
+                "dup-pub-renamed",
+                "mod alpha;\nmod beta;\n\npub use self::beta::{twice as double, run};\n",
+            ),
+            (
+                "dup-pub-glob",
+                "mod alpha;\nmod beta;\n\npub use beta::*;\n",
+            ),
+            (
+                "dup-pub-macro",
+                "macro_rules! expose {\n    () => {\n        pub use beta::twice;\n    };\n}\n\nmod alpha;\nmod beta;\n\nexpose!();\n",
+            ),
+        ] {
+            let answer = pub_twins(name, "src/lib.rs", declarations);
+            assert!(says_exported(&answer), "{name}: {answer:?}");
+        }
+        // `beta` is a `pub` module inside the private `outer`, and the library re-exports it.
+        for (name, root) in [
+            ("dup-pub-module", "mod outer;\n\npub use outer::beta;\n"),
+            (
+                "dup-pub-module-self",
+                "mod outer;\n\npub use outer::{beta::{self}};\n",
+            ),
+        ] {
+            let answer = answer_for(
+                name,
+                &[
+                    MANIFEST,
+                    ("src/lib.rs", root),
+                    ("src/outer.rs", "pub mod alpha;\npub mod beta;\n"),
+                    ("src/outer/alpha.rs", PUB_TWICE),
+                    ("src/outer/beta.rs", PUB_TWICE),
+                ],
+                &json!({}),
+            );
+            assert!(says_exported(&answer), "{name}: {answer:?}");
+        }
+        // Re-exporting the private `outer`'s `alpha` leaves `beta`'s copy out of reach: only
+        // `alpha`'s is exported, and an exported copy is neither kept nor replaced.
+        let answer = answer_for(
+            "dup-pub-module-other",
+            &[
+                MANIFEST,
+                ("src/lib.rs", "mod outer;\n\npub use outer::alpha;\n"),
+                ("src/outer.rs", "pub mod alpha;\npub mod beta;\n"),
+                ("src/outer/alpha.rs", PUB_TWICE),
+                ("src/outer/beta.rs", PUB_TWICE),
+            ],
+            &json!({}),
+        );
+        let exported = answer
+            .get("kept")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|row| row.get("reason").and_then(Value::as_str) == Some(super::EXPORTED))
+            .filter_map(|row| row.get("file").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(exported, ["src/outer/alpha.rs"], "{answer:?}");
+    }
+
+    #[test]
+    fn copies_whose_qualifiers_differ_are_not_one_family() {
+        let body = "twice(x: u32) -> u32 {\n    x * 2\n}\n";
+        for (name, alpha, beta) in [
+            ("dup-const-plain", "const fn", "fn"),
+            ("dup-plain-const", "fn", "const fn"),
+            ("dup-unsafe-plain", "unsafe fn", "fn"),
+            ("dup-async-plain", "async fn", "fn"),
+            ("dup-extern-plain", "extern \"C\" fn", "fn"),
+        ] {
+            let user = |qualifiers: &str| {
+                if qualifiers.starts_with("async") {
+                    "pub async fn run() -> u32 {\n    twice(2).await\n}\n"
+                } else if qualifiers.starts_with("unsafe") {
+                    "pub fn run() -> u32 {\n    unsafe { twice(2) }\n}\n"
+                } else if qualifiers.starts_with("const") {
+                    "pub const RUN: u32 = twice(2);\n"
+                } else {
+                    "pub fn run() -> u32 {\n    twice(2)\n}\n"
+                }
+            };
+            let files = [
+                MANIFEST,
+                ("src/lib.rs", "pub mod alpha;\npub mod beta;\n"),
+                ("src/alpha.rs", &format!("{alpha} {body}\n{}", user(alpha))),
+                ("src/beta.rs", &format!("{beta} {body}\n{}", user(beta))),
+            ];
+            let answer = answer_for(name, &files, &json!({}));
+            assert_eq!(
+                answer.get("status").and_then(Value::as_str),
+                Some("NO_EDITS"),
+                "{name}: {answer:?}"
+            );
+        }
     }
 
     #[test]

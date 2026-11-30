@@ -200,6 +200,9 @@ pub(super) struct Layout<'a> {
     others: RefCell<BTreeMap<String, Option<BTreeSet<String>>>>,
     /// Per package: whether its manifest names edition 2021 or later.
     editions: RefCell<BTreeMap<String, bool>>,
+    /// Per library crate: the names its `pub use` items bring, or `None` when it may re-export
+    /// anything ([`reexported_names`]).
+    reexported: RefCell<BTreeMap<String, Option<BTreeSet<String>>>>,
 }
 
 impl<'a> Layout<'a> {
@@ -208,6 +211,7 @@ impl<'a> Layout<'a> {
             state,
             others: RefCell::new(BTreeMap::new()),
             editions: RefCell::new(BTreeMap::new()),
+            reexported: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -433,11 +437,13 @@ enum Reach {
     Within(Vec<String>),
 }
 
-/// One module on the way to an item: its name, who may see it, and whether a `cfg` gates it.
+/// One module on the way to an item: its name, who may see it, whether it is `pub` (other
+/// crates may name it too), and whether a `cfg` gates it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Step {
     name: String,
     reach: Reach,
+    public: bool,
     gated: bool,
 }
 
@@ -461,6 +467,22 @@ impl Place {
     /// The module path as Rust source: `crate::fx::alpha`.
     pub(super) fn path_text(&self) -> String {
         self.path().join("::")
+    }
+
+    /// Whether another crate may name a `pub` item of this module: the crate is the package's
+    /// library, the one crate others depend on, and either every module on the way is `pub` or
+    /// a `pub use` in the library may re-export the item, `name`, or a module on the way
+    /// ([`may_reexport`]).
+    pub(super) fn exported(&self, layout: &Layout<'_>, name: &str) -> bool {
+        if self.krate != format!("{}lib", self.package) {
+            return false;
+        }
+        if self.steps.iter().all(|step| step.public) {
+            return true;
+        }
+        let mut names = vec![name];
+        names.extend(self.steps.iter().map(|step| step.name.as_str()));
+        may_reexport(layout, self, &names)
     }
 
     /// Why code in module `from` of the same crate cannot name an item of this module that is
@@ -517,6 +539,7 @@ pub(super) fn place_at<'a>(
             steps.push(Step {
                 name: inline.ident.to_string(),
                 reach,
+                public: matches!(inline.vis, syn::Visibility::Public(_)),
                 gated: gated(&inline.attrs),
             });
             items = inner.as_slice();
@@ -532,6 +555,102 @@ pub(super) fn place_at<'a>(
         },
         items,
     ))
+}
+
+/// Whether a `pub use` in the crate of `place` may re-export one of `names` beyond the crate.
+fn may_reexport(layout: &Layout<'_>, place: &Place, names: &[&str]) -> bool {
+    let cached = layout.reexported.borrow().get(&place.krate).cloned();
+    let known = cached.unwrap_or_else(|| {
+        let found = reexported_names(layout, place);
+        layout
+            .reexported
+            .borrow_mut()
+            .insert(place.krate.clone(), found.clone());
+        found
+    });
+    known.is_none_or(|brought| names.iter().any(|name| brought.contains(*name)))
+}
+
+/// The names the `pub use` items of the crate of `place` bring, or `None` when it may re-export
+/// anything: a glob, an item-level macro whose expansion is not seen, or a file of the
+/// package's `src/` that this layout cannot place or that does not parse.
+fn reexported_names(layout: &Layout<'_>, place: &Place) -> Option<BTreeSet<String>> {
+    let state = layout.state;
+    let source_dir = format!("{}src/", place.package);
+    let binaries = format!("{source_dir}bin/");
+    let files = state
+        .graph()
+        .nodes()
+        .iter()
+        .filter_map(|node| node.span.as_ref())
+        .map(|span| span.file.replace('\\', "/"))
+        .filter(|file| {
+            std::path::Path::new(file)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
+        })
+        .collect::<BTreeSet<_>>();
+    let mut brought = BTreeSet::new();
+    for file in files {
+        match file_module(layout, &file) {
+            Some(module) if module.krate == place.krate => {}
+            None if file.starts_with(&source_dir) && !file.starts_with(&binaries) => return None,
+            _ => continue,
+        }
+        let parsed =
+            read_source(state.root(), &file).and_then(|source| syn::parse_file(&source).ok())?;
+        if !public_imports(&parsed.items, &mut brought) {
+            return None;
+        }
+    }
+    Some(brought)
+}
+
+/// Adds the names the `pub use` items among `items` bring; `false` when one may bring anything.
+fn public_imports(items: &[syn::Item], brought: &mut BTreeSet<String>) -> bool {
+    items.iter().all(|item| match item {
+        syn::Item::Use(import) if matches!(import.vis, syn::Visibility::Public(_)) => {
+            tree_names(&import.tree, None, brought)
+        }
+        syn::Item::Mod(module) => module
+            .content
+            .as_ref()
+            .is_none_or(|(_, inner)| public_imports(inner, brought)),
+        syn::Item::Macro(invocation) => {
+            invocation.ident.is_some()
+                || invocation.mac.path.segments.last().is_some_and(|segment| {
+                    DECLARING_MACROS.contains(&segment.ident.to_string().as_str())
+                })
+        }
+        syn::Item::Verbatim(_) => false,
+        _ => true,
+    })
+}
+
+/// Adds the names a `use` tree brings, `last` being the path segment before it; `false` for a
+/// glob, which brings anything, or a `self` with no segment before it.
+fn tree_names(
+    tree: &syn::UseTree,
+    last: Option<&syn::Ident>,
+    brought: &mut BTreeSet<String>,
+) -> bool {
+    match tree {
+        syn::UseTree::Path(path) => tree_names(&path.tree, Some(&path.ident), brought),
+        syn::UseTree::Name(syn::UseName { ident })
+        | syn::UseTree::Rename(syn::UseRename { ident, .. }) => {
+            // `path::{self}` brings the module `path` names.
+            let named = if ident == "self" { last } else { Some(ident) };
+            named.is_some_and(|name| {
+                brought.insert(name.to_string());
+                true
+            })
+        }
+        syn::UseTree::Glob(_) => false,
+        syn::UseTree::Group(group) => group
+            .items
+            .iter()
+            .all(|item| tree_names(item, last, brought)),
+    }
 }
 
 /// The module of a whole file, for an item appended at its end.
@@ -583,6 +702,7 @@ fn declared_module(
         return Some(Step {
             name: name.to_owned(),
             reach: reach(&declaration.vis, parent)?,
+            public: matches!(declaration.vis, syn::Visibility::Public(_)),
             gated: gated(&declaration.attrs),
         });
     }
@@ -654,6 +774,8 @@ pub(super) struct Scope {
     types: BTreeSet<String>,
     /// Edition 2021 or later, where a trait never stands as a bare type.
     modern: bool,
+    /// An import was taken for no trait from its name alone ([`Scope::reads_traits_by_name`]).
+    judged_by_name: bool,
 }
 
 impl Scope {
@@ -683,6 +805,8 @@ impl Scope {
                 scope
                     .traits
                     .insert(format!("use {target}"), leaf.alias.clone());
+            } else {
+                scope.judged_by_name |= guessed_no_trait(leaf, &target);
             }
             match &leaf.alias {
                 _ if leaf.glob => {
@@ -708,6 +832,15 @@ impl Scope {
     pub(super) const fn in_edition(mut self, modern: bool) -> Self {
         self.modern = modern;
         self
+    }
+
+    /// Whether an import here was taken for no trait from its name alone: a `lower_case` or
+    /// `UPPER_CASE` name from outside the standard library is a module, a function or a
+    /// constant by convention only. When neither of two modules has one, comparing what they
+    /// bring into scope compares the traits exactly: each holds every import that may name one,
+    /// every glob, every trait it declares, and every item-level macro.
+    pub(super) const fn reads_traits_by_name(&self) -> bool {
+        self.judged_by_name
     }
 
     /// What may bring a trait into scope here: an import its module uses as a bare type, in
@@ -770,6 +903,7 @@ impl Scope {
                     path: vec![item.ident.to_string()],
                     absolute: true,
                     glob: false,
+                    extern_crate: true,
                 });
                 None
             }
@@ -1070,6 +1204,16 @@ fn may_name_a_trait(leaf: &Leaf, target: &str) -> bool {
     camel && !(standard && STD_TYPES.contains(&name.as_str()))
 }
 
+/// Whether an import [`may_name_a_trait`] turned down was turned down by its name's case alone.
+/// An `extern crate` names a crate, and the standard library has no trait whose name is not
+/// `UpperCamelCase`, nor one among [`STD_TYPES`]: those are known, not guessed.
+fn guessed_no_trait(leaf: &Leaf, target: &str) -> bool {
+    let standard = ["::std::", "::core::", "::alloc::"]
+        .iter()
+        .any(|root| target.starts_with(root));
+    !leaf.extern_crate && !standard
+}
+
 fn quote_tokens(item: &syn::ForeignItem) -> String {
     match item {
         syn::ForeignItem::Macro(item) => item.mac.tokens.to_string(),
@@ -1093,6 +1237,8 @@ struct Leaf {
     path: Vec<String>,
     absolute: bool,
     glob: bool,
+    /// From `extern crate`, which names a crate.
+    extern_crate: bool,
 }
 
 fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, absolute: bool, out: &mut Vec<Leaf>) {
@@ -1115,6 +1261,7 @@ fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, absolute: bool, out
                 path,
                 absolute,
                 glob: false,
+                extern_crate: false,
             });
         }
         syn::UseTree::Rename(rename) => {
@@ -1128,6 +1275,7 @@ fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, absolute: bool, out
                 path,
                 absolute,
                 glob: false,
+                extern_crate: false,
             });
         }
         syn::UseTree::Glob(_) => out.push(Leaf {
@@ -1135,6 +1283,7 @@ fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, absolute: bool, out
             path: prefix.clone(),
             absolute,
             glob: true,
+            extern_crate: false,
         }),
         syn::UseTree::Group(group) => {
             for item in &group.items {
@@ -1452,6 +1601,24 @@ mod tests {
     fn scope(path: &str, source: &str) -> Scope {
         let parsed = syn::parse_file(source).expect("fixture parses");
         Scope::of(path.split("::").map(str::to_owned).collect(), &parsed.items)
+    }
+
+    #[test]
+    fn only_an_import_turned_down_by_its_case_reads_traits_by_name() {
+        let by_name = |source: &str| scope("crate::a", source).reads_traits_by_name();
+        assert!(!by_name("fn f() {}\n"));
+        assert!(!by_name(
+            "use std::fmt;\nuse core::mem::swap;\nuse std::f64::consts::PI;\nuse std::collections::{HashMap, BTreeSet};\n"
+        ));
+        assert!(!by_name(
+            "use crate::shapes::Shape;\nuse crate::prelude::*;\nuse crate::ext::Ext as _;\n"
+        ));
+        assert!(!by_name(
+            "extern crate alloc;\nextern crate core as kernel;\n"
+        ));
+        assert!(by_name("use crate::util::helper;\n"));
+        assert!(by_name("use super::LIMIT;\n"));
+        assert!(by_name("use serde::de::{self, Visitor};\n"));
     }
 
     #[test]
