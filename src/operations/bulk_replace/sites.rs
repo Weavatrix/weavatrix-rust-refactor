@@ -62,7 +62,7 @@ pub(super) struct Uncertain {
     pub line: u32,
     pub before: String,
     /// What the match sits in, as [`Site::as_str`] names it: `MIXED`, `MAYBE_INTERPOLATION`,
-    /// `UNLEXED`, or the context of a match no edit position can express.
+    /// `UNLEXED`, `DOC_TEST`, or the context of a match no edit position can express.
     pub context: &'static str,
     pub reason: &'static str,
 }
@@ -241,9 +241,24 @@ const MAYBE_CAPTURE: &str = "the match is a `{name}` field of a Rust string hand
                              it for an explicit choice";
 const UNLEXED: &str = "where strings and comments are is unproven here: the Rust file does not \
                        lex (an unbalanced delimiter?), the script holds JSX before this match \
-                       that the scan cannot read with certainty, or it holds more stray quotes \
-                       than one scan re-reads; include_trivia=true lists every match for an \
-                       explicit choice";
+                       that the scan cannot read with certainty, it holds more stray quotes \
+                       than one scan re-reads, or the HTML, Vue or Svelte file holds markup or a \
+                       script before this match that the scan cannot tell code from text in \
+                       (an unclosed tag, quote or {{ }}, a template or script in another \
+                       language); include_trivia=true lists every match for an explicit choice";
+
+const DOC_TEST: &str = "the match is in a doc test (a Rust code block in a doc comment, which \
+                        `cargo test --doc` compiles, or a Python doctest example, which doctest \
+                        runs) where the scan cannot tell code from text: the example's expected \
+                        output, a block in a /** */ comment, a block that does not lex, or a \
+                        match across the comment markers. Left unedited it can fail the doc \
+                        tests; include_trivia=true lists it for an explicit choice";
+
+const FORMAT_FIELD: &str = "the match is the name in a `{name}` field of a Python string that \
+                            .format(...) or .format_map(...) fills: it names the keyword \
+                            argument or mapping key that fills it, which this replace may rename \
+                            in the call or may not see at all (**options); a field left behind \
+                            raises KeyError. include_trivia=true lists it for an explicit choice";
 
 fn scan_file(found: &mut Found, request: &Request, file: &str, source: &str) {
     let classifier = Classifier::new(file, source);
@@ -267,7 +282,9 @@ fn scan_file(found: &mut Found, request: &Request, file: &str, source: &str) {
                 Site::Mixed => Some(MIXED),
                 Site::MaybeCapture => Some(MAYBE_CAPTURE),
                 Site::Unlexed => Some(UNLEXED),
-                Site::Code | Site::Interpolation => None,
+                Site::DocTestUnproven => Some(DOC_TEST),
+                Site::FormatField => Some(FORMAT_FIELD),
+                Site::Code | Site::Interpolation | Site::DocTest => None,
             };
             if let Some(reason) = doubt {
                 found.note_uncertain(

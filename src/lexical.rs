@@ -25,9 +25,14 @@
 //!   an interpolation, which is `Interpolation`: JS/TS template `${...}` (nested braces and
 //!   templates included), Python `f`/`rf`/`fr`/`t` strings `{expr}` (not `{{`), Rust
 //!   format-like strings `{name}` / `{name:...}` / `{:width$}`, C# `$"...{x}..."`, Swift
-//!   `"\(x)"`, shell and Terraform `"${x}"` / `"$x"`, and framework binding attributes in HTML,
-//!   Vue and Svelte (`:prop="x"`, `@click="f()"`, `v-if="x"`, `onclick="f()"`,
-//!   `[prop]="x"`).
+//!   `"\(x)"`, shell and Terraform `"${x}"` / `"$x"`, and template expressions in HTML, Vue and
+//!   Svelte markup (`{{ x }}`, Svelte `{x}`, `:prop="x"`, `@click="f()"`, `v-if="x"`,
+//!   `onclick="f()"`, `[prop]="x"`).
+//! * HTML, Vue and Svelte files are read as markup (the `markup` reader): element text and plain
+//!   attribute values are `StringText`, `<!-- -->` is a `Comment`, tag and attribute names are
+//!   `Code`, and a `<script>` or `<style>` block is read as its own language. Markup the reader
+//!   cannot read with certainty is `Code` from there to the end of the file, reported by
+//!   [`reading`] as `unread_from`.
 //! * Rust is lexed with `proc_macro2` (the tokenizer mis-scans `b"\""` and `br#"..."#`); when
 //!   that lexer refuses the file — an unbalanced delimiter, say — the tokenizer is the fallback.
 //!   The lexing runs on a short-lived thread so its thread-local source map never outlives it.
@@ -196,9 +201,9 @@ pub struct Reading {
     /// The `StringText` ranges that are JSX text or a JSX attribute value, sorted: text by
     /// JSX's rules, which a quote may open without closing and a line end does not end.
     pub markup: Vec<(usize, usize)>,
-    /// Where JSX begins that the lexer could not read with certainty. From here to the end of
-    /// the file nothing is reported as a string or comment: every byte is code, and a caller
-    /// that would skip trivia has to treat what it finds here as unproven.
+    /// Where the first JSX or markup begins that the lexer could not read with certainty. What
+    /// it could not read is reported as no string or comment: every byte of it is code, and a
+    /// caller that would skip trivia has to treat what it finds from here on as unproven.
     pub unread_from: Option<usize>,
 }
 
@@ -236,7 +241,9 @@ pub fn reading(path: &str, source: &str) -> Reading {
                 Context::StringText
             }
             Kind::Unread => {
-                unread_from = Some(region.start);
+                // The first unread stretch: a markup file can hold one that ends (a script of an
+                // unknown type) before another, and nothing past the first is certain.
+                unread_from = unread_from.or(Some(region.start));
                 continue;
             }
             Kind::Interpolation => Context::Interpolation,
@@ -456,13 +463,14 @@ fn identifier_extra(path: &str) -> &'static [char] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Text,
-    /// JSX text or a JSX attribute value: string text by JSX's rules.
+    /// JSX text or a JSX attribute value, or the text and plain attribute values of an HTML,
+    /// Vue or Svelte file: string text by markup's rules, where a quote opens nothing.
     Markup,
     Interpolation,
     Comment,
     /// Not an occurrence at all: a string prefix like `f` or `b`.
     Skip,
-    /// JSX that could not be read with certainty, to the end of the file: code.
+    /// JSX or markup that could not be read with certainty: code.
     Unread,
 }
 
@@ -548,6 +556,10 @@ fn regions_for(path: &str, source: &str, rust_lexer: bool) -> Vec<Region> {
         {
             jsx::regions(source, language)
         }
+        Some(Language::Html) => markup::regions(
+            source,
+            markup::Flavor::of(extension(path).unwrap_or_default()),
+        ),
         Some(language) => token_regions(source, 0, source.len(), language),
         None => trivia_regions(source, extension(path).unwrap_or_default()),
     }
@@ -809,13 +821,8 @@ fn string_token(
         Language::Terraform if text.starts_with('"') => {
             (dollar_fields(source, start, end, false), Some(language))
         }
-        Language::Html if html_binding(fragment, tokens, index) => {
-            let (open, close) = content_bounds(text, 0);
-            (
-                vec![(start + open, start + close)],
-                Some(Language::JavaScript),
-            )
-        }
+        // HTML, Vue and Svelte never reach the tokenizer whole: the markup reader hands it
+        // only the scripts, styles and template expressions inside them.
         _ => (Vec::new(), None),
     };
     emit_string(out, source, start, end, prefix, &fields, nested);
@@ -1178,41 +1185,6 @@ fn naive_close(source: &str, from: usize, to: usize, open: u8, close: u8) -> Opt
     None
 }
 
-/// Whether the HTML string token at `index` is the value of a framework binding attribute,
-/// whose contents are a JavaScript expression rather than text.
-fn html_binding(fragment: &str, tokens: &[Token], index: usize) -> bool {
-    let significant = |position: usize| {
-        (0..position)
-            .rev()
-            .find(|&at| !matches!(tokens[at].kind, TokenKind::Whitespace | TokenKind::Newline))
-    };
-    let Some(equals) = significant(index) else {
-        return false;
-    };
-    if tokens[equals].text(fragment) != "=" {
-        return false;
-    }
-    let Some(attribute) = significant(equals) else {
-        return false;
-    };
-    let text = tokens[attribute].text(fragment);
-    if tokens[attribute].kind == TokenKind::Punctuation {
-        // Angular `[prop]="x"`, `(event)="f()"`, `[(ngModel)]="x"`.
-        return matches!(text, "]" | ")");
-    }
-    let lower = text.to_ascii_lowercase();
-    let starred = attribute
-        .checked_sub(1)
-        .is_some_and(|before| matches!(tokens[before].text(fragment), "*" | "#"));
-    starred
-        || lower.starts_with(':')
-        || lower.starts_with('@')
-        || lower.starts_with("v-")
-        || lower.starts_with("x-")
-        || lower.starts_with("ng-")
-        || (lower.starts_with("on") && lower.len() > 2)
-}
-
 /// Format-argument code ranges of a Rust string literal `text` (absolute base `start`).
 ///
 /// Only plain and raw strings can be format strings; byte and C strings report none.
@@ -1513,6 +1485,7 @@ fn trivia_fields(
 }
 
 mod jsx;
+mod markup;
 
 #[cfg(test)]
 mod tests;

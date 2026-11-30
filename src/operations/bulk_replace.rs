@@ -3,7 +3,14 @@
 //! Two stages on purpose. The first returns every code occurrence with a stable id and changes
 //! nothing. Comments and strings are included only when `include_trivia` is set, so a replace
 //! does not quietly edit a literal or a comment; code inside an interpolation (`${x}`,
-//! `f"{x}"`, a Rust format capture in a format string) is code and is always included.
+//! `f"{x}"`, a Rust format capture in a format string) is code and is always included. In an
+//! HTML, Vue or Svelte file the rendered text is text too: element text and plain attribute
+//! values are skipped like strings, and only `<script>` blocks and template expressions
+//! (`{{ x }}`, Svelte `{x}`, `:prop="x"`, `@click="f()"`, `on:click={f}`) are code. A doc test
+//! is code that runs although it sits in a comment or a string: a match in the code of a Rust
+//! doc comment's code block (`cargo test --doc`) or of a Python doctest example is listed as
+//! code (`DOC_TEST`), and one the scan cannot tell — a doctest's expected output, say — keeps
+//! the plan `PARTIAL`.
 //! The second stage takes the ids the caller chose, or an exact count of everything, and only
 //! then produces a plan.
 //!
@@ -19,8 +26,9 @@
 //!   `BLOCKED` until the pattern stops matching its replacement;
 //! * a match that covers code and also a string or comment (`let s = "a"; // b` for
 //!   `let s = .*`), a `{name}` in a Rust string handed to a macro that may or may not format
-//!   it, and a match in a file the lexer could not read with confidence — none is edited, and
-//!   none is dropped silently;
+//!   it, the name in a `{name}` field of a Python string that `.format(...)` fills, a match in
+//!   a file the lexer could not read with confidence, and a match in a doc test that is not
+//!   plainly its code — none is edited, and none is dropped silently;
 //! * an indexed file that could not be read, and a file outside the index (`Cargo.toml`, a
 //!   lock file, a source the indexer could not read) that matches.
 //!
@@ -36,7 +44,9 @@
 //! line, as they did when the scan went line by line, and `s` lets `.` cross a line end.
 
 mod classify;
+mod doc_sites;
 mod outside;
+mod python_format;
 mod rust_format;
 mod sites;
 
@@ -639,11 +649,17 @@ impl Scan<'_> {
         if found.uncertain_count > 0 {
             warnings.push("UNCERTAIN_MATCHES");
         }
+        // A file outside the index that could not be read is among the unreadable files; only
+        // one that matched is a not-indexed match, and a walk that stopped early is its own
+        // doubt.
         if !self.unreadable().is_empty() {
             warnings.push("UNREADABLE_FILES");
         }
-        if !self.outside.is_clear() {
+        if !self.outside.matched.is_empty() {
             warnings.push("NOT_INDEXED_MATCHES");
+        }
+        if self.outside.truncated {
+            warnings.push("WALK_TRUNCATED");
         }
         if self.rematches {
             warnings.push("REPLACEMENT_MATCHES_PATTERN");
@@ -840,6 +856,9 @@ fn count_mismatch(expected: u64, found: &Found) -> Value {
         "total": found.total,
     })
 }
+
+#[cfg(test)]
+mod scenarios;
 
 #[cfg(test)]
 mod tests {
