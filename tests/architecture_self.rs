@@ -80,8 +80,9 @@ fn the_catalog_has_exactly_one_source() {
 }
 
 /// Source bytes go through weavatrix-worktree. `journal.rs` is the one exception: it writes the
-/// apply-order file, the cross-process lock, the `.gitignore` that keeps `.weavatrix` out of
-/// version control and the indexer, and each retained apply's content ledger
+/// apply-order file, the cross-process lock, the entries of `.weavatrix/.gitignore` that keep this
+/// crate's own state (never the rest of the shared namespace) out of version control and the
+/// indexer, and each retained apply's content ledger
 /// (`refactor-ledger/<undo id>/`, the bytes before the apply, which let a rollback go by content
 /// when only a file's identity changed) — all under `.weavatrix` — and it removes an empty
 /// directory a rename created. Worktree 0.2.1 records none of them. A source file is never

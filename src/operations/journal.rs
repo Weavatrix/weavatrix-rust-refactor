@@ -178,26 +178,87 @@ fn journal_path(root: &Path) -> PathBuf {
     control_dir(root).join(JOURNAL_NAME)
 }
 
-/// Creates `.weavatrix` when it is missing, and gives it a `.gitignore` holding the single
-/// pattern `*` when it has none.
+/// The first line of the block this crate keeps in `.weavatrix/.gitignore`; its presence means
+/// the block is there.
+const IGNORE_MARKER: &str =
+    "# weavatrix-refactor: its own per-machine state. The rest of .weavatrix is not ignored.";
+
+/// The entries of this crate's ignore block: exactly the state this crate and weavatrix-worktree
+/// keep under `.weavatrix`, and the ignore file itself when this crate made it.
+const IGNORE_ENTRIES: [&str; 5] = [
+    "/worktree/",
+    "/refactor-ledger/",
+    "/refactor-journal.json",
+    "/refactor-journal.json.tmp",
+    "/refactor-write.lock",
+];
+
+/// What an earlier build of this crate wrote: it hid the whole namespace.
+const LEGACY_IGNORE: &str = "*\n";
+
+/// The ignore block, `own` when this crate creates the file (it then ignores itself as well).
+fn ignore_block(own: bool) -> String {
+    let mut block = format!("{IGNORE_MARKER}\n");
+    if own {
+        block.push_str("/.gitignore\n");
+    }
+    for entry in IGNORE_ENTRIES {
+        block.push_str(entry);
+        block.push('\n');
+    }
+    block
+}
+
+/// Creates `.weavatrix` when it is missing, and makes sure its `.gitignore` ignores this crate's
+/// own state — and nothing else.
 ///
-/// Everything this crate and weavatrix-worktree keep there is per-machine state: pre-edit
-/// backups, undo receipts, the apply order, the lock. Without the ignore file every apply shows
-/// up in `git status` as untracked files, and the indexer — which honours `.gitignore` — reads
-/// the backups as if they were source. An existing `.gitignore` is never overwritten: whoever
-/// wrote it decided what it says.
+/// `.weavatrix` is a namespace shared with the Weavatrix core, which keeps user-written,
+/// committed configuration there (`architecture.json`, `diagram-links.json`). Only what this
+/// crate and weavatrix-worktree write is per-machine state: pre-edit backups and undo receipts
+/// (`worktree/`), the content ledgers, the apply order, the lock. Without the ignore entries every
+/// apply shows up in `git status` as untracked files, and the indexer — which honours
+/// `.gitignore` — reads the backups as if they were source.
+///
+/// A missing file is created with the block. An existing one is never replaced: someone wrote
+/// it, so the block is appended when it lacks it. The one exception is the single pattern `*`
+/// an earlier build of this crate wrote, which hid the whole namespace; it is this crate's own
+/// file and is rewritten with the block. Anything that is not a regular file is left alone.
 fn ensure_control_dir(root: &Path) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
     let dir = control_dir(root);
     std::fs::create_dir_all(&dir)?;
     let ignore = dir.join(IGNORE_NAME);
-    if ignore.symlink_metadata().is_err()
-        && let Ok(mut file) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&ignore)
-    {
-        use std::io::Write as _;
-        let _ = file.write_all(b"*\n");
+    match ignore.symlink_metadata() {
+        Err(_) => {
+            if let Ok(mut file) = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ignore)
+            {
+                let _ = file.write_all(ignore_block(true).as_bytes());
+            }
+        }
+        Ok(meta) if meta.is_file() => {
+            let text = std::fs::read_to_string(&ignore).unwrap_or_default();
+            if text == LEGACY_IGNORE {
+                let temporary = dir.join(".gitignore.tmp");
+                if std::fs::write(&temporary, ignore_block(true)).is_ok()
+                    && std::fs::rename(&temporary, &ignore).is_err()
+                {
+                    let _ = std::fs::remove_file(&temporary);
+                }
+            } else if !text.contains(IGNORE_MARKER)
+                && let Ok(mut file) = OpenOptions::new().append(true).open(&ignore)
+            {
+                let separator = if text.is_empty() || text.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                let _ = file.write_all(format!("{separator}{}", ignore_block(false)).as_bytes());
+            }
+        }
+        Ok(_) => {}
     }
     Ok(dir)
 }
@@ -768,10 +829,8 @@ mod tests {
         forget_undo(&root, &id);
         assert!(ledger(&root, &id).is_none());
         assert!(!root.join(".weavatrix/refactor-ledger").join(&id).exists());
-        assert_eq!(
-            std::fs::read_to_string(root.join(".weavatrix/.gitignore")).expect("ignore"),
-            "*\n"
-        );
+        let ignore = std::fs::read_to_string(root.join(".weavatrix/.gitignore")).expect("ignore");
+        assert!(ignore.contains("/refactor-ledger/") && !ignore.contains("\n*\n"));
     }
 
     #[test]

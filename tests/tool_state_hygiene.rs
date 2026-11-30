@@ -28,9 +28,14 @@ fn repository(name: &str) -> PathBuf {
     root
 }
 
+/// A pre-edit backup as weavatrix-worktree keeps it, and an undo receipt.
+const PLANTED_BACKUP: &str =
+    ".weavatrix/worktree/.weavatrix-0123456789abcdef0123456789abcdef-0000.backup.rs";
+
 fn plant(root: &Path) {
     fs::create_dir_all(root.join(".weavatrix/worktree")).expect("state");
     fs::write(root.join(".weavatrix/x.rs"), PLANTED).expect("planted source");
+    fs::write(root.join(PLANTED_BACKUP), PLANTED).expect("planted backup");
     fs::write(
         root.join(".weavatrix/worktree/undo-0123456789abcdef0123456789abcdef.json"),
         "{\"one\": \"one\"}\n",
@@ -67,15 +72,46 @@ fn mentions_tool_state(value: &Value) -> bool {
         .contains(".weavatrix")
 }
 
+/// This crate's own state, and nothing else, in the ignore block.
+const OWN_STATE: [&str; 5] = [
+    "/worktree/",
+    "/refactor-ledger/",
+    "/refactor-journal.json",
+    "/refactor-journal.json.tmp",
+    "/refactor-write.lock",
+];
+
+fn ignore_lines(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join(".weavatrix/.gitignore"))
+        .expect("ignore file")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
-fn the_control_directory_ignores_itself_and_keeps_an_existing_ignore_file() {
+fn the_control_directory_ignores_only_its_own_state_and_keeps_an_existing_ignore_file() {
     let root = repository("ignore-new");
     touch_lock(&root);
-    assert_eq!(
-        fs::read_to_string(root.join(".weavatrix/.gitignore")).expect("ignore file"),
-        "*\n",
-        "the first lock makes .weavatrix ignore everything in it"
+    let lines = ignore_lines(&root);
+    for entry in OWN_STATE.iter().chain(&["/.gitignore"]) {
+        assert!(lines.iter().any(|line| line == entry), "{entry}: {lines:?}");
+    }
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.starts_with('#') || line.starts_with('/')),
+        "only anchored entries of this crate's own state, never the whole namespace: {lines:?}"
     );
+
+    // What an earlier build wrote hid the whole namespace; it is this crate's file and is
+    // rewritten. A second lock adds nothing.
+    let legacy = repository("ignore-legacy");
+    fs::create_dir_all(legacy.join(".weavatrix")).expect("state");
+    fs::write(legacy.join(".weavatrix/.gitignore"), "*\n").expect("legacy ignore");
+    touch_lock(&legacy);
+    touch_lock(&legacy);
+    assert_eq!(ignore_lines(&legacy), ignore_lines(&root));
 
     let kept = repository("ignore-kept");
     fs::create_dir_all(kept.join(".weavatrix")).expect("state");
@@ -107,17 +143,106 @@ fn the_control_directory_ignores_itself_and_keeps_an_existing_ignore_file() {
         )
         .expect("declared tool");
     assert_eq!(status(&applied), "APPLIED", "{applied:?}");
-    assert_eq!(
-        fs::read_to_string(kept.join(".weavatrix/.gitignore")).expect("ignore file"),
-        "worktree/\n",
-        "an ignore file someone wrote is never replaced"
+    let text = fs::read_to_string(kept.join(".weavatrix/.gitignore")).expect("ignore file");
+    assert!(
+        text.starts_with("worktree/\n"),
+        "an ignore file someone wrote is never replaced: {text:?}"
     );
+    let lines = ignore_lines(&kept);
+    for entry in OWN_STATE {
+        assert_eq!(
+            lines.iter().filter(|line| *line == entry).count(),
+            1,
+            "the block is appended once: {lines:?}"
+        );
+    }
+    assert!(
+        !lines.iter().any(|line| line == "/.gitignore"),
+        "a file someone wrote is theirs to commit: {lines:?}"
+    );
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The Weavatrix core keeps user-written, committed configuration under `.weavatrix`. After this
+/// crate's first lock it is still seen by git and by the indexer, while this crate's own state
+/// is not.
+#[test]
+fn the_weavatrix_cores_committed_config_stays_visible_after_the_first_lock() {
+    let root = repository("shared-namespace");
+    fs::create_dir_all(root.join(".weavatrix/worktree")).expect("state");
+    let architecture = "{\n  \"version\": 1,\n  \"layers\": []\n}\n";
+    fs::write(root.join(".weavatrix/architecture.json"), architecture).expect("config");
+    fs::write(
+        root.join(".weavatrix/diagram-links.json"),
+        "{\"links\": []}\n",
+    )
+    .expect("config");
+    touch_lock(&root);
+    fs::write(root.join(".weavatrix/worktree/undo-x.json"), "{}\n").expect("state");
+    fs::write(root.join(".weavatrix/refactor-journal.json"), "{}\n").expect("state");
+
+    let engine = Weavatrix::open(&root).expect("opens");
+    let indexed = engine
+        .state()
+        .graph()
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == weavatrix_graph::NodeKind::File)
+        .map(|node| node.label.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        indexed
+            .iter()
+            .any(|path| path == ".weavatrix/architecture.json"),
+        "the core's config is indexed: {indexed:?}"
+    );
+    assert!(
+        indexed
+            .iter()
+            .all(|path| !path.starts_with(".weavatrix/worktree")
+                && !path.starts_with(".weavatrix/refactor-")),
+        "{indexed:?}"
+    );
+
+    if git(&root, &["init", "-q"]).is_none() {
+        return;
+    }
+    let untracked =
+        git(&root, &["status", "--porcelain", "--untracked-files=all"]).expect("git status");
+    for config in [
+        ".weavatrix/architecture.json",
+        ".weavatrix/diagram-links.json",
+    ] {
+        assert!(untracked.contains(config), "{config}: {untracked}");
+    }
+    for state in [
+        ".weavatrix/worktree",
+        ".weavatrix/refactor-",
+        ".weavatrix/.gitignore",
+    ] {
+        assert!(!untracked.contains(state), "{state}: {untracked}");
+    }
 }
 
 #[test]
 fn planted_tool_state_is_never_indexed_or_listed() {
     let root = repository("planted");
     plant(&root);
+    // A file someone keeps beside the core's config is theirs, not tool state; this test is
+    // about the state this crate and weavatrix-worktree write.
+    fs::remove_file(root.join(".weavatrix/x.rs")).expect("not tool state");
     touch_lock(&root);
     let engine = Weavatrix::open(&root).expect("opens");
     let indexed = engine
@@ -155,7 +280,7 @@ fn planted_tool_state_is_never_indexed_or_listed() {
         );
     }
     assert_eq!(
-        fs::read_to_string(root.join(".weavatrix/x.rs")).expect("kept"),
+        fs::read_to_string(root.join(PLANTED_BACKUP)).expect("kept"),
         PLANTED
     );
 }
