@@ -243,6 +243,10 @@ fn planted_tool_state_is_never_indexed_or_listed() {
     // A file someone keeps beside the core's config is theirs, not tool state; this test is
     // about the state this crate and weavatrix-worktree write.
     fs::remove_file(root.join(".weavatrix/x.rs")).expect("not tool state");
+    // A receipt that does not read back is a damaged undo store, which a preview names with its
+    // way out (tests/p2_damaged_receipt.rs); this test is about what tools index and list.
+    fs::remove_file(root.join(".weavatrix/worktree/undo-0123456789abcdef0123456789abcdef.json"))
+        .expect("planted receipt");
     touch_lock(&root);
     let engine = Weavatrix::open(&root).expect("opens");
     let indexed = engine
@@ -372,7 +376,24 @@ fn no_plan_edits_moves_or_creates_tool_state() {
             "{answer:?}"
         );
         assert!(answer.get("confirmToken").is_none(), "{answer:?}");
+        assert_eq!(
+            answer.get("cause").and_then(Value::as_str),
+            Some("UNSAFE_PATH"),
+            "{answer:?}"
+        );
     }
+    let edited = call(
+        &root,
+        "apply_edit_plan",
+        &json!({"plan": edit(".weavatrix/x.rs", PLANTED)}),
+    );
+    assert_eq!(edited.get("fileIndex"), Some(&json!(0)), "{edited:?}");
+    let organized = call(
+        &root,
+        "organize_imports",
+        &json!({"file": ".weavatrix/x.rs"}),
+    );
+    assert_eq!(status(&organized), "INVALID_ARGS", "{organized:?}");
     assert_eq!(
         fs::read_to_string(root.join(".weavatrix/x.rs")).expect("kept"),
         PLANTED

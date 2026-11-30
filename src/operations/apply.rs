@@ -673,6 +673,23 @@ pub(super) fn capacity_outlook(
     super::apply_capacity::outlook(root, tree, bytes).ok()
 }
 
+/// The members a planner's preview carries when the undo store refuses its plan: why, the
+/// numbers when there are any, and the one way out when the refusal has one.
+pub(super) fn planner_store_refusal(refusal: &Value) -> Value {
+    let mut blocked = json!({
+        "previewed": false,
+        "previewBlocked": refusal.get("reason").cloned().unwrap_or_default(),
+    });
+    if let Some(object) = blocked.as_object_mut() {
+        for key in ["undoCapacity", "manualStep"] {
+            if let Some(value) = refusal.get(key) {
+                object.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    blocked
+}
+
 /// Adds the eviction a passing preview foretells: `undoEviction` and its warning.
 pub(super) fn record_eviction(
     answer: &mut Value,

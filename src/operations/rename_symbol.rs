@@ -1323,11 +1323,7 @@ fn preview_plan(
                 .as_ref()
                 .and_then(|outlook| outlook.refusal("PREVIEW_BLOCKED"))
             {
-                return Some(json!({
-                    "previewed": false,
-                    "previewBlocked": refusal.get("reason").cloned().unwrap_or_default(),
-                    "undoCapacity": refusal.get("undoCapacity").cloned().unwrap_or_default(),
-                }));
+                return Some(super::apply::planner_store_refusal(&refusal));
             }
             let token = tokens.issue(&envelope, state.root());
             let mut previewed = json!({

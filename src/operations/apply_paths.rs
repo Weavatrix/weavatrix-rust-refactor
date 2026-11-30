@@ -105,6 +105,16 @@ pub(super) fn reserved(plan: &EditPlan) -> Result<(), Value> {
          .weavatrix), which no plan reads or writes. Nothing was written."
     ));
     refusal["file"] = Value::from(path);
+    // A client that branches on `cause` met this refusal with one before; it keeps it.
+    refusal["cause"] = Value::from("UNSAFE_PATH");
+    refusal["detail"] = Value::from("RESERVED_PATH");
+    if let Some(index) = entry
+        .strip_prefix("files[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|index| index.parse::<usize>().ok())
+    {
+        refusal["fileIndex"] = Value::from(index);
+    }
     Err(refusal)
 }
 
