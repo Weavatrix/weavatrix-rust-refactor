@@ -546,6 +546,129 @@ fn window_that_ends_in_the_tail_expression_keeps_the_return_value() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// extract_window: names that are items, not bindings
+// ---------------------------------------------------------------------------------------------
+
+/// `name(x: u32) -> u32` holding a window that reads `K`, ending in `total <op> tag`.
+fn reads_k(name: &str, tag: u32, op: &str) -> String {
+    format!(
+        "pub fn {name}(x: u32) -> u32 {{\n    let tag: u32 = {tag};\n    let base: u32 = x + K;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n    total {op} tag\n}}\n"
+    )
+}
+
+/// `K` is a constant of the module both functions are in: the helper names it too.
+#[test]
+fn window_reading_a_module_constant_is_shared() {
+    let source = format!(
+        "const K: u32 = 2;\n\n{}\n{}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn values() {{\n        assert_eq!(super::left(1), 37);\n        assert_eq!(super::right(1), 72);\n    }}\n}}\n",
+        reads_k("left", 1, "+"),
+        reads_k("right", 2, "*")
+    );
+    let (answer, after) = survives(
+        "w-const-same",
+        &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &source)],
+        "extract_window",
+    );
+    assert_planned(&answer);
+    assert!(after.contains("    let base: u32 = x + K;\n"), "{after}");
+}
+
+/// Both modules import the same `K`, in CRLF files: the helper in the first names it there.
+#[test]
+fn window_reading_a_constant_both_modules_import_is_shared() {
+    let file = |name: &str, tag: u32, op: &str| {
+        format!("use crate::limits::K;\n\n{}", reads_k(name, tag, op)).replace('\n', "\r\n")
+    };
+    let (answer, after) = survives(
+        "w-const-imported",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod left;\npub mod limits;\npub mod right;\n\n#[cfg(test)]\nmod checks {\n    #[test]\n    fn values() {\n        assert_eq!(crate::left::left(1), 45);\n        assert_eq!(crate::right::right(1), 88);\n    }\n}\n",
+            ),
+            ("src/limits.rs", "pub const K: u32 = 3;\n"),
+            ("src/left.rs", &file("left", 1, "+")),
+            ("src/right.rs", &file("right", 2, "*")),
+        ],
+        "extract_window",
+    );
+    assert_planned(&answer);
+    assert!(after.contains("crate::left::total_block(x)"), "{after}");
+}
+
+/// Each module declares its own `K`: the helper could name only one of them.
+#[test]
+fn window_reading_constants_that_differ_per_module_stays() {
+    let (answer, _) = survives(
+        "w-const-differs",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod left;\npub mod right;\n\n#[cfg(test)]\nmod checks {\n    #[test]\n    fn values() {\n        assert_eq!(crate::left::left(1), 37);\n        assert_eq!(crate::right::right(1), 88);\n    }\n}\n",
+            ),
+            (
+                "src/left.rs",
+                &format!("const K: u32 = 2;\n\n{}", reads_k("left", 1, "+")),
+            ),
+            (
+                "src/right.rs",
+                &format!("const K: u32 = 3;\n\n{}", reads_k("right", 2, "*")),
+            ),
+        ],
+        "extract_window",
+    );
+    assert_kept_because(&answer, "`K` means crate::left::K");
+}
+
+/// `K` is a binding a destructuring parameter or a macro statement made, and the module has no
+/// item of that name: taken for an item, the helper would name nothing. It has no written type,
+/// and the window stays.
+#[test]
+fn window_reading_a_binding_without_a_written_type_is_no_item_read() {
+    let checks = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn values() {\n        assert_eq!(super::left(ARG), 29);\n        assert_eq!(super::right(ARG), 56);\n    }\n}\n";
+    let destructured = |name: &str, tag: u32, op: &str| {
+        reads_k(name, tag, op).replace("(x: u32)", "((x, K): (u32, u32))")
+    };
+    let (answer, _) = survives(
+        "w-destructured",
+        &[
+            ("src/lib.rs", "pub mod k;\n"),
+            (
+                "src/k.rs",
+                &format!(
+                    "#![allow(non_snake_case)]\n\n{}\n{}{}",
+                    destructured("left", 1, "+"),
+                    destructured("right", 2, "*"),
+                    checks.replace("ARG", "(1, 1)")
+                ),
+            ),
+        ],
+        "extract_window",
+    );
+    assert_kept_because(&answer, "a binding has no written type");
+    let bound = |name: &str, tag: u32, op: &str| {
+        reads_k(name, tag, op).replace("    let tag: u32", "    bind!(K);\n    let tag: u32")
+    };
+    let (answer, _) = survives(
+        "w-macro-bound",
+        &[
+            ("src/lib.rs", "pub mod k;\n"),
+            (
+                "src/k.rs",
+                &format!(
+                    "#![allow(non_snake_case)]\n\nmacro_rules! bind {{\n    ($name:ident) => {{\n        let $name: u32 = 1;\n    }};\n}}\n\n{}\n{}{}",
+                    bound("left", 1, "+"),
+                    bound("right", 2, "*"),
+                    checks.replace("ARG", "1")
+                ),
+            ),
+        ],
+        "extract_window",
+    );
+    assert_kept_because(&answer, "a binding has no written type");
+}
+
+// ---------------------------------------------------------------------------------------------
 // extract_window: where the helper goes
 // ---------------------------------------------------------------------------------------------
 

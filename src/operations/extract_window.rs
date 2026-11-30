@@ -17,10 +17,11 @@
 //! * a binding the window creates and does not hand back must be free of an observable `Drop`
 //!   (a guard would be released when the helper returns), and the function's tail expression is
 //!   never part of a window;
-//! * a free name with no written type — a parameter or `let` shadowed by a destructuring or
-//!   `let .. else` pattern, or by a macro statement, counts — a type that names the function's
-//!   generics, lifetimes or `Self`, an item declared inside the function, a `self` read, and a
-//!   borrowed output keep the window;
+//! * a binding with no written type — a parameter or `let` shadowed by a destructuring or
+//!   `let .. else` pattern, or a name a macro statement may bind, counts — a type that names the
+//!   function's generics, lifetimes or `Self`, an item declared inside the function, a `self`
+//!   read, and a borrowed output keep the window; a name no binding in scope has is an item of
+//!   the module (a constant, a static), which the helper names too;
 //! * the helper carries the `cfg` of the function and of its `impl`, and goes at the end of the
 //!   first copy's file that every other copy's module can reach, where every name in the window
 //!   must mean the same item, and every trait a method call may resolve through must be in scope
@@ -1096,25 +1097,23 @@ fn outputs(fun: &Fun, walk: &Walk<'_>, later: &str) -> Result<Vec<Output>, Strin
     Ok(outputs)
 }
 
-/// The typed parameters and the simple `let` bindings before the window. A name a destructuring
-/// or `let .. else` pattern binds, or a macro statement may bind, loses its type: it may no
-/// longer be the parameter or `let` that wrote one.
+/// Every binding in scope where the window starts: the typed parameters and the simple `let`s
+/// before it with their written types. A name a destructuring or `let .. else` pattern binds,
+/// or a macro statement may bind, is there without a type: it may no longer be the parameter or
+/// `let` that wrote one, or it is no item. A name that is not here is no binding at all.
 fn outer_bindings(fun: &Fun, from: usize) -> BTreeMap<String, Outer> {
     let mut env = BTreeMap::new();
     for input in &fun.signature.inputs {
         let syn::FnArg::Typed(typed) = input else {
             continue;
         };
-        let Some((name, inner, mutable)) = binding(&typed.pat) else {
-            continue;
-        };
-        env.insert(
-            name,
-            Outer {
-                ty: render_type(&typed.ty).or(inner),
-                mutable,
-            },
-        );
+        match binding(&typed.pat) {
+            Some((name, inner, mutable)) => {
+                let ty = render_type(&typed.ty).or(inner);
+                env.insert(name, Outer { ty, mutable });
+            }
+            None => untyped(&typed.pat, &mut env),
+        }
     }
     for piece in fun.stmts.iter().take(from) {
         match &piece.stmt {
@@ -1122,31 +1121,38 @@ fn outer_bindings(fun: &Fun, from: usize) -> BTreeMap<String, Outer> {
                 if let Some((name, ty, mutable)) = simple_let(&piece.stmt) {
                     env.insert(name, Outer { ty, mutable });
                 } else {
-                    let mut names = BTreeSet::new();
-                    rust_scope::pattern_names(&local.pat, &mut names);
-                    for name in names {
-                        env.insert(
-                            name,
-                            Outer {
-                                ty: None,
-                                mutable: false,
-                            },
-                        );
-                    }
+                    untyped(&local.pat, &mut env);
                 }
             }
             syn::Stmt::Macro(statement) if !plain_macro(&statement.mac) => {
                 let words = rust_scope::words(&fun.file, &piece.text);
                 for name in words.free.iter().chain(words.bound.iter()) {
-                    if let Some(outer) = env.get_mut(name) {
-                        outer.ty = None;
-                    }
+                    let outer = env.entry(name.clone()).or_insert(Outer {
+                        ty: None,
+                        mutable: false,
+                    });
+                    outer.ty = None;
                 }
             }
             _ => {}
         }
     }
     env
+}
+
+/// Records every name `pattern` binds as a binding without a written type.
+fn untyped(pattern: &syn::Pat, env: &mut BTreeMap<String, Outer>) {
+    let mut names = BTreeSet::new();
+    rust_scope::pattern_names(pattern, &mut names);
+    for name in names {
+        env.insert(
+            name,
+            Outer {
+                ty: None,
+                mutable: false,
+            },
+        );
+    }
 }
 
 fn plain_macro(mac: &syn::Macro) -> bool {
@@ -1555,7 +1561,11 @@ impl Walk<'_> {
                 self.uses.entry(name).or_default().push(how);
                 Ok(())
             }
-            _ => Err(UNTYPED.to_owned()),
+            Some(_) => Err(UNTYPED.to_owned()),
+            // No binding in scope has this name, so it names an item: a constant, a static, a
+            // function or a unit value. The helper names it too, where `foreign_names` and the
+            // placement check that it means the same item.
+            None => Ok(()),
         }
     }
 
@@ -2065,6 +2075,93 @@ mod tests {
             3,
             "{text}"
         );
+    }
+
+    /// A window reading `K` in `pa` and `pb`, each written `head pa(params) -> u32` with
+    /// `prelude` as its first statements.
+    fn reading_k(head: &str, params: &str, prelude: &str) -> String {
+        let one = |name: &str, tag: u32| {
+            format!(
+                "{head} {name}({params}) -> u32 {{\n{prelude}    let tag: u32 = {tag};\n    let base: u32 = x + K;\n    let twice: u32 = base * 2;\n    let more: u32 = twice + 3;\n    let total: u32 = more * 4;\n    total + tag\n}}\n"
+            )
+        };
+        format!("{}\n{}", one("pa", 1), one("pb", 2))
+    }
+
+    /// The reason of the first kept row.
+    fn kept_reason(answer: &Value) -> String {
+        assert!(answer.get("plan").is_none(), "{answer:?}");
+        answer
+            .get("kept")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_module_constant_is_named_by_the_helper_and_not_taken_for_a_binding() {
+        let source = format!("const K: u32 = 2;\n\n{}", reading_k("pub fn", "x: u32", ""));
+        let answer = answer_for(
+            "win-module-const",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &source)],
+        );
+        let text = written(&answer);
+        assert!(text.contains("fn total_block(x: u32) -> u32 {"), "{text}");
+        assert!(text.contains("let base: u32 = x + K;"), "{text}");
+        let statics = format!(
+            "static K: u32 = 2;\n\n{}",
+            reading_k("pub fn", "x: u32", "")
+        )
+        .replace('\n', "\r\n");
+        let answer = answer_for(
+            "win-module-static",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &statics)],
+        );
+        assert!(
+            written(&answer).contains("\r\nfn total_block(x: u32) -> u32 {\r\n"),
+            "{answer:?}"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_no_module_item_keeps_its_own_reason() {
+        let in_body = reading_k("pub fn", "x: u32", "    const K: u32 = 3;\n");
+        let answer = answer_for(
+            "win-body-const",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &in_body)],
+        );
+        assert!(
+            kept_reason(&answer).contains("which `pa` declares inside its body"),
+            "{answer:?}"
+        );
+        let generic =
+            reading_k("pub fn", "x: u32", "").replace("(x: u32)", "<const K: u32>(x: u32)");
+        let answer = answer_for(
+            "win-const-generic",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &generic)],
+        );
+        assert!(
+            kept_reason(&answer).contains("a generic parameter"),
+            "{answer:?}"
+        );
+        let destructured = reading_k("pub fn", "(x, K): (u32, u32)", "");
+        let answer = answer_for(
+            "win-destructured",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &destructured)],
+        );
+        assert_eq!(kept_reason(&answer), super::UNTYPED, "{answer:?}");
+        let macro_bound = format!(
+            "macro_rules! bind {{\n    ($name:ident) => {{\n        let $name: u32 = 3;\n    }};\n}}\n\n{}",
+            reading_k("pub fn", "x: u32", "    bind!(K);\n")
+        );
+        let answer = answer_for(
+            "win-macro-bound",
+            &[("src/lib.rs", "pub mod k;\n"), ("src/k.rs", &macro_bound)],
+        );
+        assert_eq!(kept_reason(&answer), super::UNTYPED, "{answer:?}");
     }
 
     #[test]
