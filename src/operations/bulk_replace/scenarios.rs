@@ -811,3 +811,22 @@ fn an_indented_rust_doc_block_is_a_doc_test_too() {
         remove_fixture_path(&root);
     }
 }
+
+#[test]
+fn a_component_stylesheet_is_text_beside_its_script() {
+    // `.vwidget` names what the template's class attribute names: renaming the one and not the
+    // other breaks the page, so the default scan leaves both alone.
+    let vue = "<template><p class=\"vwidget\">x</p></template>\n<script setup>\nconst vwidget = 1\n</script>\n<style scoped>\n.vwidget { color: red }\n</style>\n";
+    let root = repository("bulk-vue-style", &[("scripts/FxStyle.vue", vue)]);
+    let arguments = replace("\\bvwidget\\b", "vgadget", "scripts/");
+    let found = call(&root, &arguments);
+    assert_eq!(lines(&found), ["scripts/FxStyle.vue:3 CODE"], "{found:?}");
+    let planned = plan_everything(&root, &arguments);
+    assert_eq!(text(&planned, "completeness"), "COMPLETE", "{planned:?}");
+    apply(&root, &planned);
+    let after = read(&root, "scripts/FxStyle.vue");
+    assert!(after.contains("const vgadget = 1"), "{after}");
+    assert!(after.contains(".vwidget { color: red }"), "{after}");
+    assert!(after.contains("class=\"vwidget\""), "{after}");
+    remove_fixture_path(&root);
+}

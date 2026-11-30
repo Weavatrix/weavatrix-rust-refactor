@@ -381,10 +381,23 @@ const label: string = 'users' // users\n\
         (7, Code),
         (8, StringText),
         (8, Comment),
-        (11, Code),
-        (11, Comment),
+        // a stylesheet is no script: `.users` names what the markup's class attribute names
+        (11, StringText),
+        (11, StringText),
     ];
     assert_eq!(seen("src/List.vue", source, "users"), expected);
+    // ... except the argument of `v-bind()`, which runs the component's script
+    let bound =
+        "<template><i/></template>\n<style>\n.a { color: v-bind(users) } .users {}\n</style>\n";
+    let reading = super::reading("src/List.vue", bound);
+    assert_eq!(reading.unread_from, bound.find("users)"));
+    assert_eq!(
+        seen("src/List.vue", bound, "users")
+            .into_iter()
+            .map(|(_, context)| context)
+            .collect::<Vec<_>>(),
+        [Code, StringText]
+    );
     // The same file with CRLF line ends reads the same.
     let crlf = source.replace('\n', "\r\n");
     assert_eq!(seen("src/List.vue", &crlf, "users"), expected);

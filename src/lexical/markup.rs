@@ -18,7 +18,7 @@
 //!   `@switch (x)`, `@defer (on x)`) or the value of `@let name = x;`;
 //! * a `<script>` block is read as the script it is (TypeScript for `lang="ts"`, JSX for
 //!   `lang="jsx"`/`"tsx"`, JavaScript otherwise, JavaScript's literals for a JSON type), and a
-//!   `<style>` block as CSS (SCSS for `lang="scss"`, `"sass"` or `"less"`).
+//!   `<style>` block as text, except the argument of a `v-bind(...)`, which is unread.
 //!
 //! What it cannot read with certainty — a tag, comment, quote or expression that never closes, a
 //! Vue template in another language (`lang="pug"`), a script of an unknown type — is
@@ -310,7 +310,7 @@ impl<'s> Reader<'s> {
             return self.script(content, &attributes);
         }
         if name.eq_ignore_ascii_case("style") {
-            return self.style(content, &attributes);
+            return self.style(content);
         }
         if self.flavor == Flavor::Vue
             && name.eq_ignore_ascii_case("template")
@@ -489,15 +489,27 @@ impl<'s> Reader<'s> {
     }
 
     /// The content of a `<style>` element from `content`; the offset after its closing tag.
-    fn style(&mut self, content: usize, attributes: &[Attribute<'_>]) -> Result<usize, usize> {
+    fn style(&mut self, content: usize) -> Result<usize, usize> {
         let source = self.source;
         let close = closing_tag(source, content, "style").ok_or(content)?;
-        let language = match value_of(attributes, "lang").map(str::to_ascii_lowercase) {
-            Some(lang) if matches!(lang.as_str(), "scss" | "sass" | "less") => Language::Scss,
-            _ => Language::Css,
-        };
-        self.out
-            .extend(token_regions(source, content, close, language));
+        // A stylesheet is no script: its selectors and properties name what the markup's class
+        // and style attributes (text, too) name, and a rewrite of one without the other breaks the
+        // page. Only `v-bind(expression)` runs the component's script; what it holds is unread.
+        let mut from = content;
+        while let Some(at) = source
+            .get(from..close)
+            .and_then(|rest| rest.find("v-bind("))
+        {
+            let open = from + at + "v-bind(".len();
+            let end = source
+                .get(open..close)
+                .and_then(|rest| rest.find(')'))
+                .map_or(close, |length| open + length);
+            push(&mut self.out, from, open, Kind::Markup);
+            push(&mut self.out, open, end, Kind::Unread);
+            from = end;
+        }
+        push(&mut self.out, from, close, Kind::Markup);
         after_gt(source, close).ok_or(close)
     }
 }
