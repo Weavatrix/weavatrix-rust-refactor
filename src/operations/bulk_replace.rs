@@ -6,7 +6,11 @@
 //! `f"{x}"`, a Rust format capture in a format string) is code and is always included. In an
 //! HTML, Vue or Svelte file the rendered text is text too: element text and plain attribute
 //! values are skipped like strings, and only `<script>` blocks and template expressions
-//! (`{{ x }}`, Svelte `{x}`, `:prop="x"`, `@click="f()"`, `on:click={f}`) are code.
+//! (`{{ x }}`, Svelte `{x}`, `:prop="x"`, `@click="f()"`, `on:click={f}`) are code. A doc test
+//! is code that runs although it sits in a comment or a string: a match in the code of a Rust
+//! doc comment's code block (`cargo test --doc`) or of a Python doctest example is listed as
+//! code (`DOC_TEST`), and one the scan cannot tell — a doctest's expected output, say — keeps
+//! the plan `PARTIAL`.
 //! The second stage takes the ids the caller chose, or an exact count of everything, and only
 //! then produces a plan.
 //!
@@ -22,8 +26,8 @@
 //!   `BLOCKED` until the pattern stops matching its replacement;
 //! * a match that covers code and also a string or comment (`let s = "a"; // b` for
 //!   `let s = .*`), a `{name}` in a Rust string handed to a macro that may or may not format
-//!   it, and a match in a file the lexer could not read with confidence — none is edited, and
-//!   none is dropped silently;
+//!   it, a match in a file the lexer could not read with confidence, and a match in a doc test
+//!   that is not plainly its code — none is edited, and none is dropped silently;
 //! * an indexed file that could not be read, and a file outside the index (`Cargo.toml`, a
 //!   lock file, a source the indexer could not read) that matches.
 //!
@@ -39,6 +43,7 @@
 //! line, as they did when the scan went line by line, and `s` lets `.` cross a line end.
 
 mod classify;
+mod doc_sites;
 mod outside;
 mod rust_format;
 mod sites;

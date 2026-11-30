@@ -62,7 +62,7 @@ pub(super) struct Uncertain {
     pub line: u32,
     pub before: String,
     /// What the match sits in, as [`Site::as_str`] names it: `MIXED`, `MAYBE_INTERPOLATION`,
-    /// `UNLEXED`, or the context of a match no edit position can express.
+    /// `UNLEXED`, `DOC_TEST`, or the context of a match no edit position can express.
     pub context: &'static str,
     pub reason: &'static str,
 }
@@ -249,6 +249,13 @@ const UNLEXED: &str = "where strings and comments are is unproven here: the Rust
                        (an unclosed tag, quote or {{ }}, a template or script in another \
                        language); include_trivia=true lists every match for an explicit choice";
 
+const DOC_TEST: &str = "the match is in a doc test (a Rust code block in a doc comment, which \
+                        `cargo test --doc` compiles, or a Python doctest example, which doctest \
+                        runs) where the scan cannot tell code from text: the example's expected \
+                        output, a block in a /** */ comment, a block that does not lex, or a \
+                        match across the comment markers. Left unedited it can fail the doc \
+                        tests; include_trivia=true lists it for an explicit choice";
+
 fn scan_file(found: &mut Found, request: &Request, file: &str, source: &str) {
     let classifier = Classifier::new(file, source);
     let lines = Lines::new(source);
@@ -271,7 +278,8 @@ fn scan_file(found: &mut Found, request: &Request, file: &str, source: &str) {
                 Site::Mixed => Some(MIXED),
                 Site::MaybeCapture => Some(MAYBE_CAPTURE),
                 Site::Unlexed => Some(UNLEXED),
-                Site::Code | Site::Interpolation => None,
+                Site::DocTestUnproven => Some(DOC_TEST),
+                Site::Code | Site::Interpolation | Site::DocTest => None,
             };
             if let Some(reason) = doubt {
                 found.note_uncertain(

@@ -1239,7 +1239,8 @@ pub(crate) fn doc_test_reference(found: &RepoOccurrence, name: &str) -> Value {
 }
 
 /// Byte ranges of the compiled code blocks in a Rust file's line doc comments (`///`, `//!`).
-fn rust_doc_tests(source: &str) -> Vec<(usize, usize)> {
+/// `bulk_replace` reads the same blocks, line by line, through [`super::doc_tests`].
+pub(crate) fn rust_doc_tests(source: &str) -> Vec<(usize, usize)> {
     let mut blocks = Vec::new();
     let mut open: Option<(usize, bool, &str)> = None;
     let mut offset = 0_usize;
@@ -1290,7 +1291,7 @@ fn rust_doc_tests(source: &str) -> Vec<(usize, usize)> {
 /// Whether rustdoc compiles a code block with this info string: no language or `rust`, and none
 /// of `ignore`, `text` or `compile_fail` (a block that must fail to compile passes whatever the
 /// name). Attributes such as `no_run`, `should_panic` or `edition2021` still compile it.
-fn compiled_block(info: &str) -> bool {
+pub(crate) fn compiled_block(info: &str) -> bool {
     info.split(|character: char| character == ',' || character.is_whitespace())
         .map(str::trim)
         .filter(|word| !word.is_empty())

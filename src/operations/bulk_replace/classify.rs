@@ -19,7 +19,11 @@
 //!   attribute values are string text, template expressions and `<script>` blocks code. Markup
 //!   it could not read with certainty, and a script literal the tokenizer misread (one that
 //!   crosses a line or follows a word), make every match from there on [`Site::Unlexed`].
+//! * Rust and Python doc tests: a match in a doc comment's code block or a doctest example is
+//!   read again as the code it is ([`super::doc_sites`]): [`Site::DocTest`] when it is code
+//!   there, [`Site::DocTestUnproven`] when the scan cannot tell.
 
+use super::doc_sites::DocSites;
 use super::rust_format;
 use crate::lexical::{Context, context_ranges, on_fresh_thread, reading};
 use std::path::Path;
@@ -68,6 +72,12 @@ pub(super) enum Site {
     MaybeCapture,
     /// Where strings and comments are is unproven at this match.
     Unlexed,
+    /// Code in a doc test, which `cargo test --doc` or `doctest` runs: code, as far as a
+    /// replace goes.
+    DocTest,
+    /// In a doc test, where the scan cannot tell code from text: a doctest's expected output, a
+    /// block it cannot lex, a match across the comment markers.
+    DocTestUnproven,
 }
 
 impl Site {
@@ -79,6 +89,7 @@ impl Site {
             Self::Mixed => "MIXED",
             Self::MaybeCapture => "MAYBE_INTERPOLATION",
             Self::Unlexed => "UNLEXED",
+            Self::DocTest | Self::DocTestUnproven => "DOC_TEST",
         }
     }
 }
@@ -109,71 +120,34 @@ pub(super) struct Classifier {
     maybe: Vec<(usize, usize)>,
     /// From this offset on, where strings and comments are is unproven.
     unlexed_from: Option<usize>,
+    /// The file's doc tests, whose text is code.
+    doc_tests: DocSites,
 }
 
 impl Classifier {
     pub(super) fn new(path: &str, source: &str) -> Self {
-        match corrected(path) {
-            Some(Corrected::Rust) => Self::rust(path, source),
-            Some(Corrected::Script) => {
-                let (ranges, unlexed_from) = relexed(path, source);
-                Self {
-                    ranges,
-                    maybe: Vec::new(),
-                    unlexed_from,
-                }
-            }
-            Some(Corrected::Markup) => Self::markup(path, source),
-            None => Self {
-                ranges: context_ranges(path, source),
-                maybe: Vec::new(),
-                unlexed_from: None,
-            },
-        }
+        let mut classifier = Self::plain(path, source);
+        classifier.doc_tests = DocSites::of(path, source, &classifier.ranges);
+        classifier
     }
 
-    fn rust(path: &str, source: &str) -> Self {
-        let lexes =
-            on_fresh_thread(|| proc_macro2::TokenStream::from_str(source).is_ok()).unwrap_or(false);
-        if !lexes {
-            return Self {
-                ranges: Vec::new(),
-                maybe: Vec::new(),
-                unlexed_from: Some(0),
-            };
-        }
-        let mut ranges = context_ranges(path, source);
-        let mut maybe = rust_format::settle(source, &mut ranges);
-        maybe.sort_unstable();
+    /// A file classified by its lexer and the corrections here, its doc tests left as the text
+    /// they look like: how a doc test's own code is read.
+    pub(super) fn plain(path: &str, source: &str) -> Self {
+        let (ranges, maybe, unlexed_from) = match corrected(path) {
+            Some(Corrected::Rust) => rust(path, source),
+            Some(Corrected::Script) => {
+                let (ranges, unlexed_from) = relexed(path, source);
+                (ranges, Vec::new(), unlexed_from)
+            }
+            Some(Corrected::Markup) => markup(path, source),
+            None => (context_ranges(path, source), Vec::new(), None),
+        };
         Self {
             ranges,
             maybe,
-            unlexed_from: None,
-        }
-    }
-
-    /// An HTML, Vue or Svelte file, read as markup. A script literal the tokenizer misread
-    /// cannot be lexed again from the middle of a script block the way [`relexed`] does for a
-    /// script file, so the file is unproven from there on.
-    fn markup(path: &str, source: &str) -> Self {
-        let read = reading(path, source);
-        let stray = read
-            .ranges
-            .iter()
-            .find(|&&(start, end, context)| {
-                context == Context::StringText
-                    && !read.is_markup(start, end)
-                    && misread(source, start, end)
-            })
-            .map(|range| range.0);
-        let unlexed_from = match (read.unread_from, stray) {
-            (Some(unread), Some(stray)) => Some(unread.min(stray)),
-            (unread, stray) => unread.or(stray),
-        };
-        Self {
-            ranges: read.ranges,
-            maybe: Vec::new(),
             unlexed_from,
+            doc_tests: DocSites::default(),
         }
     }
 
@@ -184,8 +158,19 @@ impl Classifier {
     }
 
     /// What the match `start..end` covers. Whitespace between two classified ranges is neither
-    /// code nor text.
+    /// code nor text, and text in a doc test is read as the code it may be.
     pub(super) fn site(&self, source: &str, start: usize, end: usize) -> Site {
+        let site = self.lexical_site(source, start, end);
+        if matches!(site, Site::Text(_))
+            && let Some(in_doc_test) = self.doc_tests.site(source, start, end)
+        {
+            return in_doc_test;
+        }
+        site
+    }
+
+    /// [`Self::site`] by the file's own lexing alone.
+    fn lexical_site(&self, source: &str, start: usize, end: usize) -> Site {
         if self.unlexed_from.is_some_and(|from| end > from) {
             return Site::Unlexed;
         }
@@ -222,6 +207,49 @@ impl Classifier {
             Some(_) => Site::Mixed,
         }
     }
+}
+
+/// What [`Classifier::plain`] keeps of a file: its ranges, the interpolations that may or may
+/// not be format captures, and where it stops being certain.
+type Classified = (
+    Vec<(usize, usize, Context)>,
+    Vec<(usize, usize)>,
+    Option<usize>,
+);
+
+/// A Rust file through `proc_macro2`, its format strings settled; unproven throughout when that
+/// lexer refuses it.
+fn rust(path: &str, source: &str) -> Classified {
+    let lexes =
+        on_fresh_thread(|| proc_macro2::TokenStream::from_str(source).is_ok()).unwrap_or(false);
+    if !lexes {
+        return (Vec::new(), Vec::new(), Some(0));
+    }
+    let mut ranges = context_ranges(path, source);
+    let mut maybe = rust_format::settle(source, &mut ranges);
+    maybe.sort_unstable();
+    (ranges, maybe, None)
+}
+
+/// An HTML, Vue or Svelte file, read as markup. A script literal the tokenizer misread cannot
+/// be lexed again from the middle of a script block the way [`relexed`] does for a script
+/// file, so the file is unproven from there on.
+fn markup(path: &str, source: &str) -> Classified {
+    let read = reading(path, source);
+    let stray = read
+        .ranges
+        .iter()
+        .find(|&&(start, end, context)| {
+            context == Context::StringText
+                && !read.is_markup(start, end)
+                && misread(source, start, end)
+        })
+        .map(|range| range.0);
+    let unlexed_from = match (read.unread_from, stray) {
+        (Some(unread), Some(stray)) => Some(unread.min(stray)),
+        (unread, stray) => unread.or(stray),
+    };
+    (read.ranges, Vec::new(), unlexed_from)
 }
 
 /// The ranges of a JavaScript or TypeScript file, lexed again after every stray quote, and

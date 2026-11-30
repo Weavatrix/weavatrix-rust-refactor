@@ -5,6 +5,10 @@
 //!   code, so the default code-only scan rewrote what the page shows (`<p>vwidget says ...`)
 //!   in a `COMPLETE` plan. Only `<script>` blocks and template expressions are code there;
 //!   markup the scan cannot read is listed as uncertain and keeps the plan `PARTIAL`.
+//! * Doc tests. A Rust doc test and a Python doctest were skipped as comment and string text:
+//!   the plan was `COMPLETE`, then `cargo test --doc` failed with E0425 and `doctest` with a
+//!   `NameError`. Their code is code; what the scan cannot read there keeps the plan
+//!   `PARTIAL`.
 
 use crate::operations::RefactorSession;
 use crate::test_support::{fixture_repository, remove_fixture_path};
@@ -391,5 +395,210 @@ const vwidget = (n) => n
         ],
         "{planned:?}"
     );
+    remove_fixture_path(&root);
+}
+
+const RUST_DOC: &str = r#"//! Widgets.
+//!
+//! ```
+//! use fixture::fx_doc::dwidget as w;
+//! assert_eq!(w(1), 2);
+//! ```
+
+/// Adds one.
+///
+/// ```
+/// # use fixture::fx_doc::dwidget;
+/// let name = "dwidget"; // dwidget
+/// assert_eq!(dwidget(1), 2);
+/// ```
+///
+/// ```text
+/// dwidget(1) == 2
+/// ```
+///
+/// ```rust,ignore
+/// dwidget(9)
+/// ```
+pub fn dwidget(n: u32) -> u32 {
+    n + 1
+}
+
+pub fn use_it() -> u32 {
+    dwidget(2)
+}
+"#;
+
+#[test]
+fn a_rust_doc_test_is_code_and_is_replaced_with_the_code_it_tests() {
+    for (name, source) in [
+        ("bulk-doc-rs", RUST_DOC.to_owned()),
+        ("bulk-doc-rs-crlf", RUST_DOC.replace('\n', "\r\n")),
+    ] {
+        let root = fixture_repository(
+            name,
+            &[
+                ("Cargo.toml", MANIFEST),
+                ("src/lib.rs", "pub mod fx_doc;\n"),
+                ("src/fx_doc.rs", source.as_str()),
+            ],
+        );
+        let arguments = replace("\\bdwidget\\b", "dgadget", "src/fx_doc.rs");
+        let found = call(&root, &arguments);
+        assert_eq!(
+            lines(&found),
+            [
+                "src/fx_doc.rs:11 DOC_TEST",
+                "src/fx_doc.rs:13 DOC_TEST",
+                "src/fx_doc.rs:23 CODE",
+                "src/fx_doc.rs:28 CODE",
+                "src/fx_doc.rs:4 DOC_TEST",
+            ],
+            "{name}: {found:?}"
+        );
+        // The string and the comment in the doc test, the `text` block and the `ignore` block.
+        assert_eq!(number(&found, "skippedTrivia"), 4, "{name}: {found:?}");
+        let planned = plan_everything(&root, &arguments);
+        assert_eq!(text(&planned, "status"), "PLANNED", "{planned:?}");
+        assert_eq!(text(&planned, "completeness"), "COMPLETE", "{planned:?}");
+        apply(&root, &planned);
+        let after = read(&root, "src/fx_doc.rs");
+        for kept in [
+            "//! use fixture::fx_doc::dgadget as w;",
+            "/// # use fixture::fx_doc::dgadget;",
+            "/// let name = \"dwidget\"; // dwidget",
+            "/// assert_eq!(dgadget(1), 2);",
+            "/// dwidget(1) == 2",
+            "/// dwidget(9)",
+            "pub fn dgadget(n: u32)",
+            "    dgadget(2)",
+        ] {
+            assert!(after.contains(kept), "{name}: {kept}\n{after}");
+        }
+        assert_eq!(
+            after.matches("\r\n").count(),
+            source.matches("\r\n").count()
+        );
+        remove_fixture_path(&root);
+    }
+}
+
+#[test]
+fn a_rust_doc_test_the_scan_cannot_read_keeps_the_plan_partial() {
+    let source = r"/**
+ * Adds one.
+ *
+ * ```
+ * assert_eq!(fixture::fx_block::dwidget(1), 2);
+ * ```
+ */
+pub fn dwidget(n: u32) -> u32 { n + 1 }
+
+/// ```
+/// let v = (dwidget(1);
+/// ```
+pub fn other() {}
+";
+    let root = fixture_repository(
+        "bulk-doc-rs-unread",
+        &[
+            ("Cargo.toml", MANIFEST),
+            ("src/lib.rs", "pub mod fx_block;\n"),
+            ("src/fx_block.rs", source),
+        ],
+    );
+    let arguments = replace("\\bdwidget\\b", "dgadget", "src/");
+    let found = call(&root, &arguments);
+    assert_eq!(lines(&found), ["src/fx_block.rs:8 CODE"], "{found:?}");
+    let planned = plan_everything(&root, &arguments);
+    assert_eq!(text(&planned, "completeness"), "PARTIAL", "{planned:?}");
+    assert_eq!(
+        uncertain(&planned),
+        ["src/fx_block.rs:11 DOC_TEST", "src/fx_block.rs:5 DOC_TEST"],
+        "{planned:?}"
+    );
+    remove_fixture_path(&root);
+}
+
+const PYTHON_DOC: &str = r#"def dwidget(n):
+    """Add one.
+
+    >>> dwidget(1)
+    2
+    >>> for i in [1]:
+    ...     print(dwidget(i), 'dwidget')  # dwidget
+    2 dwidget
+    """
+    return n + 1
+
+
+class Box:
+    def size(self):
+        """
+        >>> Box().size() == dwidget(0)
+        True
+        """
+        return dwidget(0)
+
+
+if __name__ == '__main__':
+    import doctest
+    print(doctest.testmod())
+"#;
+
+#[test]
+fn a_python_doctest_is_code_and_its_expected_output_is_listed() {
+    for (name, source) in [
+        ("bulk-doc-py", PYTHON_DOC.to_owned()),
+        ("bulk-doc-py-crlf", PYTHON_DOC.replace('\n', "\r\n")),
+    ] {
+        let root = repository(name, &[("scripts/fx_doctest.py", source.as_str())]);
+        let arguments = replace("\\bdwidget\\b", "dgadget", "scripts/");
+        let found = call(&root, &arguments);
+        assert_eq!(
+            lines(&found),
+            [
+                "scripts/fx_doctest.py:1 CODE",
+                "scripts/fx_doctest.py:16 DOC_TEST",
+                "scripts/fx_doctest.py:19 CODE",
+                "scripts/fx_doctest.py:4 DOC_TEST",
+                "scripts/fx_doctest.py:7 DOC_TEST",
+            ],
+            "{name}: {found:?}"
+        );
+        // The string and the comment in the example.
+        assert_eq!(number(&found, "skippedTrivia"), 2, "{name}: {found:?}");
+        // The expected output prints the string, which a code-only replace leaves alone; the
+        // scan cannot know that, so the plan says so.
+        let planned = plan_everything(&root, &arguments);
+        assert_eq!(text(&planned, "completeness"), "PARTIAL", "{planned:?}");
+        assert_eq!(
+            uncertain(&planned),
+            ["scripts/fx_doctest.py:8 DOC_TEST"],
+            "{planned:?}"
+        );
+        apply(&root, &planned);
+        let after = read(&root, "scripts/fx_doctest.py");
+        for kept in [
+            "    >>> dgadget(1)",
+            "    ...     print(dgadget(i), 'dwidget')  # dwidget",
+            "    2 dwidget",
+            "        >>> Box().size() == dgadget(0)",
+            "        return dgadget(0)",
+        ] {
+            assert!(after.contains(kept), "{name}: {kept}\n{after}");
+        }
+        remove_fixture_path(&root);
+    }
+}
+
+#[test]
+fn a_python_doctest_without_the_name_in_its_output_is_complete() {
+    let source = "def dwidget(n):\n    \"\"\"\n    >>> dwidget(1)\n    2\n    \"\"\"\n    return n + 1\n\n\nprint(dwidget(2))\n";
+    let root = repository("bulk-doc-py-complete", &[("scripts/fx.py", source)]);
+    let arguments = replace("\\bdwidget\\b", "dgadget", "scripts/");
+    let planned = plan_everything(&root, &arguments);
+    assert_eq!(text(&planned, "completeness"), "COMPLETE", "{planned:?}");
+    assert_eq!(number(&planned, "total"), 3, "{planned:?}");
     remove_fixture_path(&root);
 }

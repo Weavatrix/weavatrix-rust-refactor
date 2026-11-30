@@ -17,6 +17,7 @@ mod change_signature;
 mod delete_closure;
 mod delete_imports;
 mod delete_readiness;
+mod doc_tests;
 mod edit_symbol;
 mod edits;
 mod extract_duplicate;
