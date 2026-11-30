@@ -4,7 +4,7 @@
 //! lies outside every import statement — an import's own text names the binding without using
 //! it. In JavaScript and TypeScript a `{@link name}` in a comment also counts, and so does the
 //! factory a classic JSX pragma names (`/** @jsx jsx */`), which every element compiles to a
-//! call of. In Python a string occurrence is held back as uncertain, and so is a name another
+//! call of. In Python a binding whose name a string spells is held, and so is a name another
 //! module imports from this one (a module's imports are its attributes) and a name imported
 //! from a package that has a submodule of that name (importing it runs it). An unaliased Go
 //! import binds the name in its package clause, which is read when the package is local.

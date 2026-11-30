@@ -119,8 +119,8 @@ fn removed(answer: &Value) -> Vec<String> {
     strings(answer, "removed", "binding")
 }
 
-fn uncertain(answer: &Value) -> Vec<String> {
-    strings(answer, "uncertain", "binding")
+fn held(answer: &Value) -> Vec<String> {
+    strings(answer, "held", "binding")
 }
 
 fn skipped(answer: &Value) -> Vec<String> {
@@ -272,7 +272,7 @@ fn an_out_of_line_child_of_a_non_mod_rs_file_calling_through_super_holds_the_imp
     );
     let planned = organize(&root, "src/p.rs");
     assert_eq!(removed(&planned), vec!["beta"], "{planned:?}");
-    assert_eq!(uncertain(&planned), vec!["gamma"], "{planned:?}");
+    assert_eq!(held(&planned), vec!["gamma"], "{planned:?}");
     let after = apply(&root, "src/p.rs");
     parses_as_rust(&after);
     assert!(
@@ -415,7 +415,7 @@ fn python_format_specs_docstrings_and_string_text_are_read() {
     );
     let docstring = organize(&root, "pkg/h.py");
     assert!(docstring.get("plan").is_none(), "{docstring:?}");
-    assert_eq!(uncertain(&docstring), vec!["wraps"], "{docstring:?}");
+    assert_eq!(held(&docstring), vec!["wraps"], "{docstring:?}");
     let text = organize(&root, "pkg/i.py");
     assert_eq!(status(&text), "NO_UNUSED_IMPORTS", "{text:?}");
     assert!(skipped(&text).is_empty(), "{text:?}");

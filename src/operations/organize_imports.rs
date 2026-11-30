@@ -14,7 +14,7 @@
 //! syntax gate (Rust is parsed again by `syn`). Each scanning loop runs on a [`Fuel`] budget, so
 //! no input can keep a scan spinning.
 //!
-//! Reported rather than removed: a binding that can be used without its name appearing (a
+//! Held rather than removed: a binding that can be used without its name appearing (a
 //! CamelCase Rust import, or one renaming a CamelCase name, can be a trait, `use Trait as _`, a
 //! Rust path spelled in an attribute
 //! string, a JS default or namespace import, a bare Python import or a submodule imported from
@@ -24,12 +24,16 @@
 //! imports from here, a C# `global using`, a using-declaration in a C++ header), one a
 //! `macro_rules!` body this file or a child module reaches may name — through an alias or
 //! another macro too — or that a macro with no definition found may, one a comment keeps on purpose
-//! (`# noqa`), headers and namespace directives. Rust use items are read in
-//! [`super::rust_imports`]; Kotlin, which this parser crate does not tokenize, is read from the
-//! line. Each file is lexed once ([`crate::lexical::Classified`]) however many names it imports.
+//! (`# noqa`), headers and namespace directives. Each is listed under `held` with the reason it
+//! stays. Rust use items are read in [`super::rust_imports`]; Kotlin, which this parser crate does
+//! not tokenize, is read from the line. Each file is lexed once ([`crate::lexical::Classified`])
+//! however many names it imports.
 //!
 //! The plan is `COMPLETE` only for a file `syn` parses after the rewrite; any other language's
-//! plan is `PARTIAL` and warns `SYNTAX_CHECK_LEXICAL_ONLY` (or `SYNTAX_CHECK_NOT_PERFORMED`).
+//! plan is `PARTIAL` and warns `SYNTAX_CHECK_LEXICAL_ONLY` (or `SYNTAX_CHECK_NOT_PERFORMED`). A
+//! held binding is not an open point of the plan — the plan leaves it exactly as it was — so it
+//! is never one of the plan's `uncertainReferences`, and the label `apply_edit_plan` repeats is
+//! the planner's.
 
 use crate::coordinates::utf16_offset;
 use crate::evidence::read_source;
@@ -179,7 +183,8 @@ pub(super) struct Rewrite {
 #[derive(Default)]
 pub(super) struct Outcome {
     pub(super) rewrites: Vec<Rewrite>,
-    pub(super) uncertain: Vec<Value>,
+    /// Bindings left in place, each with the reason its name not appearing proves nothing.
+    pub(super) held: Vec<Value>,
     pub(super) skipped: Vec<Value>,
     pub(super) checked: usize,
     pub(super) statements: usize,
@@ -381,9 +386,7 @@ fn judge_statement(
         });
         let always = hold.is_some_and(import_syntax::always_reported);
         if let Some(reason) = hold.filter(|_| always || !seen.code) {
-            outcome
-                .uncertain
-                .push(uncertain_entry(&binding.local, reason, line));
+            outcome.held.push(held_entry(&binding.local, reason, line));
         }
         drop.push(!seen.code && hold.is_none());
     }
@@ -394,8 +397,8 @@ fn judge_statement(
             .is_some_and(|name| usage.seen(name).code);
         if !used {
             outcome
-                .uncertain
-                .push(uncertain_entry(&entry.binding, entry.reason, line));
+                .held
+                .push(held_entry(&entry.binding, entry.reason, line));
         }
     }
     match plan_statement(source, statement, &drop, reader.comment()) {
@@ -668,10 +671,11 @@ pub(super) fn blocked(path: &str, reason: &str) -> Value {
     })
 }
 
-pub(super) fn uncertain_entry(binding: &str, reason: &str, line: u32) -> Value {
+/// A binding left in place, and why: the `held` entry of an answer.
+pub(super) fn held_entry(binding: &str, reason: &str, line: u32) -> Value {
     json!({
         "binding": binding,
-        "kind": "UNCERTAIN",
+        "kind": "HELD",
         "reason": reason,
         "line": line,
     })
@@ -717,14 +721,14 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
         });
     }
     if outcome.rewrites.is_empty() {
-        let reason = if outcome.uncertain.is_empty() && outcome.skipped.is_empty() {
+        let reason = if outcome.held.is_empty() && outcome.skipped.is_empty() {
             "every binding is used in its scope".to_owned()
         } else {
             format!(
-                "no import was removed: {} binding(s) could not be judged by name (see \
-                 uncertain) and {} statement(s) were left in place (see skipped); each entry \
-                 gives its reason",
-                outcome.uncertain.len(),
+                "no import was removed: {} binding(s) are held because their name not \
+                 appearing does not prove them unused (see held) and {} statement(s) were left \
+                 in place (see skipped); each entry gives its reason",
+                outcome.held.len(),
                 outcome.skipped.len()
             )
         };
@@ -732,7 +736,7 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
             "status": "NO_UNUSED_IMPORTS",
             "file": path,
             "checkedBindings": outcome.checked,
-            "uncertain": outcome.uncertain,
+            "held": outcome.held,
             "skipped": outcome.skipped,
             "reason": reason,
         });
@@ -770,7 +774,7 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
         "completeness": completeness.label(),
         "file": path,
         "removed": removed,
-        "uncertain": outcome.uncertain,
+        "held": outcome.held,
         "skipped": outcome.skipped,
         "plan": builder.build(),
         "warnings": completeness.warnings(),
@@ -781,16 +785,18 @@ fn finish(path: &str, source: &str, outcome: &Outcome) -> Value {
                  site (by path, through a renaming import or re-export, and through the macros a \
                  transcriber invokes; a macro with no definition found and not another crate's \
                  holds every binding), the Python modules that import from this one — and each \
-                 rewritten statement was read back. Bindings under uncertain (each macro hold \
-                 names its macro and file) and statements under skipped are left in place. \
-                 Sorting is left to the formatter.",
+                 rewritten statement was read back. Bindings under held (each macro hold names \
+                 its macro and file) and statements under skipped are left in place, untouched \
+                 by the plan. Sorting is left to the formatter.",
     })
 }
 
 /// The plan's completeness. Every removal already stands on its own evidence: no code occurrence
 /// in the binding's scope, every hold checked, every rewritten statement read back. What is left
 /// to prove is that the file still parses, which only `syn` proves (Rust); the lexical gate of
-/// every other language leaves the plan `PARTIAL`. A binding left in place is not an open point.
+/// every other language leaves the plan `PARTIAL`. A binding left in place is not an open point:
+/// it is listed under `held`, never under `uncertainReferences`, so the label is the same in the
+/// plan, its preview and its apply.
 fn completeness(path: &str, source: &str, outcome: &Outcome) -> OpenPoints {
     let mut completeness = OpenPoints::new();
     let rewrites = outcome.rewrites.iter().collect::<Vec<_>>();

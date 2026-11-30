@@ -46,8 +46,8 @@ mod macros;
 
 use super::import_usage::{LazyFile, has_extension, link_like};
 use super::organize_imports::{
-    FILE_NOT_REREAD, Fuel, Outcome, Rewrite, blocked, line_at, own_lines, runs, same_names, settle,
-    skipped_entry, splice, uncertain_entry,
+    FILE_NOT_REREAD, Fuel, Outcome, Rewrite, blocked, held_entry, line_at, own_lines, runs,
+    same_names, settle, skipped_entry, splice,
 };
 use crate::lexical::{Classified, Context, Occurrence, code_only, on_fresh_thread};
 use blazingly_json::{Value, json};
@@ -851,34 +851,28 @@ impl<'a> Judge<'a> {
         outcome.checked += leaves.len() + globs.len();
         for at in globs {
             let line = line_at(self.source, at);
-            outcome
-                .uncertain
-                .push(uncertain_entry("*", RUST_GLOB, line));
+            outcome.held.push(held_entry("*", RUST_GLOB, line));
         }
         let mut removed = Vec::new();
         for leaf in leaves {
             let line = line_at(self.source, leaf.start);
             if leaf.local == "_" {
                 let label = self.source.get(leaf.start..leaf.end).unwrap_or("_");
-                outcome
-                    .uncertain
-                    .push(uncertain_entry(label, RUST_ANON, line));
+                outcome.held.push(held_entry(label, RUST_ANON, line));
                 continue;
             }
             match self.verdict(item, leaf) {
                 Verdict::Used => {}
                 Verdict::Hold(reason) => {
-                    outcome
-                        .uncertain
-                        .push(uncertain_entry(&leaf.local, reason, line));
+                    outcome.held.push(held_entry(&leaf.local, reason, line));
                 }
                 Verdict::Expands(hold) => {
-                    let mut entry = uncertain_entry(&leaf.local, &hold.reason, line);
+                    let mut entry = held_entry(&leaf.local, &hold.reason, line);
                     if let Some((definition, file)) = hold.definition {
                         entry["macro"] = json!(definition);
                         entry["macroFile"] = json!(file);
                     }
-                    outcome.uncertain.push(entry);
+                    outcome.held.push(entry);
                 }
                 Verdict::Remove => removed.push(leaf.start),
             }

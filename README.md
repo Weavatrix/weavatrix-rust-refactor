@@ -110,9 +110,12 @@ from its package, an import a `# noqa` keeps, a Python name in a string or used 
 a module that imports this one, a Go blank or dot import or a package whose name
 its path does not give, a Kotlin operator convention (`getValue` behind `by`), a
 JSX pragma factory, a C++ `using enum` or operator, a star import, a C++
-`#include`, and a namespace directive stay for the same reason and are listed as
-uncertain. Each file is lexed once however many names it imports. Each reader is strict: a
-statement it does not fully understand is skipped with a reason, every rewritten
+`#include`, and a namespace directive stay for the same reason and are listed
+under `held`, each with its reason. A held binding is left exactly as it was, so it
+is not one of the plan's `uncertainReferences`: a Rust plan `syn` proves is
+`COMPLETE` in the answer, its preview and its apply alike. Each file is lexed once
+however many names it imports. Each reader is strict: a statement it does not
+fully understand is skipped with a reason, every rewritten
 statement is read back, and the rewritten file must read back with the same
 imports and pass the syntax gate (`syn` for Rust); one rewrite that fails is
 dropped without blocking the others. Every scan runs on a step bound. A file

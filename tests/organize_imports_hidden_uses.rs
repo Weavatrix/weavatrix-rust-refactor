@@ -124,9 +124,9 @@ fn removed(answer: &Value) -> Vec<String> {
 }
 
 /// The reason `binding` is reported as uncertain, if it is.
-fn uncertain_reason(answer: &Value, binding: &str) -> Option<String> {
+fn held_reason(answer: &Value, binding: &str) -> Option<String> {
     answer
-        .get("uncertain")
+        .get("held")
         .and_then(Value::as_array)?
         .iter()
         .find(|entry| entry.get("binding").and_then(Value::as_str) == Some(binding))
@@ -233,7 +233,7 @@ fn a_test_crate_root_child_module_keeps_the_import_it_reaches() {
     );
     let answer = kept(&root, "tests/it.rs", "gamma");
     assert_eq!(removed(&answer), vec!["inner"], "{answer:?}");
-    let reason = uncertain_reason(&answer, "gamma").expect("gamma is uncertain");
+    let reason = held_reason(&answer, "gamma").expect("gamma is uncertain");
     assert!(reason.contains("child module"), "{reason}");
     let after = apply(&root, "tests/it.rs");
     parses_as_rust(&after);
@@ -273,7 +273,7 @@ fn a_child_module_whose_file_is_not_in_the_graph_holds_the_import() {
         "use crate::fixture::gamma;\n\nmod missing;\n\npub fn p() -> u32 {\n    1\n}\n",
     );
     let answer = kept(&root, &file, "gamma");
-    let reason = uncertain_reason(&answer, "gamma").expect("gamma is uncertain");
+    let reason = held_reason(&answer, "gamma").expect("gamma is uncertain");
     assert!(reason.contains("not in the graph"), "{reason}");
 }
 
@@ -298,7 +298,7 @@ fn a_path_named_in_a_rust_attribute_string_keeps_its_import() {
         "use crate::fixture::gamma;\n\n#[derive(Debug)]\npub struct Form {\n    #[validate(custom(function = \"gamma\"))]\n    pub name: String,\n}\n",
     );
     let answer = kept(&root, &file, "gamma");
-    let reason = uncertain_reason(&answer, "gamma").expect("gamma is uncertain");
+    let reason = held_reason(&answer, "gamma").expect("gamma is uncertain");
     assert!(reason.contains("string"), "{reason}");
     let (root, file) = rust_repository(
         "string-path",
@@ -365,12 +365,12 @@ fn a_submodule_import_and_a_noqa_comment_hold_the_import() {
         ],
     );
     let answer = kept(&root, "app/main.py", "signals");
-    let reason = uncertain_reason(&answer, "signals").expect("signals is uncertain");
+    let reason = held_reason(&answer, "signals").expect("signals is uncertain");
     assert!(reason.contains("submodule"), "{reason}");
     let answer = organize(&root, "app/noqa.py");
     assert_eq!(removed(&answer), vec!["linesep"], "{answer:?}");
     for name in ["sep", "getcwd"] {
-        let reason = uncertain_reason(&answer, name).expect("held by noqa");
+        let reason = held_reason(&answer, name).expect("held by noqa");
         assert!(reason.contains("noqa"), "{reason}");
     }
 }
@@ -404,7 +404,7 @@ fn an_unrelated_word_matching_the_module_stem_does_not_hold_a_python_import() {
     )
     .expect("rewrite c.py");
     let answer = kept(&root, "pkg/f.py", "sep");
-    let reason = uncertain_reason(&answer, "sep").expect("sep is uncertain");
+    let reason = held_reason(&answer, "sep").expect("sep is uncertain");
     assert!(reason.contains("another module"), "{reason}");
 }
 
@@ -425,7 +425,7 @@ fn kotlin_delegate_operator_imports_are_kept() {
     let answer = organize(&root, "src/A.kt");
     assert_eq!(removed(&answer), vec!["Unused"], "{answer:?}");
     for name in ["getValue", "setValue", "component1"] {
-        let reason = uncertain_reason(&answer, name).expect("operator is uncertain");
+        let reason = held_reason(&answer, name).expect("operator is uncertain");
         assert!(reason.contains("operator"), "{reason}");
     }
 }
@@ -464,9 +464,9 @@ fn cpp_using_enum_and_operator_declarations_are_kept() {
     );
     let answer = organize(&root, "src/b.cpp");
     assert_eq!(removed(&answer), vec!["vector"], "{answer:?}");
-    assert!(uncertain_reason(&answer, "Color").is_some(), "{answer:?}");
+    assert!(held_reason(&answer, "Color").is_some(), "{answer:?}");
     let operator = answer
-        .get("uncertain")
+        .get("held")
         .and_then(Value::as_array)
         .is_some_and(|entries| {
             entries.iter().any(|entry| {
@@ -500,7 +500,7 @@ fn go_imports_are_judged_by_their_package_clause() {
     );
     let answer = kept(&root, "main.go", "goutil");
     assert_eq!(removed(&answer), vec!["mathx"], "{answer:?}");
-    let reason = uncertain_reason(&answer, "strutil").expect("strutil is uncertain");
+    let reason = held_reason(&answer, "strutil").expect("strutil is uncertain");
     assert!(reason.contains("package name"), "{reason}");
 }
 

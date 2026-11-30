@@ -79,9 +79,9 @@ fn removed(answer: &Value) -> Vec<String> {
         .collect()
 }
 
-fn uncertain(answer: &Value, binding: &str) -> Option<Value> {
+fn held(answer: &Value, binding: &str) -> Option<Value> {
     answer
-        .get("uncertain")
+        .get("held")
         .and_then(Value::as_array)?
         .iter()
         .find(|entry| entry.get("binding").and_then(Value::as_str) == Some(binding))
@@ -94,7 +94,7 @@ fn keeps_gamma_for(label: &str, user: &str, macro_name: &str) {
     let answer = organize(&root, "src/user.rs");
     assert_eq!(status(&answer), "PLANNED", "{label}: {answer:?}");
     assert_eq!(removed(&answer), vec!["beta"], "{label}: {answer:?}");
-    let entry = uncertain(&answer, "gamma").unwrap_or_else(|| panic!("{label}: {answer:?}"));
+    let entry = held(&answer, "gamma").unwrap_or_else(|| panic!("{label}: {answer:?}"));
     let reason = entry
         .get("reason")
         .and_then(Value::as_str)
@@ -181,6 +181,6 @@ fn a_same_file_macro_still_counts_as_a_use() {
     );
     let answer = organize(&root, "src/user.rs");
     assert_eq!(removed(&answer), vec!["beta"], "{answer:?}");
-    assert!(uncertain(&answer, "gamma").is_none(), "{answer:?}");
+    assert!(held(&answer, "gamma").is_none(), "{answer:?}");
     let _ = fs::remove_dir_all(&root);
 }
