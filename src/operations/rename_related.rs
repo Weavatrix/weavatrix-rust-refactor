@@ -19,7 +19,7 @@ use crate::token::TokenStore;
 use blazingly_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use weavatrix_rust::RepositoryState;
-use weavatrix_worktree::{UndoRetention, Worktree, WorktreeOperation, WorktreePlan};
+use weavatrix_worktree::Worktree;
 
 /// One requested rename, as the agent wrote it.
 struct Request {
@@ -299,6 +299,10 @@ fn preview(root: &std::path::Path, tokens: &TokenStore, batch: &Batch) -> Value 
 }
 
 /// Writes the batch atomically, keeping the previous contents for `rollback_last_apply`.
+///
+/// The write goes through the same writer as `rename_symbol`'s and `apply_edit_plan`'s, so the
+/// answer carries the same `syntaxGate`, line-ending report and notes of what the previewed
+/// batch left open.
 fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: &Batch) -> Value {
     let envelope = match read_envelope(&batch.plan) {
         Ok(envelope) => envelope,
@@ -309,6 +313,8 @@ fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: 
         Ok(lock) => lock,
         Err(refusal) => return refusal,
     };
+    // What the preview said it left open rides beside its token; read before the token is spent.
+    let previewed = tokens.notes(presented);
     // The token is bound to the plan, and the plan was just recomputed from the current graph.
     // A batch whose sites moved therefore fails here rather than writing something else.
     // The lock is already held, so a busy repository does not spend the token, and neither do
@@ -316,41 +322,24 @@ fn apply(root: &std::path::Path, tokens: &TokenStore, arguments: &Value, batch: 
     if let Some(refusal) = tokens.consume_matching(presented, &envelope, root) {
         return refusal;
     }
-    let tree = match Worktree::open(root) {
-        Ok(tree) => tree,
-        Err(error) => {
-            return json!({
-                "status": "REPO_BUSY",
-                "reason": format!("the repository could not be opened for writing: {error}"),
-            });
-        }
-    };
-    let worktree_plan = WorktreePlan::new(
-        envelope.operation.clone(),
-        envelope
-            .files
-            .iter()
-            .cloned()
-            .map(WorktreeOperation::Modify)
-            .collect(),
-    );
-    match tree.apply_plan_retained(&worktree_plan, UndoRetention::default()) {
-        Ok(report) => {
-            let undo_id = report.undo_id().to_string();
-            super::journal::note_apply(root, &undo_id, &[]);
-            json!({
-            "status": "APPLIED",
-            "transactionId": report.apply().transaction_id(),
-            "undoId": undo_id,
-            "renames": batch.names.clone(),
-            "renamedEdits": batch.total,
-            "files": envelope.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
-            "next": "every rename landed in one transaction; rollback_last_apply undoes all of them.",
-            })
-        }
-        Err(error) => json!({
-            "status": "STALE",
-            "reason": format!("nothing was written; the batch is unchanged on disk: {error}"),
-        }),
+    let mut answer = super::apply::write_confirmed(root, &envelope, &previewed);
+    if answer.get("status").and_then(Value::as_str) == Some("APPLIED")
+        && let Some(object) = answer.as_object_mut()
+    {
+        object.insert("renames".to_owned(), Value::Array(batch.names.clone()));
+        object.insert("renamedEdits".to_owned(), json!(batch.total));
+        let next = object
+            .get("next")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        object.insert(
+            "next".to_owned(),
+            Value::from(format!(
+                "every rename landed in one transaction; rollback_last_apply undoes all of them. \
+                 {next}"
+            )),
+        );
     }
+    answer
 }

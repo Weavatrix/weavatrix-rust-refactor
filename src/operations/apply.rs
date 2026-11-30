@@ -463,6 +463,18 @@ pub(super) fn apply_generated_plan(
     write_plan(root, &tree, &plan, &notes)
 }
 
+/// Writes a plan a producing tool recomputed and whose confirmation it has already consumed,
+/// through the same writer as every other apply: the syntax gate (`syntaxGate` and its
+/// warnings), line endings, a retained undo, and the notes the previewed plan carried
+/// (`previewed`, as stored beside its token).
+pub(super) fn write_confirmed(root: &Path, plan: &EditPlan, previewed: &Value) -> Value {
+    let tree = match worktree(root) {
+        Ok(tree) => tree,
+        Err(refusal) => return refusal,
+    };
+    write_plan(root, &tree, plan, &PlanNotes::read(previewed))
+}
+
 /// `apply_edit_plan`: preview verifies, apply writes.
 ///
 /// An apply may present the confirmation alone. The preview already carried the plan to the
