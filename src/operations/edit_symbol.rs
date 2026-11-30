@@ -38,8 +38,10 @@
 //! JavaScript and TypeScript, the same enclosing `{ ... }` block): a Python method dedented to
 //! module level parses, and is no longer the method. A replacement
 //! identical to the text it replaces is `NO_CHANGE`. A replacement that changes the signature
-//! of a function, or any part of a type (its body included: for a struct, enum, class or trait
-//! the body is its shape), is checked against every indexed file with [`NameNet`]: the name,
+//! of a function (a JavaScript or TypeScript variable or field holding an arrow function or
+//! function expression with a braced body is one), or any part of a type (its body included: for
+//! a struct, enum, class or trait the body is its shape), is checked against every indexed file
+//! with [`NameNet`]: the name,
 //! and for a type every member name the replacement drops. Layout, comments and a trailing
 //! comma are not part of a signature. An occurrence no edit accounts for keeps the plan
 //! `PARTIAL` and is listed under `uncertainReferences`, occurrences in the declaration's own
@@ -475,7 +477,7 @@ fn anchor(state: &RepositoryState, symbol: &str) -> Result<Anchor, Value> {
                 DeclarationKind::Function | DeclarationKind::Method
             )
         },
-    );
+    ) || function_valued(&source, &file, &declaration);
     Ok(Anchor {
         file,
         label: node.label.clone(),
@@ -512,6 +514,47 @@ fn reread_unrecorded(anchor: &Anchor, target: &Target) -> bool {
         .collect::<Vec<_>>();
     head.windows(2)
         .any(|pair| pair[0] == "fn" && pair[1] == anchor.name)
+}
+
+/// Whether a JavaScript or TypeScript variable or field holds a function with a braced body:
+/// `const make = (): { a: number } => { ... }`, `handle = async (e) => { ... }`,
+/// `const f = function (a) { ... }`. Its callers depend on what comes before the body, as a
+/// function's do; a body replacement is no signature change.
+///
+/// The body is the one [`body_range`] finds, and the text before it must end with the arrow or
+/// hold `function` after the `=`: an object literal (`const point = { x: 1 }`) is no function,
+/// and its braces stay part of its shape.
+fn function_valued(source: &str, path: &str, declaration: &DeclarationRange) -> bool {
+    let Some(language @ (Language::JavaScript | Language::TypeScript)) = language_of(path) else {
+        return false;
+    };
+    let Some(head) = body_range(source, path, declaration)
+        .and_then(|(body, _)| source.get(declaration.start..body.saturating_sub(1)))
+    else {
+        return false;
+    };
+    let tokens = code_tokens(head, language)
+        .into_iter()
+        .filter(|token| !matches!(token.kind, TokenKind::LineComment | TokenKind::BlockComment))
+        .collect::<Vec<_>>();
+    // The tokenizer splits `=>` into `=` and `>`.
+    let arrow = match tokens.as_slice() {
+        [.., equals, greater] if greater.text(head) == ">" => {
+            equals.text(head) == "=" && equals.end == greater.start
+        }
+        [.., last] => last.text(head) == "=>",
+        [] => false,
+    };
+    let function =
+        tokens
+            .iter()
+            .position(|token| token.text(head) == "=")
+            .is_some_and(|assign| {
+                tokens.iter().skip(assign + 1).take(2).any(|token| {
+                    token.kind == TokenKind::Identifier && token.text(head) == "function"
+                })
+            });
+    arrow || function
 }
 
 /// Whether a Rust declaration the parser has no record of is a function.
