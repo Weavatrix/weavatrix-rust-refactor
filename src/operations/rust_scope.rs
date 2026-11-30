@@ -430,11 +430,13 @@ enum Reach {
     Within(Vec<String>),
 }
 
-/// One module on the way to an item: its name, who may see it, and whether a `cfg` gates it.
+/// One module on the way to an item: its name, who may see it, whether it is `pub` (other
+/// crates may name it too), and whether a `cfg` gates it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Step {
     name: String,
     reach: Reach,
+    public: bool,
     gated: bool,
 }
 
@@ -458,6 +460,22 @@ impl Place {
     /// The module path as Rust source: `crate::fx::alpha`.
     pub(super) fn path_text(&self) -> String {
         self.path().join("::")
+    }
+
+    /// Whether another crate may name a `pub` item of this module: the crate is the package's
+    /// library, the one crate others depend on, and either every module on the way is `pub` or
+    /// a `pub use` in the library may re-export the item, `name`, or a module on the way
+    /// ([`may_reexport`]).
+    pub(super) fn exported(&self, layout: &Layout<'_>, name: &str) -> bool {
+        if self.krate != format!("{}lib", self.package) {
+            return false;
+        }
+        if self.steps.iter().all(|step| step.public) {
+            return true;
+        }
+        let mut names = vec![name];
+        names.extend(self.steps.iter().map(|step| step.name.as_str()));
+        may_reexport(layout, self, &names)
     }
 
     /// Why code in module `from` of the same crate cannot name an item of this module that is
@@ -514,6 +532,7 @@ pub(super) fn place_at<'a>(
             steps.push(Step {
                 name: inline.ident.to_string(),
                 reach,
+                public: matches!(inline.vis, syn::Visibility::Public(_)),
                 gated: gated(&inline.attrs),
             });
             items = inner.as_slice();
@@ -529,6 +548,79 @@ pub(super) fn place_at<'a>(
         },
         items,
     ))
+}
+
+/// Whether a `pub use` in the crate of `place` may re-export one of `names` beyond the crate:
+/// one that names it, a glob, or an item-level macro whose expansion is not seen. A file of the
+/// package's `src/` this layout cannot place, or one that does not parse, may hold one too.
+fn may_reexport(layout: &Layout<'_>, place: &Place, names: &[&str]) -> bool {
+    let state = layout.state;
+    let source_dir = format!("{}src/", place.package);
+    let binaries = format!("{source_dir}bin/");
+    let files = state
+        .graph()
+        .nodes()
+        .iter()
+        .filter_map(|node| node.span.as_ref())
+        .map(|span| span.file.replace('\\', "/"))
+        .filter(|file| {
+            std::path::Path::new(file)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
+        })
+        .collect::<BTreeSet<_>>();
+    for file in files {
+        match file_module(layout, &file) {
+            Some(module) if module.krate == place.krate => {}
+            None if file.starts_with(&source_dir) && !file.starts_with(&binaries) => return true,
+            _ => continue,
+        }
+        let Some(parsed) =
+            read_source(state.root(), &file).and_then(|source| syn::parse_file(&source).ok())
+        else {
+            return true;
+        };
+        if reexports(&parsed.items, names) {
+            return true;
+        }
+    }
+    false
+}
+
+fn reexports(items: &[syn::Item], names: &[&str]) -> bool {
+    items.iter().any(|item| match item {
+        syn::Item::Use(import) => {
+            matches!(import.vis, syn::Visibility::Public(_)) && tree_names(&import.tree, names)
+        }
+        syn::Item::Mod(module) => module
+            .content
+            .as_ref()
+            .is_some_and(|(_, inner)| reexports(inner, names)),
+        syn::Item::Macro(invocation) => {
+            invocation.ident.is_none()
+                && !invocation.mac.path.segments.last().is_some_and(|segment| {
+                    DECLARING_MACROS.contains(&segment.ident.to_string().as_str())
+                })
+        }
+        syn::Item::Verbatim(_) => true,
+        _ => false,
+    })
+}
+
+/// Whether a `use` tree brings one of `names`, or everything through a glob.
+fn tree_names(tree: &syn::UseTree, names: &[&str]) -> bool {
+    match tree {
+        syn::UseTree::Path(path) => tree_names(&path.tree, names),
+        // `self` re-exports the module the path names, which may be one of `names`.
+        syn::UseTree::Name(leaf) => {
+            leaf.ident == "self" || names.iter().any(|name| leaf.ident == name)
+        }
+        syn::UseTree::Rename(rename) => {
+            rename.ident == "self" || names.iter().any(|name| rename.ident == name)
+        }
+        syn::UseTree::Glob(_) => true,
+        syn::UseTree::Group(group) => group.items.iter().any(|item| tree_names(item, names)),
+    }
 }
 
 /// The module of a whole file, for an item appended at its end.
@@ -580,6 +672,7 @@ fn declared_module(
         return Some(Step {
             name: name.to_owned(),
             reach: reach(&declaration.vis, parent)?,
+            public: matches!(declaration.vis, syn::Visibility::Public(_)),
             gated: gated(&declaration.attrs),
         });
     }

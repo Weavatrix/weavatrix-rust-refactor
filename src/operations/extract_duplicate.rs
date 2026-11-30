@@ -18,7 +18,9 @@
 //! * the body calls a method and the two modules bring different traits into scope;
 //! * the body expands a macro that reads where it is compiled (`module_path!`, `file!`,
 //!   `line!`, `include_str!`), or a macro whose expansion this plan cannot see;
-//! * an attribute binds it (`#[test]`), it is exported, or its body can load code dynamically;
+//! * an attribute binds it (`#[test]`), its body can load code dynamically, or another crate may
+//!   call it: it is `pub` in the library on a path of `pub` modules, or a `pub use` there may
+//!   re-export it (a `pub fn` in a private module, or in a binary, is not exported);
 //! * no graph edge reaches it — unused copies stay for `remove_duplicates`.
 //!
 //! The kept copy is the first by place that the others can reach. Methods stay for
@@ -50,6 +52,7 @@ const MAX_DELETIONS: usize = 200;
 const NEXT: &str = "apply with apply_edit_plan (preview -> confirm).";
 const UNUSED: &str = "no graph edge reaches this copy; remove_duplicates deletes unused copies";
 const METHODS: &str = "identical methods stay on their types; use share_method_body";
+const EXPORTED: &str = "exported symbol may have callers outside this repository";
 
 /// One copy of a duplicated declaration.
 #[derive(Clone)]
@@ -65,6 +68,9 @@ struct Twin {
     end: usize,
     text: String,
     used: bool,
+    /// The graph marks it exported: it is declared `pub`.
+    public: bool,
+    /// Its body can load code dynamically.
     blocked: Option<&'static str>,
 }
 
@@ -96,6 +102,9 @@ struct Site {
     newline: &'static str,
     /// The entry point or framework binding that calls this copy without naming it.
     binding: Option<String>,
+    /// Another crate may call it: `pub`, in the library, and reachable by a `pub` path or a
+    /// re-export. A `pub fn` in a private module of the library, or in a binary, is not.
+    exported: bool,
 }
 
 #[derive(Clone)]
@@ -321,7 +330,8 @@ fn declarations(state: &RepositoryState) -> Vec<Twin> {
         let Some(index) = graph.node_index(node.id.as_str()) else {
             continue;
         };
-        let blocked = block_reason(node, text);
+        let blocking = Risk::assess(node, Some(text)).blocking();
+        let dynamic = blocking.contains(&"DYNAMIC_LOADING") || blocking.contains(&"REFLECTION");
         let used = graph
             .incoming_at(index)
             .any(|edge| edge.kind != EdgeKind::Contains);
@@ -336,21 +346,11 @@ fn declarations(state: &RepositoryState) -> Vec<Twin> {
             end: range.end,
             text: text.to_owned(),
             used,
-            blocked,
+            public: blocking.contains(&"EXTERNAL_CONSUMERS"),
+            blocked: dynamic.then_some("the body can load code dynamically"),
         });
     }
     drop_nested(&found)
-}
-
-fn block_reason(node: &weavatrix_graph::Node, text: &str) -> Option<&'static str> {
-    let blocking = Risk::assess(node, Some(text)).blocking();
-    if blocking.contains(&"EXTERNAL_CONSUMERS") {
-        return Some("exported symbol may have callers outside this repository");
-    }
-    if blocking.contains(&"DYNAMIC_LOADING") || blocking.contains(&"REFLECTION") {
-        return Some("the body can load code dynamically");
-    }
-    None
 }
 
 fn drop_nested(twins: &[Twin]) -> Vec<Twin> {
@@ -486,8 +486,12 @@ fn site_of(
         .unwrap_or_default()
         .to_owned();
     let leading = source.get(twin.leading..twin.start).unwrap_or_default();
+    let exported = twin.public
+        && matches!(function.vis, syn::Visibility::Public(_))
+        && place.exported(layout, &twin.label);
     Ok(Site {
         scope: Scope::of(place.path(), items).in_edition(layout.modern(&place)),
+        exported,
         place,
         cfg: cfg.join("\n"),
         cfg_lines,
@@ -545,7 +549,7 @@ fn plan_partition(
     let Some((keeper_at, verdicts)) = choose(twins, &partition, &words) else {
         for (index, site) in &partition {
             let twin = &twins[*index];
-            let reason = match (twin.blocked, &site.binding) {
+            let reason = match (stays(twin, site), &site.binding) {
                 (Some(reason), _) => reason.to_owned(),
                 (None, Some(bound)) => format!("stays: {bound}"),
                 (None, None) if !twin.used => UNUSED.to_owned(),
@@ -615,7 +619,7 @@ fn choose(twins: &[Twin], partition: &[(usize, Site)], words: &Words) -> Option<
     let mut fallback = None;
     for (position, (index, site)) in partition.iter().enumerate() {
         let twin = &twins[*index];
-        if !twin.used || twin.blocked.is_some() || site.binding.is_some() {
+        if !twin.used || stays(twin, site).is_some() || site.binding.is_some() {
             continue;
         }
         let verdicts = partition
@@ -650,7 +654,7 @@ fn replaceable(
     words: &Words,
 ) -> Result<(), Refusal> {
     let refuse = |reason: String, unproven: bool| Err(Refusal { reason, unproven });
-    if let Some(reason) = other.blocked {
+    if let Some(reason) = stays(other, other_site) {
         return refuse(reason.to_owned(), false);
     }
     if let Some(reason) = &other_site.binding {
@@ -677,6 +681,15 @@ fn replaceable(
         );
     }
     Ok(())
+}
+
+/// Why a copy may be neither kept for the others nor replaced: another crate may call it, or
+/// its body can load code dynamically.
+fn stays(twin: &Twin, site: &Site) -> Option<&'static str> {
+    if site.exported {
+        return Some(EXPORTED);
+    }
+    twin.blocked
 }
 
 /// The names a copy's text reads, with its parameters and generics bound.
@@ -946,6 +959,100 @@ mod tests {
             }),
             "{answer:?}"
         );
+    }
+
+    const PUB_TWICE: &str =
+        "pub fn twice(x: u32) -> u32 {\n    x * 2\n}\n\npub fn run() -> u32 {\n    twice(3)\n}\n";
+
+    /// `alpha` and `beta` each with a used `pub fn twice`, declared by `root` (`src/lib.rs` or
+    /// `src/main.rs`) as `declarations`.
+    fn pub_twins(name: &str, root: &str, declarations: &str) -> Value {
+        answer_for(
+            name,
+            &[
+                MANIFEST,
+                (root, declarations),
+                ("src/alpha.rs", PUB_TWICE),
+                ("src/beta.rs", PUB_TWICE),
+            ],
+            &json!({}),
+        )
+    }
+
+    fn says_exported(answer: &Value) -> bool {
+        answer.get("plan").is_none() && format!("{answer:?}").contains(super::EXPORTED)
+    }
+
+    #[test]
+    fn pub_copies_no_other_crate_can_reach_are_shared() {
+        for (name, root, declarations) in [
+            ("dup-pub-private", "src/lib.rs", "mod alpha;\nmod beta;\n"),
+            (
+                "dup-pub-crate",
+                "src/lib.rs",
+                "pub(crate) mod alpha;\npub(crate) mod beta;\n",
+            ),
+            (
+                "dup-pub-binary",
+                "src/main.rs",
+                "pub mod alpha;\npub mod beta;\n\nfn main() {}\n",
+            ),
+            (
+                "dup-pub-private-crlf",
+                "src/lib.rs",
+                "mod alpha;\r\nmod beta;\r\n\r\npub use alpha::run;\r\n",
+            ),
+        ] {
+            let answer = pub_twins(name, root, declarations);
+            assert_eq!(
+                answer.get("status").and_then(Value::as_str),
+                Some("PLANNED"),
+                "{name}: {answer:?}"
+            );
+            assert!(
+                format!("{:?}", answer.get("plan")).contains("pub use crate::alpha::twice;"),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pub_copies_another_crate_may_reach_stay() {
+        for (name, declarations) in [
+            ("dup-pub-path", "pub mod alpha;\npub mod beta;\n"),
+            (
+                "dup-pub-reexported",
+                "mod alpha;\nmod beta;\n\npub use beta::twice;\n",
+            ),
+            (
+                "dup-pub-renamed",
+                "mod alpha;\nmod beta;\n\npub use self::beta::{twice as double, run};\n",
+            ),
+            (
+                "dup-pub-glob",
+                "mod alpha;\nmod beta;\n\npub use beta::*;\n",
+            ),
+            (
+                "dup-pub-macro",
+                "macro_rules! expose {\n    () => {\n        pub use beta::twice;\n    };\n}\n\nmod alpha;\nmod beta;\n\nexpose!();\n",
+            ),
+        ] {
+            let answer = pub_twins(name, "src/lib.rs", declarations);
+            assert!(says_exported(&answer), "{name}: {answer:?}");
+        }
+        // `beta` is a `pub` module inside the private `outer`, and the library re-exports it.
+        let answer = answer_for(
+            "dup-pub-module",
+            &[
+                MANIFEST,
+                ("src/lib.rs", "mod outer;\n\npub use outer::beta;\n"),
+                ("src/outer.rs", "pub mod alpha;\npub mod beta;\n"),
+                ("src/outer/alpha.rs", PUB_TWICE),
+                ("src/outer/beta.rs", PUB_TWICE),
+            ],
+            &json!({}),
+        );
+        assert!(says_exported(&answer), "{answer:?}");
     }
 
     #[test]

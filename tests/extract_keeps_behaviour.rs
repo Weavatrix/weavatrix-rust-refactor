@@ -1028,6 +1028,69 @@ fn duplicate_that_expands_an_unseen_macro_stays() {
     assert_kept_because(&answer, "invoked through a path");
 }
 
+const PUB_TWICE: &str =
+    "pub fn twice(x: u32) -> u32 {\n    x * 2\n}\n\npub fn run() -> u32 {\n    twice(RUN)\n}\n";
+
+/// `pub fn twice` in modules no other crate can name — private, or `pub` in a binary — is no
+/// export: the copies are shared, and the import keeps the `pub`.
+#[test]
+fn duplicate_pub_copies_no_other_crate_reaches_are_shared() {
+    let alpha = PUB_TWICE.replace("RUN", "2");
+    let beta = PUB_TWICE.replace("RUN", "3");
+    let checks = "\n#[cfg(test)]\nmod checks {\n    #[test]\n    fn values() {\n        assert_eq!(crate::alpha::run() + crate::beta::run(), 10);\n    }\n}\n";
+    let library = format!(
+        "mod alpha;\nmod beta;\n\npub fn run() -> u32 {{\n    alpha::run() + beta::run()\n}}\n{checks}"
+    );
+    let binary = format!(
+        "pub mod alpha;\npub mod beta;\n\nfn main() {{\n    println!(\"{{}}\", alpha::run() + beta::run());\n}}\n{checks}"
+    );
+    for (name, root, declarations) in [
+        ("d-pub-private", "src/lib.rs", library.clone()),
+        (
+            "d-pub-private-crlf",
+            "src/lib.rs",
+            library.replace('\n', "\r\n"),
+        ),
+        ("d-pub-binary", "src/main.rs", binary),
+    ] {
+        let (answer, after) = survives(
+            name,
+            &[
+                (root, &declarations),
+                ("src/alpha.rs", &alpha),
+                ("src/beta.rs", &beta),
+            ],
+            "extract_duplicate",
+        );
+        assert_planned(&answer);
+        assert!(
+            after.contains("pub use crate::alpha::twice;"),
+            "{name}: {after}"
+        );
+    }
+}
+
+/// `pub use beta::twice;` makes the copy in the private `beta` part of the library's API.
+#[test]
+fn duplicate_pub_copy_the_library_re_exports_stays() {
+    let (answer, _) = survives(
+        "d-pub-reexported",
+        &[
+            (
+                "src/lib.rs",
+                "mod alpha;\nmod beta;\n\npub use beta::twice;\n\npub fn run() -> u32 {\n    alpha::run() + beta::run()\n}\n\n#[cfg(test)]\nmod checks {\n    #[test]\n    fn values() {\n        assert_eq!(crate::run(), 10);\n        assert_eq!(crate::twice(4), 8);\n    }\n}\n",
+            ),
+            ("src/alpha.rs", &PUB_TWICE.replace("RUN", "2")),
+            ("src/beta.rs", &PUB_TWICE.replace("RUN", "3")),
+        ],
+        "extract_duplicate",
+    );
+    assert_kept_because(
+        &answer,
+        "exported symbol may have callers outside this repository",
+    );
+}
+
 /// `src/main.rs` also compiles src/util.rs through `mod util;`, where `crate::other` does not
 /// exist: the copy in util.rs stays.
 #[test]
